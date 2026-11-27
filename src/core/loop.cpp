@@ -1,0 +1,75 @@
+#include "core/loop.h"
+
+#include <poll.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
+namespace wr {
+
+int64_t EventLoop::now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void EventLoop::watch_readable(int fd, Callback cb) { readers_[fd] = std::move(cb); }
+
+void EventLoop::unwatch(int fd) { readers_.erase(fd); }
+
+EventLoop::TimerId EventLoop::add_timer(int64_t delay_ms, Callback cb) {
+  TimerId id = next_timer_id_++;
+  timers_[id] = Timer{now_ms() + delay_ms, std::move(cb)};
+  return id;
+}
+
+void EventLoop::cancel_timer(TimerId id) { timers_.erase(id); }
+
+void EventLoop::run() {
+  running_ = true;
+  while (running_) {
+    // 1. How long may we sleep? Until the earliest timer, or forever if none.
+    int timeout = -1;
+    int64_t now = now_ms();
+    for (auto& [id, t] : timers_) {
+      int64_t wait = t.due_ms - now;
+      if (wait < 0) wait = 0;
+      if (timeout < 0 || wait < timeout) timeout = int(wait);
+    }
+
+    // 2. Sleep in poll() until a socket is readable or the timeout expires.
+    std::vector<pollfd> fds;
+    for (auto& [fd, cb] : readers_) fds.push_back(pollfd{fd, POLLIN, 0});
+
+    int n = ::poll(fds.data(), nfds_t(fds.size()), timeout);
+    if (n < 0 && errno != EINTR) {
+      std::perror("poll");
+      return;
+    }
+
+    // 3. Fire due timers. Collect first: callbacks may add/cancel timers.
+    now = now_ms();
+    std::vector<TimerId> due;
+    for (auto& [id, t] : timers_)
+      if (t.due_ms <= now) due.push_back(id);
+    for (TimerId id : due) {
+      auto it = timers_.find(id);
+      if (it == timers_.end()) continue;  // cancelled by an earlier callback
+      Callback cb = std::move(it->second.cb);
+      timers_.erase(it);
+      cb();
+    }
+
+    // 4. Dispatch readable sockets.
+    for (auto& p : fds) {
+      if (!(p.revents & (POLLIN | POLLERR))) continue;
+      auto it = readers_.find(p.fd);
+      if (it == readers_.end()) continue;  // unwatched by an earlier callback
+      Callback cb = it->second;            // copy: callback may unwatch itself
+      cb();
+    }
+  }
+}
+
+}  // namespace wr
