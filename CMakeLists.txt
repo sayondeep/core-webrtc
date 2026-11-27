@@ -16,6 +16,8 @@ add_library(wr STATIC
   # Step 1 — UDP + event loop
   src/core/socket.cpp
   src/core/loop.cpp
+  # Step 3 — STUN message parsing
+  src/stun/message.cpp
 )
 target_include_directories(wr PUBLIC src)
 

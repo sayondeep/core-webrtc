@@ -78,8 +78,8 @@ webRTC/
 | # | Build | New code | Read | ✅ Done when |
 |---|---|---|---|---|
 | **1** ✅ | UDP echo client/server | `socket`, `loop` | `man poll`, `man recvfrom` | Ping/pong with RTT |
-| **2** | Send a raw STUN Binding Request to Google, hex-dump the reply | `bytes.h` (big-endian writer) | RFC 8489 §5–6 | Reply bytes visible; Wireshark shows "STUN Binding Success" |
-| **3** | Parse the reply → print your public IP | STUN parser, XOR-MAPPED-ADDRESS | RFC 8489 §14.2 | `Your public address: x.x.x.x:port` |
+| **2** ✅ | Send a raw STUN Binding Request to Google, hex-dump the reply | `bytes.h` (big-endian writer) | RFC 8489 §5–6 | Reply bytes visible; Wireshark shows "STUN Binding Success" |
+| **3** ✅ | Parse the reply → print your public IP | STUN parser, XOR-MAPPED-ADDRESS | RFC 8489 §14.2 | `Your public address: x.x.x.x:port` |
 | **4** | Your own STUN server; your client talks to it | STUN server | RFC 8489 §6.3 | Your client ↔ your server works |
 | **5** | Chrome uses your STUN server | tiny `index.html` | — | `srflx` candidate in Chrome from YOUR server |
 | **6** | FINGERPRINT attribute | `crc32` | RFC 8489 §14.7 | Wireshark shows "fingerprint correct" |
@@ -181,5 +181,28 @@ congestion control.
 ---
 
 ## Log
-*(3–5 lines per step: what you predicted, what actually happened, what broke.)*
+*One entry per step, added with each commit.*
 
+
+### Step 1 — UDP echo (`b127b10`)
+- UDP is just datagrams: no handshake, no ACK, no "connection". Each `sendto` = one packet on the wire.
+- Killing the server doesn't notify the client — UDP can't detect a dead peer. This is why ICE later sends periodic *consent* checks.
+- One thread + `poll()` event loop handles sockets and timers together; no locks needed anywhere in the stack.
+- Sockets are non-blocking: `poll()` says *when* data is ready, `recvfrom` never waits.
+- RTT (round-trip time) is the key real-time metric — WebRTC measures it continuously.
+
+### Step 2 — Raw STUN Binding Request (`c12e528`)
+- A STUN message is a 20-byte header: type (2) | length (2) | magic cookie `0x2112A442` (4) | transaction ID (12).
+- Binding Request = `0x0001`, Binding Success = `0x0101`. Request length is 0 (no attributes).
+- Everything on the wire is big-endian; Mac/ESP32 are little-endian, so fields are shifted out byte by byte.
+- The server echoes our transaction ID back — that's how replies are matched to requests over unreliable UDP.
+- STUN retransmits on its own (500 ms, doubling) because UDP may drop packets.
+
+### Step 3 — Parse reply → public IP
+- After the header come attributes in TLV form: type (2) | length (2) | value, padded to a 4-byte boundary (length excludes padding).
+- XOR-MAPPED-ADDRESS (`0x0020`): port XOR `0x2112`, IPv4 XOR `0x2112A442`, IPv6 XOR (cookie ‖ txid).
+- XOR exists only to stop old NATs rewriting their own IP inside payloads — obfuscation, not security.
+- The decoded address is my **srflx (server-reflexive) candidate**; tested against Google and Cloudflare STUN servers.
+- My NAT preserved the local port (private 64014 → public 64014) — friendly NAT, P2P should work without TURN.
+- First two bits `00` mark STUN, letting one UDP port carry STUN + DTLS + RTP (Phase 3).
+- Network input is untrusted: every read is bounds-checked; bad length → reject, never read past the end.

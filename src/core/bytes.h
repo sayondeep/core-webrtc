@@ -11,18 +11,74 @@
 // memcpy an integer onto the wire. ByteWriter shifts each byte out explicitly,
 // which is portable and makes the byte order visible in the code.
 //
-// (A matching ByteReader for parsing arrives in Step 3.)
+// ByteReader does the reverse: walks a received packet pulling fields out.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace wr {
 
 using Bytes = std::vector<uint8_t>;
+
+// ---------------------------------------------------------------------------
+// ByteReader: walks forward through a received packet.
+//
+// Network input is UNTRUSTED. A packet may claim "attribute length 500" while
+// only 10 bytes remain — a classic buffer-overflow bug in C parsers. Every read
+// here is bounds-checked and throws std::out_of_range instead of reading past
+// the end.
+// ---------------------------------------------------------------------------
+class ByteReader {
+ public:
+  ByteReader(const uint8_t* data, size_t size) : p_(data), size_(size) {}
+
+  size_t remaining() const { return size_ - pos_; }
+  bool empty() const { return remaining() == 0; }
+
+  uint8_t u8() {
+    need(1);
+    return p_[pos_++];
+  }
+
+  uint16_t u16() {
+    need(2);
+    uint16_t v = uint16_t(p_[pos_] << 8 | p_[pos_ + 1]);  // high byte first
+    pos_ += 2;
+    return v;
+  }
+
+  uint32_t u32() {
+    need(4);
+    uint32_t v = uint32_t(p_[pos_]) << 24 | uint32_t(p_[pos_ + 1]) << 16 |
+                 uint32_t(p_[pos_ + 2]) << 8 | uint32_t(p_[pos_ + 3]);
+    pos_ += 4;
+    return v;
+  }
+
+  // Zero-copy: pointer to the next n bytes, then advance past them.
+  const uint8_t* ptr(size_t n) {
+    need(n);
+    const uint8_t* q = p_ + pos_;
+    pos_ += n;
+    return q;
+  }
+
+  void skip(size_t n) { ptr(n); }
+
+ private:
+  void need(size_t n) const {
+    if (remaining() < n) throw std::out_of_range("packet too short");
+  }
+
+  const uint8_t* p_;
+  size_t size_;
+  size_t pos_ = 0;
+};
 
 class ByteWriter {
  public:

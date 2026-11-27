@@ -1,0 +1,155 @@
+#include "stun/message.h"
+
+#include <arpa/inet.h>
+
+#include <cstring>
+#include <random>
+
+namespace wr::stun {
+
+const Attribute* Message::find(uint16_t attr_type) const {
+  for (auto& a : attrs)
+    if (a.type == attr_type) return &a;
+  return nullptr;
+}
+
+std::string Address::to_string() const {
+  return family == 6 ? "[" + ip + "]:" + std::to_string(port) : ip + ":" + std::to_string(port);
+}
+
+// ---------------------------------------------------------------------------
+// parse — RFC 8489 §5 + §14
+// ---------------------------------------------------------------------------
+std::optional<Message> parse(const uint8_t* data, size_t len) {
+  try {
+    ByteReader r(data, len);
+    Message m;
+
+    // --- Header ------------------------------------------------------------
+    m.type = r.u16();
+    if (m.type & 0xC000) return std::nullopt;  // top 2 bits must be 00 (not RTP/DTLS)
+
+    uint16_t body_len = r.u16();
+    if (body_len % 4 != 0) return std::nullopt;            // always 4-byte aligned
+    if (body_len != len - kHeaderSize) return std::nullopt;  // must match the datagram
+
+    if (r.u32() != kMagicCookie) return std::nullopt;
+    std::memcpy(m.txid.data(), r.ptr(12), 12);
+
+    // --- Attributes: repeat TLV until the body is used up ------------------
+    while (!r.empty()) {
+      Attribute a;
+      a.type = r.u16();
+      uint16_t vlen = r.u16();
+      const uint8_t* v = r.ptr(vlen);  // throws if length lies about the data
+      a.value.assign(v, v + vlen);
+      r.skip((4 - vlen % 4) % 4);      // skip padding to the next 4-byte boundary
+      m.attrs.push_back(std::move(a));
+    }
+    return m;
+  } catch (const std::out_of_range&) {
+    return std::nullopt;  // truncated / malicious packet
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Address attributes — RFC 8489 §14.1 (MAPPED) and §14.2 (XOR-MAPPED)
+//
+//    0                   1                   2                   3
+//   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+//   |0 0 0 0 0 0 0 0|    Family     |         X-Port                |
+//   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+//   |                X-Address (32 bits or 128 bits)                |
+//   +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+//
+// WHY XOR? Some old NAT routers "helpfully" scanned packet payloads for their
+// own public IP and rewrote it — corrupting STUN replies. XOR-ing the address
+// with the magic cookie hides it from those routers. It's obfuscation, not
+// security.
+//
+//   port : X-Port XOR (top 16 bits of the cookie = 0x2112)
+//   IPv4 : X-Address XOR 0x2112A442
+//   IPv6 : X-Address XOR (cookie || transaction id)   — 4 + 12 = 16 bytes
+// ---------------------------------------------------------------------------
+
+static std::optional<Address> decode_address(const Attribute& a, bool xored, const TransactionId* txid) {
+  try {
+    ByteReader r(a.value.data(), a.value.size());
+    r.u8();  // reserved
+    uint8_t family = r.u8();
+    uint16_t port = r.u16();
+    if (xored) port ^= uint16_t(kMagicCookie >> 16);
+
+    Address out;
+    out.port = port;
+    char buf[INET6_ADDRSTRLEN];
+
+    if (family == 0x01) {  // IPv4
+      uint32_t ip = r.u32();
+      if (xored) ip ^= kMagicCookie;
+      in_addr in{};
+      in.s_addr = htonl(ip);
+      inet_ntop(AF_INET, &in, buf, sizeof buf);
+      out.family = 4;
+    } else if (family == 0x02) {  // IPv6
+      uint8_t ip[16];
+      std::memcpy(ip, r.ptr(16), 16);
+      if (xored) {
+        uint8_t mask[16] = {0x21, 0x12, 0xA4, 0x42};
+        std::memcpy(mask + 4, txid->data(), 12);
+        for (int i = 0; i < 16; i++) ip[i] ^= mask[i];
+      }
+      inet_ntop(AF_INET6, ip, buf, sizeof buf);
+      out.family = 6;
+    } else {
+      return std::nullopt;
+    }
+    out.ip = buf;
+    return out;
+  } catch (const std::out_of_range&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<Address> decode_xor_address(const Attribute& a, const TransactionId& txid) {
+  return decode_address(a, true, &txid);
+}
+
+std::optional<Address> decode_plain_address(const Attribute& a) {
+  return decode_address(a, false, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+
+Bytes build_binding_request(const TransactionId& txid) {
+  ByteWriter w;
+  w.u16(kBindingRequest);
+  w.u16(0);  // no attributes
+  w.u32(kMagicCookie);
+  w.bytes(txid.data(), txid.size());
+  return w.buffer();
+}
+
+TransactionId random_txid() {
+  static std::random_device rng;
+  TransactionId t;
+  for (auto& b : t) b = uint8_t(rng());
+  return t;
+}
+
+const char* attr_name(uint16_t type) {
+  switch (type) {
+    case kAttrMappedAddress: return "MAPPED-ADDRESS";
+    case kAttrXorMappedAddress: return "XOR-MAPPED-ADDRESS";
+    case kAttrSoftware: return "SOFTWARE";
+    case kAttrFingerprint: return "FINGERPRINT";
+    case 0x0006: return "USERNAME";
+    case 0x0008: return "MESSAGE-INTEGRITY";
+    case 0x0009: return "ERROR-CODE";
+    case 0x802B: return "RESPONSE-ORIGIN";
+    case 0x802C: return "OTHER-ADDRESS";
+    default: return "unknown";
+  }
+}
+
+}  // namespace wr::stun
