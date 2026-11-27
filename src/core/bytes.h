@@ -98,6 +98,13 @@ class ByteWriter {
 
   void bytes(const uint8_t* d, size_t n) { buf_.insert(buf_.end(), d, d + n); }
 
+  // Overwrite a field already written. Protocols often put a LENGTH in the
+  // header that covers data written after it: write 0, write body, patch.
+  void put_u16_at(size_t pos, uint16_t v) {
+    buf_.at(pos) = uint8_t(v >> 8);
+    buf_.at(pos + 1) = uint8_t(v);
+  }
+
   size_t size() const { return buf_.size(); }
   const uint8_t* data() const { return buf_.data(); }
   const Bytes& buffer() const { return buf_; }

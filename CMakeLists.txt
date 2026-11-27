@@ -25,5 +25,8 @@ target_include_directories(wr PUBLIC src)
 add_executable(udp_echo apps/udp_echo.cpp)     # Step 1
 target_link_libraries(udp_echo wr)
 
-add_executable(stun_probe apps/stun_probe.cpp) # Step 2
+add_executable(stun_probe apps/stun_probe.cpp) # Step 2, 3
 target_link_libraries(stun_probe wr)
+
+add_executable(stun_server apps/stun_server.cpp) # Step 4
+target_link_libraries(stun_server wr)

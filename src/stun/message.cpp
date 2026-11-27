@@ -130,6 +130,54 @@ Bytes build_binding_request(const TransactionId& txid) {
   return w.buffer();
 }
 
+// ---------------------------------------------------------------------------
+// serialize — Step 4. Mirror image of parse().
+// ---------------------------------------------------------------------------
+Bytes serialize(const Message& m) {
+  ByteWriter w;
+  w.u16(m.type);
+  w.u16(0);  // length placeholder — we don't know it until attributes are written
+  w.u32(kMagicCookie);
+  w.bytes(m.txid.data(), m.txid.size());
+
+  for (auto& a : m.attrs) {
+    w.u16(a.type);
+    w.u16(uint16_t(a.value.size()));  // UNPADDED length
+    w.bytes(a.value.data(), a.value.size());
+    for (size_t i = a.value.size(); i % 4 != 0; i++) w.u8(0);  // pad to 4 bytes
+  }
+
+  // Back-patch the length: everything after the 20-byte header.
+  w.put_u16_at(2, uint16_t(w.size() - kHeaderSize));
+  return w.buffer();
+}
+
+// The encoder for XOR-MAPPED-ADDRESS — same XOR as decode_address(), applied
+// in the other direction (XOR is its own inverse: (x ^ k) ^ k == x).
+Attribute make_xor_address(const Address& addr, const TransactionId& txid) {
+  ByteWriter w;
+  w.u8(0);  // reserved
+  w.u8(addr.family == 6 ? 0x02 : 0x01);
+  w.u16(uint16_t(addr.port ^ (kMagicCookie >> 16)));
+
+  if (addr.family == 6) {
+    uint8_t ip[16];
+    inet_pton(AF_INET6, addr.ip.c_str(), ip);
+    uint8_t mask[16] = {0x21, 0x12, 0xA4, 0x42};
+    std::memcpy(mask + 4, txid.data(), 12);
+    for (int i = 0; i < 16; i++) w.u8(ip[i] ^ mask[i]);
+  } else {
+    in_addr in{};
+    inet_pton(AF_INET, addr.ip.c_str(), &in);
+    w.u32(ntohl(in.s_addr) ^ kMagicCookie);
+  }
+  return Attribute{kAttrXorMappedAddress, w.buffer()};
+}
+
+Attribute make_software(const std::string& name) {
+  return Attribute{kAttrSoftware, Bytes(name.begin(), name.end())};
+}
+
 TransactionId random_txid() {
   static std::random_device rng;
   TransactionId t;

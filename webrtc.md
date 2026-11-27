@@ -80,7 +80,7 @@ webRTC/
 | **1** ✅ | UDP echo client/server | `socket`, `loop` | `man poll`, `man recvfrom` | Ping/pong with RTT |
 | **2** ✅ | Send a raw STUN Binding Request to Google, hex-dump the reply | `bytes.h` (big-endian writer) | RFC 8489 §5–6 | Reply bytes visible; Wireshark shows "STUN Binding Success" |
 | **3** ✅ | Parse the reply → print your public IP | STUN parser, XOR-MAPPED-ADDRESS | RFC 8489 §14.2 | `Your public address: x.x.x.x:port` |
-| **4** | Your own STUN server; your client talks to it | STUN server | RFC 8489 §6.3 | Your client ↔ your server works |
+| **4** ✅ | Your own STUN server; your client talks to it | STUN server | RFC 8489 §6.3 | Your client ↔ your server works |
 | **5** | Chrome uses your STUN server | tiny `index.html` | — | `srflx` candidate in Chrome from YOUR server |
 | **6** | FINGERPRINT attribute | `crc32` | RFC 8489 §14.7 | Wireshark shows "fingerprint correct" |
 | **7** | MESSAGE-INTEGRITY attribute | `sha1`, `hmac_sha1` | RFC 8489 §14.5, RFC 5769 | RFC 5769 test vectors pass |
@@ -206,3 +206,13 @@ congestion control.
 - My NAT preserved the local port (private 64014 → public 64014) — friendly NAT, P2P should work without TURN.
 - First two bits `00` mark STUN, letting one UDP port carry STUN + DTLS + RTP (Phase 3).
 - Network input is untrusted: every read is bounds-checked; bad length → reject, never read past the end.
+
+### Step 4 — Own STUN server
+- A STUN server does one thing: reply with the source IP:port that `recvfrom()` saw — the address *after* any NAT rewrote it.
+- It's stateless (remembers nothing between packets) → cheap to run. TURN, by contrast, keeps per-client state and relays traffic.
+- Response must echo the request's transaction ID; otherwise the client discards it.
+- `serialize()` mirrors `parse()`: write length 0, write attributes, back-patch the real length.
+- Padding seen on the wire: SOFTWARE "wr-stun step4" has length 13 but occupies 16 bytes (3 zero pad bytes).
+- Message type = method + 2 class bits interleaved: Binding request `0x0001`, indication `0x0011`, success `0x0101`, error `0x0111`.
+- SOFTWARE (`0x8022`) is optional and informational only. Attribute types `≥ 0x8000` are comprehension-optional (safe to ignore); `< 0x8000` are comprehension-required (unknown → reject with error 420).
+- On localhost the "public" address is just 127.0.0.1 — there's no NAT in between.

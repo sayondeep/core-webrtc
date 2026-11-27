@@ -76,6 +76,13 @@ std::optional<Address> decode_plain_address(const Attribute& a);
 // A Binding Request with no attributes (what stun_probe hand-built in Step 2).
 Bytes build_binding_request(const TransactionId& txid);
 
+// Step 4 — the reverse of parse(): header + TLV attributes with padding.
+Bytes serialize(const Message& m);
+
+// Step 4 — build attribute values.
+Attribute make_xor_address(const Address& addr, const TransactionId& txid);
+Attribute make_software(const std::string& name);
+
 TransactionId random_txid();
 const char* attr_name(uint16_t type);
 
