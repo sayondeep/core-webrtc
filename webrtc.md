@@ -1,15 +1,19 @@
-# WebRTC From Scratch — C++ Learning Plan
+# WebRTC From Scratch — C++, Matter Camera Focus
 
-**Goal:** Build a complete WebRTC system in C++ from raw sockets — STUN server, TURN server,
-signaling, a media peer, and an SFU — that real Chrome browsers connect to.
-Final stretch: run the peer on ESP32.
+**Goal:** Learn WebRTC end to end by building every layer from raw sockets, in a way that
+runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 
 ```
- Browser A ─┐                          ┌─ Browser C
-            ├──►  YOUR SFU (C++)  ◄────┤
- Browser B ─┘      ▲          ▲        └─ ESP32 (your stack)
-                   │          │
-       YOUR signaling     YOUR STUN / TURN
+  Matter controller (phone / matterjs-camera-viewer)
+        │  Matter commands: SolicitOffer / ProvideOffer / ProvideAnswer /
+        │                   ProvideICECandidates / EndSession   (+ Offer/Answer/ICECandidates/End back)
+        ▼
+  ┌────────────────────── YOUR CAMERA STACK (C++) ──────────────────────┐
+  │ signaling iface → SDP → ICE (STUN/TURN client) → DTLS → SRTP → RTP   │
+  │                                   H.264 + Opus ← encoder / mic       │
+  └──────────────────────────────────────────────────────────────────────┘
+        ▲ media (UDP, direct or via TURN relay)
+  Viewer (Chrome on desktop for testing, Matter controller later)
 ```
 
 ---
@@ -18,165 +22,204 @@ Final stretch: run the peer on ESP32.
 
 | Rule | Detail |
 |---|---|
-| Language | C++17, CMake, no external libraries |
-| Only exception | **mbedTLS** — DTLS handshake + AES primitive (same library ESP32 uses) |
-| Tests | Own tiny test macro (no gtest). Every step starts with **failing tests** |
-| Other peer | Chrome + one small `web/index.html` |
-| Tools (not linked) | Wireshark, `ffmpeg`/`ffplay` CLI, `chrome://webrtc-internals`, `openssl` CLI |
-| Reference (read, never link) | libdatachannel, libjuice, libsrtp, Pion sources |
+| Language | C++17, CMake on desktop; same sources build as an ESP-IDF component later |
+| Libraries | **None**, except **mbedTLS** (DTLS + AES) — ships in ESP-IDF with HW crypto |
+| ESP32-portable | No exceptions, no RTTI (ESP-IDF defaults); platform layer for sockets / time / random; BSD sockets only (lwIP) |
+| Signaling | Behind an interface shaped like the Matter WebRTC Transport commands — WebSocket on desktop, Matter on device |
+| Test peer | Chrome (desktop), then Matter controller |
+| Tools | Wireshark, `ffmpeg`/`ffplay`, `chrome://webrtc-internals`, lldb |
+| References (read, never link) | **KVS WebRTC C SDK** (`~/esp/esp-port-for-amazon-kvs-sdk`, used by esp-matter camera), libdatachannel, Pion |
+| Matter refs | `~/esp/esp-matter/examples/camera`, cluster XMLs in connectedhomeip (`webrtc-provider-cluster.xml`, `webrtc-requestor-cluster.xml`, `camera-av-stream-management-cluster.xml`) |
 
 ### Who writes what
-- **Claude:** writes all the code — heavily commented, with RFC section references inline.
+- **Claude:** writes the code — one small, runnable step at a time, heavily commented with RFC references.
 - **You:** read it, run it, watch it on the wire, break it, ask questions.
 
 ### Loop for every step
-1. Read the code for the step alongside the RFC section it cites.
-2. **Predict** what you'll see (bytes / Wireshark / browser) before running.
-3. Run it. Verify against the real thing (Wireshark decodes it / browser accepts it).
-4. **Break it on purpose** — change one line, predict the failure, confirm.
-5. Write 3–5 lines in the *Log* section.
+1. Read the code alongside the RFC section it cites.
+2. **Predict** what you'll see before running.
+3. Run it; verify against the real thing (Wireshark / Chrome / ESP32).
+4. **Break it on purpose** — predict the failure, confirm.
+5. Commit → learning entry added to the *Log*.
 
-### Build & run
+### Build & run (desktop)
 ```bash
 cmake -B build && cmake --build build -j
-
-./build/udp_echo server 9000  # terminal 1
-./build/udp_echo client 127.0.0.1 9000   # terminal 2
 ```
 
 ---
 
-## Project layout
+## Phase 1 — STUN  *(the camera's first question: "what is my address?")*
 
-```
-webRTC/
-  CMakeLists.txt
-  src/
-    core/     socket.*  loop.*  bytes.*  log.*          (Claude)
-    crypto/   sha1.*  hmac.*  md5.*  crc32.*            (you)
-              aes.* (mbedTLS wrapper)  dtls.*           (Claude scaffold, you finish)
-    stun/     message.*  attrs.*                        (you)
-    ice/      ice_lite.*  agent.*                       (you)
-    turn/     server.*  allocation.*                    (you)
-    signal/   http.*  websocket.*  rooms.*              (Claude http, you websocket)
-    sdp/      parse.*  build.*                          (you)
-    rtp/      rtp.*  rtcp.*  vp8.*  jitter.*  ivf.*     (you)
-    srtp/     srtp.*                                    (you)
-    sfu/      router.*  simulcast.*  bwe.*              (you)
-    sctp/     (optional, Phase 5)
-  apps/       stun_client  stun_server  turn_server  signal_server  peer  sfu
-  tests/      test_*.cpp   vectors/ (RFC test vectors, captured packets)
-  web/        index.html
-  tools/      ffmpeg commands, pcap captures
-```
-
----
-
-## Phase 1 — STUN: "What is my public address?"
-*Each step is small, runs on its own, and introduces only what it needs.*
-
-| # | Build | New code | Read | ✅ Done when |
-|---|---|---|---|---|
-| **1** ✅ | UDP echo client/server | `socket`, `loop` | `man poll`, `man recvfrom` | Ping/pong with RTT |
-| **2** ✅ | Send a raw STUN Binding Request to Google, hex-dump the reply | `bytes.h` (big-endian writer) | RFC 8489 §5–6 | Reply bytes visible; Wireshark shows "STUN Binding Success" |
-| **3** ✅ | Parse the reply → print your public IP | STUN parser, XOR-MAPPED-ADDRESS | RFC 8489 §14.2 | `Your public address: x.x.x.x:port` |
-| **4** ✅ | Your own STUN server; your client talks to it | STUN server | RFC 8489 §6.3 | Your client ↔ your server works |
-| **5** | Chrome uses your STUN server | tiny `index.html` | — | `srflx` candidate in Chrome from YOUR server |
-| **6** | FINGERPRINT attribute | `crc32` | RFC 8489 §14.7 | Wireshark shows "fingerprint correct" |
-| **7** | MESSAGE-INTEGRITY attribute | `sha1`, `hmac_sha1` | RFC 8489 §14.5, RFC 5769 | RFC 5769 test vectors pass |
-
-## Phase 2 — Signaling & TURN
-
-| # | Build | New code | Read | ✅ Done when |
-|---|---|---|---|---|
-| **8** | HTTP server serving `index.html` | TCP socket, HTTP | RFC 9112 (skim) | Browser loads page from your server |
-| **9** | WebSocket echo | WebSocket handshake + framing | RFC 6455 §4–5 | Browser `ws.send()` echoes back |
-| **10** | Signaling server with rooms | JSON relay | — | 🎉 Two tabs make a video call via YOUR signaling |
-| **11** | TURN Allocate (+ long-term auth) | `md5`, TURN server | RFC 8656 §5–7, RFC 8489 §9.2 | Chrome gets `relay` candidate |
-| **12** | TURN Permissions + Send/Data | relay logic | RFC 8656 §9–11 | Packets relayed |
-| **13** | TURN ChannelBind/ChannelData | channels | RFC 8656 §12 | 🎉 Two browsers call through YOUR TURN |
-
-**Concepts:** NAT types, host/srflx/relay candidates, why TURN exists, 5-tuples.
-
----
-
-## Phase 3 — Your own WebRTC peer  (steps will be split small as we get there)
-*C++ peer ↔ Chrome. Receive first, then send.*
-
-| # | Build | Read | Done when |
+| # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| 3.1 | **SDP parser** | RFC 8866 §5 | Parses Chrome's offer into structs |
-| 3.2 | **SDP answer builder** (BUNDLE, rtcp-mux, VP8 only, `a=ice-lite`, fingerprint, `a=setup:passive`) | RFC 8829 §5.3, RFC 8839, RFC 8842 | Chrome `setRemoteDescription` succeeds |
-| 3.3 | **ICE-lite**: answer Binding Requests (USERNAME check, integrity w/ your ice-pwd, USE-CANDIDATE) | RFC 8445 §7.3, §2.5 | 🎉 webrtc-internals: **ICE connected** |
-| 3.4 | **Demux** one port: STUN / DTLS / RTP / RTCP by first byte | RFC 7983 §7 | Each packet routed to right handler |
-| 3.5 | **DTLS** server via mbedTLS over your socket; verify remote fingerprint | RFC 6347 (skim), RFC 8842 | 🎉 webrtc-internals: **DTLS connected** |
-| 3.6 | **DTLS-SRTP key export** | RFC 5764 §4.2 | Client/server master key + salt extracted |
-| 3.7 | **SRTP decrypt**: key derivation (KDF), AES-128-CM, HMAC-SHA1-80 auth, ROC | RFC 3711 §3–4, App. B test vectors | Test vectors pass; valid RTP headers come out |
-| 3.8 | **RTP parser** (header, CSRC, extensions, padding) | RFC 3550 §5 | Prints seq/ts/SSRC/PT stream |
-| 3.9 | **VP8 depacketizer** → frames | RFC 7741 §4 | Keyframes detected |
-| 3.10 | **IVF writer** | (32-byte file header + 12-byte frame header) | 🎉 `ffplay out.ivf` shows **your webcam** |
-| 3.11 | **RTCP**: parse SR/RR/SDES, send RR, send PLI, handle NACK | RFC 3550 §6, RFC 4585 §6 | Keyframe on demand; loss reported |
-| 3.12 | **SRTCP** encrypt/decrypt | RFC 3711 §3.4 | Chrome accepts your RTCP |
-| 3.13 | **Send path**: IVF reader → VP8 packetizer → SRTP encrypt → pacing | RFC 7741, RFC 3550 §5.1 | 🎉 **Chrome plays your video** |
-| 3.14 | **Jitter buffer** + **retransmission cache** (answer NACK) | RFC 3550 App. A.8 (jitter calc) | Smooth playback under Network Link Conditioner loss |
-| 3.15 | Audio: Opus pass-through (RTP only, no decode) | RFC 7587 | Audio arrives in IVF/Ogg dump |
+| **1** ✅ | UDP echo client/server, `poll()` event loop | `man poll` | Ping/pong with RTT |
+| **2** ✅ | Raw STUN Binding Request, hex-dump reply | RFC 8489 §5–6 | Reply bytes visible |
+| **3** ✅ | Parse reply → public IP (XOR-MAPPED-ADDRESS) | RFC 8489 §14.2 | Public address printed |
+| **4** ✅ | Own STUN server | RFC 8489 §6.3 | Probe ↔ own server |
+| **5** ✅ | Chrome uses own STUN server | — | `srflx` from own server in webrtc-internals |
+| **6** | FINGERPRINT (`crc32`) | RFC 8489 §14.7 | Wireshark: fingerprint correct |
+| **7** | MESSAGE-INTEGRITY (`sha1`, `hmac_sha1`) | RFC 8489 §14.5, RFC 5769 | RFC 5769 vectors pass |
+| **8** | **Portability pass**: remove exceptions, add `platform/` (socket, time, random) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
+| **9** | 🎯 **ESP32**: `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
-**Concepts:** offer/answer, BUNDLE, single-port multiplexing, DTLS role, SRTP keying,
-RTP timestamps vs wall clock, keyframes, loss recovery (NACK vs PLI), jitter.
+## Phase 2 — Signaling, Matter-shaped  *(desktop test harness only)*
 
----
-
-## Phase 4 — SFU  (~4 weeks)
-*Phase 3 peer × N, plus a router.*
-
-| # | Build | Read | Done when |
+| # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| 4.1 | Multi-peer: one socket, many ICE/DTLS sessions keyed by 5-tuple / ufrag | — | 2 browsers connected at once |
-| 4.2 | **Forwarding table**: publisher SSRC → subscribers (decrypt, re-encrypt per peer) | — | 🎉 **Browser A sees Browser B via your SFU** |
-| 4.3 | **Feedback routing**: PLI → publisher; NACK answered from cache | RFC 4585 | Late joiner gets picture immediately |
-| 4.4 | **Renegotiation**: add/remove tracks as people join/leave | RFC 8829 §5 | 3–4 people room works |
-| 4.5 | **Simulcast** receive (rid / MID header extensions) | RFC 8853, RFC 8285 | 3 layers arriving |
-| 4.6 | **Layer switching**: rewrite seq/ts/picture-id per subscriber, switch on keyframe | RFC 7741 | Switch quality without glitch |
-| 4.7 | **Bandwidth estimation**: REMB (simple), then TWCC | draft-alvestrand-rmcat-remb, draft-holmer-rmcat-transport-wide-cc | Throttled viewer auto-drops to low layer |
+| **10** | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
+| **11** | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
+| **12** | `Signaling` interface mirroring Matter: `SolicitOffer`, `ProvideOffer`/`Offer`, `ProvideAnswer`/`Answer`, `ProvideICECandidates`/`ICECandidates`, `EndSession`/`End` — carried as JSON over WebSocket | `webrtc-provider-cluster.xml`, `webrtc-requestor-cluster.xml` | Two browser tabs call each other through your server |
 
-**Concepts:** SFU vs MCU vs mesh, why SFU must terminate SRTP, simulcast vs SVC,
-congestion control.
+## Phase 3 — ICE, the full agent  *(camera and phone are both behind NAT)*
 
----
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **13** | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
+| **14** | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, transceivers/directions, `a=setup:actpass/active/passive` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842 | Chrome accepts your SDP |
+| **15** | Candidate gathering: host + srflx (your STUN client), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives your candidates one by one |
+| **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, check pacing | RFC 8445 §6–7 | Checks succeed both ways |
+| **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
+| **18** | mDNS candidates: resolve Chrome's `xxxx.local` names (multicast DNS by hand) | RFC 6762, draft-ietf-mmusic-mdns-ice-candidates | Connects using only `.local` host candidates |
 
-## Phase 5 — Complete the picture (optional)
+## Phase 4 — Security
 
-| # | Build | Read |
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **19** | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
+| **20** | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint in SDP (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
+| **21** | DTLS client **and** server over your socket (mbedTLS): handshake flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
+| **22** | DTLS-SRTP: `use_srtp` extension, key export → master keys + salts | RFC 5764 §4 | Keys match on both sides |
+| **23** | **SRTP/SRTCP by hand**: key derivation, AES-128-CM keystream, HMAC-SHA1-80 auth tag, ROC, replay protection (AEAD-GCM after) | RFC 3711 §3–4, App. B; RFC 7714 | RFC test vectors pass |
+
+## Phase 5 — Video send, H.264  *(the camera's main job)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **24** | H.264 Annex-B reader: NAL units, SPS/PPS/IDR (`ffmpeg`-made `.h264`) | H.264 Annex B, RFC 6184 §1.3 | NAL types listed |
+| **25** | RTP packetizer: single NAL, **FU-A**, **STAP-A**; `profile-level-id`, `packetization-mode=1` | RFC 6184 §5–6, RFC 3550 §5 | Wireshark decodes H.264 |
+| **26** | 90 kHz timestamps, marker bit, **pacing** | RFC 3550 §5.1 | 🎉 **Chrome plays video from your peer** |
+| **27** | RTP header extensions: `mid`, `abs-send-time`, `transport-wide-cc` | RFC 8285, RFC 8843 §15 | Extensions negotiated + seen in Wireshark |
+| **28** | RTCP: SR, RR, SDES, compound packets; RTT from SR/RR | RFC 3550 §6 | RTT shown |
+| **29** | PLI/FIR → resend IDR (encoder hook) | RFC 4585 §6.3, RFC 5104 | Late joiner gets picture fast |
+| **30** | NACK → retransmission buffer, **RTX** stream (separate SSRC) | RFC 4585 §6.2, RFC 4588 | Clean video under 5 % loss |
+| **31** | **FEC**: ULPFEC (+ RED), then FlexFEC | RFC 5109, RFC 2198, RFC 8627 | Recovers loss without retransmit |
+| **32** | Bandwidth estimation: send-side from TWCC feedback (+ REMB) → target bitrate | draft-holmer-rmcat-transport-wide-cc, GCC draft | Bitrate tracks throttled link |
+
+## Phase 6 — Video receive  *(the other half of every concept)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **33** | Receive Chrome's camera: SRTP decrypt → RTP → H.264 depacketize → `.h264` file | RFC 6184 | `ffplay` shows your webcam |
+| **34** | Video jitter buffer: reordering, frame assembly, keyframe waiting; send NACK/PLI as receiver | RFC 3550 App. A.8 | Smooth under loss/reorder |
+| **35** | Receiver feedback: RR stats, TWCC feedback generation, REMB | RFC 3550 §6.4.2, TWCC draft | Chrome adapts its bitrate to you |
+
+## Phase 7 — Audio, both ways
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **36** | Opus send (pre-encoded file), 48 kHz clock; G.711 (PCMU) as the simplest codec | RFC 7587, RFC 3551 | Chrome plays audio |
+| **37** | Receive talk-back audio: depacketize, audio jitter buffer, DTX/comfort noise | RFC 7587, RFC 3389 | Browser mic → file on your side |
+| **38** | A/V sync: RTP ↔ NTP mapping in SR; audio-level header extension | RFC 3550 §6.4.1, RFC 6464 | Lips match |
+
+## Phase 8 — DataChannel: SCTP over DTLS, by hand
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **39** | SCTP packet: common header, chunks, **CRC-32C** | RFC 9260 §3, App. B | Wireshark decodes your SCTP |
+| **40** | Association setup over DTLS: INIT / INIT-ACK / COOKIE-ECHO / COOKIE-ACK (state cookie) | RFC 9260 §5, RFC 8261 | Association established with Chrome |
+| **41** | Reliable delivery: DATA, TSN, SACK, retransmission timer, gap reports | RFC 9260 §6 | Messages survive loss |
+| **42** | **DCEP**: DATA_CHANNEL_OPEN / ACK, stream ids, PPIDs (string/binary) | RFC 8832, RFC 8831 | 🎉 **Chat with Chrome** |
+| **43** | Ordered vs unordered; **partial reliability** (`maxRetransmits`, `maxPacketLifetime`) via FORWARD-TSN | RFC 3758, RFC 8831 §6 | Unreliable channel drops stale messages |
+| **44** | Fragmentation/reassembly, large messages, flow control (rwnd, `bufferedAmount`), congestion window | RFC 9260 §6.9, §7 | 10 MB file transfer |
+| **45** | Channel close: stream reset | RFC 6525 | `channel.close()` works both ways |
+
+## Phase 9 — TURN  *(viewer on cellular, camera at home)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **46** | TURN server: Allocate + long-term auth (`md5`), nonce/realm, Refresh | RFC 8656 §5–7, RFC 8489 §9.2 | Chrome gets `relay` candidates |
+| **47** | Permissions, Send/Data indications | RFC 8656 §9–11 | Packets relayed |
+| **48** | ChannelBind / ChannelData | RFC 8656 §12 | Two browsers call through YOUR relay |
+| **49** | TURN **client** in your ICE agent | RFC 8656 | 🎉 Your peer ↔ Chrome with `iceTransportPolicy:'relay'` |
+| **50** | TURN over **TCP/TLS** (firewalls) + ICE-TCP candidates | RFC 8656 §3.1, RFC 6062, RFC 6544 | Works with UDP blocked |
+
+## Phase 10 — Session lifecycle
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **51** | Renegotiation: add/remove tracks, transceivers, direction changes | RFC 8829 §5.2–5.4 | Add audio mid-call |
+| **52** | ICE restart (network change), teardown (`EndSession`) | RFC 8445 §9 | Survives Wi-Fi reconnect |
+| **53** | Multiple viewers: one encoded stream → N sessions, per-session SRTP | — | 3 viewers at once |
+| **54** | Stats (getStats-like): bitrate, loss, jitter, RTT, frames | W3C webrtc-stats | Matches webrtc-internals |
+
+## Phase 11 — Multi-party: SFU, simulcast, VP8
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **55** | VP8 packetizer/depacketizer (picture id, keyframes) | RFC 7741 | VP8 send + receive work |
+| **56** | SFU: N peers, forwarding table, PLI/NACK routing, per-peer re-encryption | RFC 7667 | 3-way call through your SFU |
+| **57** | Simulcast receive (`rid`, `mid` ext) + layer switching with seq/ts/picture-id rewriting | RFC 8853, RFC 8852 | Switch quality without glitch |
+| **58** | SVC concepts (temporal layers) + per-subscriber BWE → layer choice | RFC 7741 §4.2 (TL0PICIDX) | Throttled viewer drops layer |
+
+## Phase 12 — ESP32-P4
+
+| # | Build | ✅ Done when |
 |---|---|---|
-| 5.1 | **Full ICE agent** (gather, pair, check, nominate) using YOUR TURN server | RFC 8445 §5–8 |
-| 5.2 | **Trickle ICE** | RFC 8838 |
-| 5.3 | **SCTP minimal** (INIT/COOKIE, DATA, SACK — over DTLS) | RFC 9260, RFC 8261 |
-| 5.4 | **DataChannel** (DCEP) | RFC 8831, RFC 8832 |
-| 5.5 | **ESP32 port**: lwIP sockets, mbedTLS, camera → VP8/H.264 (hardware JPEG/H.264 on S3/P4) | ESP-IDF docs |
+| **59** | Stack as an ESP-IDF component; lwIP sockets; mbedTLS HW crypto | Desktop file stream runs from ESP32 |
+| **60** | Camera capture + HW H.264 encoder; PLI → force IDR; BWE → bitrate | Live camera in Chrome |
+| **61** | Mic/speaker (Opus), PSRAM buffers, FreeRTOS task split, Wi-Fi power save off | Two-way audio, stable latency |
+
+## Phase 13 — Matter
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **62** | Implement `Signaling` with esp-matter **WebRTC Transport Provider** cluster | Offer/answer via Matter commands |
+| **63** | **Camera AV Stream Management**: stream allocation → encoder config | Controller picks resolution/bitrate |
+| **64** | End-to-end with a Matter controller (`matterjs-camera-viewer`) | 🎉 **Your stack, a Matter camera** |
+| **65** | Compare with esp-matter camera (KVS) on the same P4: module map, flash/RAM/PSRAM, time-to-first-frame | Numbers + comparison in Log |
 
 ---
+
+## Concept coverage — every WebRTC concept, and where you build it
+
+| Area | Concepts | Steps |
+|---|---|---|
+| Transport | UDP, event loop, single-port demux | 1, 19 |
+| NAT traversal | STUN, srflx, TURN (UDP/TCP/TLS), relay, ICE-TCP | 2–7, 46–50 |
+| ICE | gathering, priorities, checks, roles, nomination, trickle, consent, restart, mDNS | 15–18, 52 |
+| Signaling | offer/answer, SDP, BUNDLE, transceivers, renegotiation, Matter commands | 10–14, 51, 62 |
+| Security | DTLS handshake & roles, certificates, fingerprints, DTLS-SRTP, SRTP/SRTCP, GCM | 20–23 |
+| Media transport | RTP, RTCP (SR/RR/SDES/compound), header extensions, SSRC, timestamps | 25–28 |
+| Reliability | NACK, RTX, PLI/FIR, ULPFEC/RED, FlexFEC | 29–31, 34 |
+| Congestion control | pacing, TWCC, REMB, GCC, bitrate adaptation | 26, 32, 35, 58 |
+| Codecs & payloads | H.264, VP8, Opus, G.711 | 24–25, 36, 55 |
+| Receive pipeline | jitter buffers (video/audio), frame assembly, A/V sync | 33–38 |
+| DataChannel | SCTP association, TSN/SACK, partial reliability, DCEP, fragmentation, stream reset | 39–45 |
+| Multi-party | SFU, simulcast, SVC, layer switching | 56–58 |
+| Embedded + Matter | ESP-IDF port, HW encoder/crypto, Matter camera clusters | 8–9, 59–65 |
 
 ## Milestones
-
-- [ ] Public IP printed by your own STUN client
-- [ ] Chrome uses your STUN server
-- [ ] Two browsers call through your TURN server
-- [ ] ICE connected to your C++ peer
-- [ ] DTLS connected
-- [ ] Your webcam saved to `out.ivf`
-- [ ] Chrome plays video sent by your C++ peer
-- [ ] Two browsers talk through your SFU
-- [ ] Simulcast layer switching works
-- [ ] (optional) DataChannel chat
-- [ ] (optional) ESP32 peer
-
----
+- [x] Public IP from own STUN client
+- [x] Chrome uses own STUN server
+- [ ] ESP32 prints its public IP (Step 9)
+- [ ] Two tabs call through Matter-shaped signaling (Step 12)
+- [ ] ICE connected: your peer ↔ Chrome (Step 17)
+- [ ] DTLS connected (Step 20)
+- [ ] Chrome plays H.264 from your peer (Step 25)
+- [ ] Chrome's webcam saved by your peer (Step 33)
+- [ ] Two-way audio (Step 37)
+- [ ] DataChannel chat over your own SCTP (Step 42)
+- [ ] Connection through your TURN relay (Step 49)
+- [ ] 3-way call through your SFU (Step 56)
+- [ ] Live camera from ESP32-P4 (Step 60)
+- [ ] Your stack as a Matter camera (Step 64)
 
 ## Reading list
-- **webrtcforthecurious.com** — read the chapter matching each phase
+- **webrtcforthecurious.com** — the chapter matching each phase
 - RFCs listed per step (only the cited sections)
-- Wireshark display filters: `stun`, `dtls`, `rtp`, `rtcp`, `classicstun`
-  (RTP: *Analyze → Enable heuristic → rtp_udp*)
+- Matter 1.5 spec: Cameras chapter (WebRTC Transport, Camera AV Stream Management)
+- Wireshark filters: `stun`, `dtls`, `rtp`, `rtcp` (RTP: *Analyze → Enable heuristic → rtp_udp*)
 
 ---
 
@@ -216,3 +259,12 @@ congestion control.
 - Message type = method + 2 class bits interleaved: Binding request `0x0001`, indication `0x0011`, success `0x0101`, error `0x0111`.
 - SOFTWARE (`0x8022`) is optional and informational only. Attribute types `≥ 0x8000` are comprehension-optional (safe to ignore); `< 0x8000` are comprehension-required (unknown → reject with error 420).
 - On localhost the "public" address is just 127.0.0.1 — there's no NAT in between.
+
+### Step 5 — Chrome uses own STUN server
+- Configured `iceServers: [{urls:'stun:192.168.0.137:3478'}]`; `createOffer` + `setLocalDescription` starts ICE **candidate gathering**. A data channel is enough to trigger it (no camera needed).
+- Chrome sent a Binding Request to my server from the same socket it would use for media → host and srflx share the port (62458). The NAT mapping STUN discovers is the one media will use.
+- **host** candidate is hidden as `<uuid>.local` (mDNS) so web pages can't learn the private IP. Priority `2113937151` → type preference 126.
+- **srflx** candidate `192.168.0.137 62458 typ srflx raddr 0.0.0.0 rport 0`, `url: stun:192.168.0.137:3478` — from my server. Priority `1677729535` → type preference 100 (host is tried first). `raddr` blanked for privacy.
+- On a LAN the srflx equals the LAN IP (no NAT); behind a real NAT it would be the public IP. Chrome simply trusts what the STUN server reports.
+- chrome://webrtc-internals: must be open *before* the RTCPeerConnection is created; shows config, event log (`createOffer`, `setLocalDescription`, `onicecandidate`, `icegatheringstatechange`), signaling state `new → have-local-offer`. The empty `onicecandidate` = end of gathering. Candidate grid stays empty until there is a remote peer.
+- `open -a "Google Chrome" "web/stun.html?..."` fails — `open` treats `?…` as part of the filename; use a full `file://` URL.

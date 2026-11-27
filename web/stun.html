@@ -1,0 +1,93 @@
+<!doctype html>
+<!--
+  Step 5 — make Chrome use YOUR STUN server.
+
+  Open this file directly in Chrome (file:// is fine — no camera, no web server needed):
+    open -a "Google Chrome" "file://$PWD/web/stun.html?stun=$(ipconfig getifaddr en0):3478"
+  (a plain path won't work: `open` treats "?stun=..." as part of the file name)
+
+  What happens:
+    1. We create an RTCPeerConnection configured with your STUN server.
+    2. createOffer + setLocalDescription starts ICE CANDIDATE GATHERING.
+    3. Chrome sends a STUN Binding Request from each network interface to your
+       server (watch the stun_server terminal), and turns each answer into a
+       "srflx" candidate.
+    4. Every candidate Chrome finds is printed below. This is exactly the list a
+       real app would send to the other peer via signaling.
+
+  Expect two candidates:
+    host   xxxxxxxx-....local:PORT  -> your LAN address, HIDDEN behind a random mDNS
+                                       name so web pages can't learn your private IP
+    srflx  <ip>:PORT                -> what YOUR STUN server reported. On the same
+                                       LAN this is your LAN IP and the same PORT
+                                       (no NAT in between); behind a real NAT it
+                                       would be your public IP.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Step 5 — STUN in Chrome</title>
+<style>
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 16px; background: #fff; color: #111; }
+  input { font: inherit; width: 220px; }
+  pre { background: #f4f4f4; padding: 12px; white-space: pre-wrap; }
+  .host { color: #555; } .srflx { color: #0a7d24; font-weight: bold; }
+  .relay { color: #0645ad; } .err { color: #b00020; }
+</style>
+</head>
+<body>
+<p>STUN server: <input id="server"> <button id="go">Gather candidates</button></p>
+<pre id="log"></pre>
+<script>
+const log = (text, cls = '') => {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = text;
+  document.getElementById('log').appendChild(line);
+  console.log(text);   // also visible with --enable-logging
+};
+
+const serverInput = document.getElementById('server');
+serverInput.value = new URLSearchParams(location.search).get('stun') || '192.168.0.137:3478';
+
+// Kept alive after gathering so chrome://webrtc-internals can show it.
+let pc = null;
+
+async function gather() {
+  if (pc) pc.close();
+  document.getElementById('log').textContent = '';
+  const url = 'stun:' + serverInput.value;
+  log('iceServers: ' + url);
+
+  pc = new RTCPeerConnection({ iceServers: [{ urls: url }] });
+
+  // Something must be negotiated or Chrome won't gather at all.
+  // A data channel is the simplest thing that needs no camera permission.
+  pc.createDataChannel('probe');
+
+  const t0 = performance.now();
+  pc.onicecandidate = (e) => {
+    const ms = (performance.now() - t0).toFixed(0).padStart(4);
+    if (!e.candidate) { log(`[${ms} ms] gathering complete`); return; }
+    const c = e.candidate;
+    // c.candidate looks like:
+    // "candidate:842163049 1 udp 1677729535 49.36.1.2 61234 typ srflx raddr 0.0.0.0 rport 0 ..."
+    //             foundation  comp proto priority  address  port      type  related address
+    if (!c.candidate) return;   // end-of-candidates marker for a single m-line
+    log(`[${ms} ms] ${c.type.padEnd(5)} ${c.address}:${c.port}  (${c.protocol})\n` +
+        `          ${c.candidate}`, c.type);
+  };
+
+  // Fires when a STUN server didn't answer or answered with an error.
+  pc.onicecandidateerror = (e) => {
+    log(`ICE error: ${e.url} code=${e.errorCode} ${e.errorText}`, 'err');
+  };
+
+  await pc.setLocalDescription(await pc.createOffer());
+}
+
+document.getElementById('go').onclick = gather;
+gather();
+</script>
+</body>
+</html>
