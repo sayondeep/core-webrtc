@@ -4,16 +4,18 @@
 runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 
 ```
-  Matter controller (phone / matterjs-camera-viewer)
-        │  Matter commands: SolicitOffer / ProvideOffer / ProvideAnswer /
-        │                   ProvideICECandidates / EndSession   (+ Offer/Answer/ICECandidates/End back)
-        ▼
-  ┌────────────────────── YOUR CAMERA STACK (C++) ──────────────────────┐
-  │ signaling iface → SDP → ICE (STUN/TURN client) → DTLS → SRTP → RTP   │
-  │                                   H.264 + Opus ← encoder / mic       │
-  └──────────────────────────────────────────────────────────────────────┘
-        ▲ media (UDP, direct or via TURN relay)
-  Viewer (Chrome on desktop for testing, Matter controller later)
+  Matter controller (phone / matterjs-camera-viewer)          Chrome test page
+        │ Matter commands (ProvideOffer, Answer, …)                 │ JSON over WebSocket
+        ▼                                                           ▼
+  ┌─ Matter adapter (ESP only) ─┐                     ┌─ WebSocket harness (desktop) ─┐
+  └──────────────┬──────────────┘                     └───────────────┬───────────────┘
+                 └──────────────────────┬─────────────────────────────┘
+                     generic PeerConnection API (standard WebRTC names)
+  ┌───────────────────── GENERIC WEBRTC STACK (C++, src/) ──────────────────┐
+  │ SDP → ICE (STUN/TURN client) → DTLS → SRTP → RTP/RTCP                    │
+  │                      H.264 + Opus ← MediaSource (file / camera / mic)    │
+  └───────────────────────────────────────────────────────────────────────────┘
+        ▲ media (UDP, direct or via TURN relay) to the viewer
 ```
 
 ---
@@ -25,7 +27,8 @@ runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 | Language | C++17, CMake on desktop; same sources build as an ESP-IDF component later |
 | Libraries | **None**, except **mbedTLS** (DTLS + AES) — ships in ESP-IDF with HW crypto |
 | ESP32-portable | No exceptions, no RTTI (ESP-IDF defaults); platform layer for sockets / time / random; BSD sockets only (lwIP) |
-| Signaling | Behind an interface shaped like the Matter WebRTC Transport commands — WebSocket on desktop, Matter on device |
+| Layering | The stack is a **generic WebRTC stack** with a standard PeerConnection-style API (`create_offer`, `set_remote_description`, `add_ice_candidate`, …). It never includes Matter or ESP-IDF headers. Matter is an **adapter** in the ESP application layer; a WebSocket harness plays the same role on the desktop |
+| Matter-centric | Means the generic stack has every **capability** a Matter camera needs (both offer/answer roles, trickle ICE, ICE servers per session, several sessions, `m=` line per stream with `a=rid`, RFC 7728, close reasons) — not that it uses Matter's names |
 | Test peer | Chrome (desktop), then Matter controller |
 | Tools | Wireshark, `ffmpeg`/`ffplay`, `chrome://webrtc-internals`, lldb |
 | References (read, never link) | **KVS WebRTC C SDK** (`~/esp/esp-port-for-amazon-kvs-sdk`, used by esp-matter camera), libdatachannel, Pion |
@@ -135,12 +138,28 @@ on desktop and ESP32 alike:
 | Interface | Core implementation | Track B plug-ins |
 |---|---|---|
 | `platform::` (socket, time, random, log) | POSIX (macOS), ESP-IDF / lwIP | — |
-| `Signaling` (Matter-shaped commands) | WebSocket harness, Matter Provider cluster | — |
+| `PeerConnection` API (generic) driven by a signaling adapter | WebSocket harness (desktop), Matter adapter (ESP) | WHIP or other signaling |
 | `MediaSource` / `MediaSink` | `.h264`/`.opus` files, P4 camera + encoder, mic/speaker | — |
 | `Packetizer` / `Depacketizer` | H.264, Opus | VP8, HEVC, G.711 |
 | Candidate gatherers | host, srflx, relay (UDP) | mDNS, TURN-TCP/TLS, ICE-TCP |
 | RTP sender/receiver add-ons | NACK retransmit buffer, PLI, audio jitter buffer | header ext, TWCC/GCC/REMB, RTX, FEC, video receive |
 | Session add-ons | N viewers, ICE restart | SCTP DataChannel, renegotiation, stats, SRTP-GCM, SFU |
+
+### Where code lives
+
+```
+src/                      generic WebRTC stack — portable C++, no Matter, no ESP-IDF
+  platform/               the only OS-specific code (POSIX / ESP-IDF)
+apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
+esp32/
+  boards/                 board configs (P4 + C6 core board)
+  components/wr/          src/ built as an ESP-IDF component
+  components/wr_media/    ESP-specific media: camera + hardware encoder, mic, speaker   (Steps 35–41)
+  components/wr_matter/   Matter adapter: cluster delegates → generic PeerConnection API (Step 48)
+  matter_camera/          the camera application                                         (Steps 48–50)
+```
+
+Dependencies point one way: the adapter knows Matter and the stack; the stack knows neither Matter nor ESP-IDF.
 
 ---
 
@@ -165,13 +184,13 @@ on desktop and ESP32 alike:
 | **8** ✅ | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
 | **9** ✅ | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
-## A3 — Signaling, Matter-shaped  *(desktop test harness)*
+## A3 — Signaling  *(generic; the desktop test harness)*
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **10** ✅ | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
 | **11** | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
-| **12** | `Signaling` interface mirroring Matter: `SolicitOffer`, `ProvideOffer`/`Offer`, `ProvideAnswer`/`Answer`, `ProvideICECandidates`/`ICECandidates`, `EndSession`/`End`; session IDs, EndReason; all three flows (normal, standby/SolicitOffer, camera-initiated) | spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
+| **12** | Generic signaling: JSON messages `offer`, `answer`, `candidate`, `bye` (+ `request-offer`) relayed between peers in a room, matching the browser's own objects one to one; exercises the three flows a camera needs (viewer offers · camera offers on request · camera initiates) | RFC 8829 §3 (JSEP overview), spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
 
 ## A4 — ICE, the full agent
 
@@ -179,7 +198,7 @@ on desktop and ESP32 alike:
 |---|---|---|---|
 | **13** | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
 | **14** | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
-| **15** | Candidate gathering: host + srflx (ICE servers + `ICETransportPolicy` from the command), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
+| **15** | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
 | **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
 | **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
 
@@ -254,7 +273,7 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 
 | # | Build | ✅ Done when |
 |---|---|---|
-| **48** | `Signaling` over esp-matter **WebRTC Transport Provider** server + **Requestor** client: all three flows, CurrentSessions, EndReason | Offer/answer via Matter commands |
+| **48** | **Matter adapter** (`esp32/components/wr_matter`, outside the stack): WebRTC Transport **Provider** server + **Requestor** client delegates translate commands to the generic API — `ProvideOffer` → `set_remote_description` + `create_answer` → `Answer`; `SolicitOffer` → `create_offer` → `Offer`, then `ProvideAnswer`; `ProvideICECandidates`/`ICECandidates` ↔ `add_ice_candidate`/`on_ice_candidate`; `EndSession`/`End` ↔ `close(reason)`. Session-ID table, CurrentSessions, EndReason mapping live here | Offer/answer via Matter commands |
 | **49** | **Camera AV Stream Management**: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
 | **50** | End-to-end with `matterjs-camera-viewer`: **in-home** (host candidates, no STUN/TURN), then **out-of-home** (ICEServers from the command) | 🎉 **Your stack, a Matter camera** |
 | **51** | Compare with esp-matter camera (KVS) on the same P4: module map, flash/RAM/PSRAM, time-to-first-frame | Numbers in Log |
@@ -294,7 +313,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 | Transport | UDP, event loop, single-port demux | 1, 18 |
 | NAT traversal | STUN, srflx, TURN (UDP), relay · TURN TCP/TLS, ICE-TCP | 2–7, 42–44 · B4 |
 | ICE | gathering, priorities, checks, roles, nomination, trickle, consent, restart · mDNS | 15–17, 47 · B4 |
-| Signaling | offer/answer, SDP, BUNDLE, `a=rid`, Matter commands + flows · renegotiation | 10–14, 48 · B5 |
+| Signaling | offer/answer (JSEP), SDP, BUNDLE, `a=rid`, generic signaling, Matter adapter · renegotiation | 10–14, 48 · B5 |
 | Security | DTLS & roles, certificates, fingerprints, DTLS-SRTP, SRTP/SRTCP, replay · GCM | 19–22 · B5 |
 | Media transport | RTP, RTCP (SR/RR/SDES/compound), SSRC, timestamps · header extensions | 30–32 · B1 |
 | Reliability | NACK retransmit, PLI/FIR · RTX, FEC | 33–34 · B1 |
@@ -312,7 +331,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - [x] Public IP from own STUN client (Step 3)
 - [x] Chrome uses own STUN server (Step 5)
 - [x] ESP32 prints its public IP (Step 9)
-- [ ] Two tabs call through Matter-shaped signaling (Step 12)
+- [ ] Two tabs call through your signaling server (Step 12)
 - [ ] ICE connected: your peer ↔ Chrome (Step 17)
 - [ ] DTLS connected (Step 20)
 - [ ] `ffplay` plays a file from your own H.264 encoder (Step 28)
@@ -440,3 +459,8 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Small TCP details: `TCP_NODELAY` (no Nagle delay for small signaling messages); SIGPIPE avoided with `SO_NOSIGPIPE` (macOS) / `MSG_NOSIGNAL` (Linux); lwIP has no signals.
 - Chrome opens a new TCP connection per request here (we answer `Connection: close`) and asks for `/favicon.ico` on its own. `/whoami` returns the client's address as the server saw it — the STUN idea over HTTP.
 - The new code also compiles for the ESP32-P4 (same BSD calls on lwIP).
+
+### Plan review — generic stack, Matter as an adapter
+- The stack is a **generic WebRTC stack** with a standard PeerConnection-style API; it never includes Matter or ESP-IDF headers. Matter's spec is itself a thin wrapper around JSEP offer/answer (its candidate and ICE-server structs mirror the browser API), so each command maps to one generic call.
+- The **Matter adapter** lives in the ESP application layer (`esp32/components/wr_matter`): cluster delegates translate commands to the generic API and back; session IDs, stream allocation and EndReason mapping stay there.
+- "Matter-centric" = the stack has every capability a Matter camera needs, not Matter's names. The desktop WebSocket harness uses neutral JSON messages and exercises the same three flows.
