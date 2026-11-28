@@ -1,0 +1,96 @@
+// http.h — a minimal HTTP/1.1 server-side codec (RFC 9112), Step 10.
+//
+// An HTTP request is plain text over TCP:
+//
+//   GET /index.html HTTP/1.1\r\n          <- request line: method, target, version
+//   Host: 192.168.0.137:8080\r\n          <- headers, one per line: "Name: value"
+//   User-Agent: Mozilla/5.0 ...\r\n
+//   \r\n                                   <- EMPTY LINE = end of headers
+//   [body, exactly Content-Length bytes]  <- only if a Content-Length header says so
+//
+// and the response has the same shape:
+//
+//   HTTP/1.1 200 OK\r\n                    <- status line
+//   Content-Type: text/html\r\n
+//   Content-Length: 1234\r\n
+//   \r\n
+//   <1234 bytes of body>
+//
+// FRAMING — how the receiver finds the end of a message in TCP's byte stream:
+//   headers end at the first "\r\n\r\n"; the body is exactly Content-Length bytes.
+// Because TCP has no message boundaries, the parser is INCREMENTAL: feed it
+// whatever recv() returned, and it answers NeedMore / Complete / Error.
+//
+// Why we need HTTP at all: it serves the test page to the browser, and the
+// WebSocket connection of Step 11 starts life as an HTTP request ("Upgrade").
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace wr::http {
+
+struct Request {
+  std::string method;   // "GET"
+  std::string target;   // "/index.html?x=1"
+  std::string version;  // "HTTP/1.1"
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+
+  // Header names are case-insensitive (RFC 9110 §5.1): "Host" == "host".
+  // Returns nullptr if the header is absent.
+  const std::string* header(const std::string& name) const;
+
+  // The target without the "?query" part.
+  std::string path() const;
+};
+
+enum class ParseStatus { NeedMore, Complete, Error };
+
+class RequestParser {
+ public:
+  // Limits protect a small device from a client that never stops sending.
+  static constexpr size_t kMaxHeaderBytes = 8 * 1024;
+  static constexpr size_t kMaxBodyBytes = 1024 * 1024;
+
+  // Feed bytes exactly as recv() delivered them — any fragment size.
+  ParseStatus feed(const uint8_t* data, size_t len);
+
+  // Valid once feed() returned Complete.
+  const Request& request() const { return req_; }
+
+  // Bytes that arrived AFTER the end of this request: the start of the next
+  // request, or (after a WebSocket upgrade) the first WebSocket frames.
+  std::string take_leftover();
+
+  void reset();  // ready for the next request on the same connection
+
+ private:
+  bool parse_head(const std::string& head);
+
+  std::string buf_;
+  Request req_;
+  bool head_done_ = false;
+  size_t body_len_ = 0;
+  ParseStatus status_ = ParseStatus::NeedMore;
+};
+
+struct Response {
+  int status = 200;
+  std::string reason = "OK";
+  std::vector<std::pair<std::string, std::string>> headers;
+  std::string body;
+
+  // Adds Content-Length automatically (unless the status forbids a body, e.g. 101).
+  std::string serialize() const;
+};
+
+Response text_response(int status, const std::string& reason, const std::string& text);
+
+const char* mime_type(const std::string& path);  // by file extension
+
+}  // namespace wr::http

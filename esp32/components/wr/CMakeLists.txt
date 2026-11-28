@@ -13,6 +13,8 @@ idf_component_register(
     ${WR_ROOT}/src/crypto/crc32.cpp
     ${WR_ROOT}/src/crypto/sha1.cpp
     ${WR_ROOT}/src/crypto/hmac.cpp
+    ${WR_ROOT}/src/core/tcp.cpp
+    ${WR_ROOT}/src/http/http.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

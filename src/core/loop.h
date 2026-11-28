@@ -31,7 +31,16 @@ class EventLoop {
 
   // Call `cb` whenever `fd` has data to read.
   void watch_readable(int fd, Callback cb);
-  void unwatch(int fd);
+
+  // Step 10 — call `cb` whenever `fd` can accept more data to send.
+  // UDP never needs this (a datagram is sent whole or dropped). TCP does: if
+  // the peer reads slowly, send() takes only part of our data and we must wait
+  // for room. Watch only while data is pending — a socket with an empty send
+  // buffer is ALWAYS writable, so a permanent watch would spin the loop.
+  void watch_writable(int fd, Callback cb);
+  void unwatch_writable(int fd);
+
+  void unwatch(int fd);  // stop watching fd for anything (call before closing it)
 
   // One-shot timer. To repeat, re-arm from inside the callback.
   TimerId add_timer(int64_t delay_ms, Callback cb);
@@ -50,6 +59,7 @@ class EventLoop {
   };
 
   std::map<int, Callback> readers_;
+  std::map<int, Callback> writers_;
   std::map<TimerId, Timer> timers_;
   TimerId next_timer_id_ = 1;
   bool running_ = false;

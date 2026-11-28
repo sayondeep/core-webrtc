@@ -169,7 +169,7 @@ on desktop and ESP32 alike:
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **10** | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
+| **10** ✅ | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
 | **11** | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
 | **12** | `Signaling` interface mirroring Matter: `SolicitOffer`, `ProvideOffer`/`Offer`, `ProvideAnswer`/`Answer`, `ProvideICECandidates`/`ICECandidates`, `EndSession`/`End`; session IDs, EndReason; all three flows (normal, standby/SolicitOffer, camera-initiated) | spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
 
@@ -429,3 +429,14 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Video encoding gets its own hands-on phase (Steps 23–29) right before the packetizer: YUV, transform + quantisation, motion, Exp-Golomb, an H.264 analyzer, an own I_PCM encoder, an encoder lab.
 - Live view and recording at 1080p30 together = **one shared encode** fanned out by a frame bus (Matter's `ReferenceCount`), not two encodes. Cost: one bitrate for all, PLI keyframes land in the recording, pre-roll needs the encoder running.
 - Extra viewers cost network, not encoder. esp-hosted's measured uplink: P4+C6 (2.4 GHz) UDP 50 / TCP 32 Mbit/s; P4+C5 (5 GHz) UDP 67 / TCP 23 Mbit/s. Remote multi-viewer is meant to go through an ecosystem SFU ("remote fan-out").
+
+### Step 10 — TCP + minimal HTTP server
+- Signaling must be reliable (an SDP missing one byte is useless), so it runs over **TCP**; media stays on UDP. On the camera, Matter's CASE session is that reliable channel.
+- TCP vs UDP: a handshake and one socket per client (`listen` → `accept`); a **byte stream with no message boundaries** (one send may arrive as several reads, or several sends as one); loss is retransmitted in order; `recv() == 0` means the peer closed.
+- No boundaries → every protocol on TCP needs **framing**. HTTP: headers end at `\r\n\r\n`, the body is exactly `Content-Length` bytes. The parser is incremental: feed fragments, get NeedMore / Complete / Error; leftover bytes belong to the next message.
+- HTTP is plain text: request line (`GET /path HTTP/1.1`), `Name: value` headers (names case-insensitive), empty line, optional body; the response mirrors it with a status line.
+- Sending can stall: `send()` may accept only part of the data. Keep the rest, watch the socket for **writable**, flush, then stop watching (an idle socket is always writable). Verified with a 30 MB file to a rate-limited client (checksums equal).
+- Untrusted input again: header and body size limits, digits-only `Content-Length`, `..` rejected in paths, malformed request → 400.
+- Small TCP details: `TCP_NODELAY` (no Nagle delay for small signaling messages); SIGPIPE avoided with `SO_NOSIGPIPE` (macOS) / `MSG_NOSIGNAL` (Linux); lwIP has no signals.
+- Chrome opens a new TCP connection per request here (we answer `Connection: close`) and asks for `/favicon.ico` on its own. `/whoami` returns the client's address as the server saw it — the STUN idea over HTTP.
+- The new code also compiles for the ESP32-P4 (same BSD calls on lwIP).

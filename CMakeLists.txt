@@ -29,6 +29,9 @@ add_library(wr STATIC
   # Step 7 — MESSAGE-INTEGRITY
   src/crypto/sha1.cpp
   src/crypto/hmac.cpp
+  # Step 10 — TCP + HTTP
+  src/core/tcp.cpp
+  src/http/http.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -37,6 +40,7 @@ add_executable(tests
   tests/test_main.cpp
   tests/test_stun.cpp
   tests/test_crypto.cpp
+  tests/test_http.cpp
 )
 target_link_libraries(tests wr)
 
@@ -49,3 +53,6 @@ target_link_libraries(stun_probe wr)
 
 add_executable(stun_server apps/stun_server.cpp) # Step 4
 target_link_libraries(stun_server wr)
+
+add_executable(http_server apps/http_server.cpp) # Step 10
+target_link_libraries(http_server wr)

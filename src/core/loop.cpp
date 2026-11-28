@@ -14,7 +14,14 @@ int64_t EventLoop::now_ms() { return platform::now_ms(); }  // Step 8: platform 
 
 void EventLoop::watch_readable(int fd, Callback cb) { readers_[fd] = std::move(cb); }
 
-void EventLoop::unwatch(int fd) { readers_.erase(fd); }
+void EventLoop::watch_writable(int fd, Callback cb) { writers_[fd] = std::move(cb); }
+
+void EventLoop::unwatch_writable(int fd) { writers_.erase(fd); }
+
+void EventLoop::unwatch(int fd) {
+  readers_.erase(fd);
+  writers_.erase(fd);
+}
 
 EventLoop::TimerId EventLoop::add_timer(int64_t delay_ms, Callback cb) {
   TimerId id = next_timer_id_++;
@@ -36,9 +43,13 @@ void EventLoop::run() {
       if (timeout < 0 || wait < timeout) timeout = int(wait);
     }
 
-    // 2. Sleep in poll() until a socket is readable or the timeout expires.
+    // 2. Sleep in poll() until a socket is readable/writable or the timeout expires.
+    //    A socket may be watched for both, so build one pollfd per fd.
+    std::map<int, short> wanted;
+    for (auto& [fd, cb] : readers_) wanted[fd] |= POLLIN;
+    for (auto& [fd, cb] : writers_) wanted[fd] |= POLLOUT;
     std::vector<pollfd> fds;
-    for (auto& [fd, cb] : readers_) fds.push_back(pollfd{fd, POLLIN, 0});
+    for (auto& [fd, events] : wanted) fds.push_back(pollfd{fd, events, 0});
 
     int n = ::poll(fds.data(), nfds_t(fds.size()), timeout);
     if (n < 0 && errno != EINTR) {
@@ -59,12 +70,22 @@ void EventLoop::run() {
       cb();
     }
 
-    // 4. Dispatch readable sockets.
+    // 4. Dispatch readable sockets. POLLHUP (peer closed) counts as readable:
+    //    the next recv() returns 0, which is how TCP reports "connection closed".
     for (auto& p : fds) {
-      if (!(p.revents & (POLLIN | POLLERR))) continue;
+      if (!(p.revents & (POLLIN | POLLERR | POLLHUP))) continue;
       auto it = readers_.find(p.fd);
       if (it == readers_.end()) continue;  // unwatched by an earlier callback
       Callback cb = it->second;            // copy: callback may unwatch itself
+      cb();
+    }
+
+    // 5. Dispatch writable sockets (Step 10): the kernel's send buffer has room again.
+    for (auto& p : fds) {
+      if (!(p.revents & (POLLOUT | POLLERR))) continue;
+      auto it = writers_.find(p.fd);
+      if (it == writers_.end()) continue;
+      Callback cb = it->second;
       cb();
     }
   }

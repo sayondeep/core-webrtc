@@ -1,0 +1,42 @@
+<!doctype html>
+<!--
+  Step 10 — this page is served by YOUR C++ HTTP server (apps/http_server.cpp).
+
+    ./build/http_server
+    open http://localhost:8080/
+
+  It then makes a second request, GET /whoami, and shows the answer:
+  the address the server saw this browser connect from.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Step 10 — your HTTP server</title>
+<style>
+  body { font: 15px ui-monospace, Menlo, monospace; margin: 24px; background: #fff; color: #111; }
+  pre { background: #f4f4f4; padding: 12px; white-space: pre-wrap; }
+  .ok { color: #0a7d24; font-weight: bold; }
+</style>
+</head>
+<body>
+<h3>Served by your C++ HTTP server</h3>
+<p>Every byte of this page travelled over a TCP socket your code accepted.</p>
+<pre id="log">asking the server who I am…</pre>
+<script>
+(async () => {
+  const log = document.getElementById('log');
+  const t0 = performance.now();
+  const resp = await fetch('/whoami');          // a second HTTP request, on a new TCP connection
+  const body = (await resp.text()).trim();
+  const ms = (performance.now() - t0).toFixed(1);
+
+  const headers = [...resp.headers].map(([k, v]) => `  ${k}: ${v}`).join('\n');
+  log.innerHTML =
+    `GET /whoami  ->  ${resp.status} ${resp.statusText}  (${ms} ms)\n` +
+    `response headers:\n${headers}\n\n` +
+    `the server saw me connect from: <span class="ok">${body}</span>\n\n` +
+    `(Same idea as a STUN Binding response in Step 4 — but over TCP + HTTP.)`;
+})();
+</script>
+</body>
+</html>
