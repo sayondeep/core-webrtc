@@ -1,6 +1,8 @@
 #include "stun/message.h"
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>  // Step 9: lwIP declares AF_INET / inet_ntop here, not in arpa/inet.h
 
 #include <cstring>
 

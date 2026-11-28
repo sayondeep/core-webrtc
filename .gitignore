@@ -1,2 +1,11 @@
 build/
 .DS_Store
+# ESP-IDF build outputs
+esp32/**/build/
+esp32/**/managed_components/
+# sdkconfig holds the Wi-Fi password — never commit it (sdkconfig.defaults is committed)
+esp32/**/sdkconfig
+esp32/**/sdkconfig.old
+# C6 esp-hosted slave firmware is generated from the component registry example
+esp32/c6_slave/
+esp32/**/sdkconfig.defaults.local

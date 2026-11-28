@@ -107,7 +107,7 @@ on desktop and ESP32 alike:
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **8** ✅ | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
-| **9** | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
+| **9** ✅ | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
 ## A3 — Signaling, Matter-shaped  *(desktop test harness)*
 
@@ -235,7 +235,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 ## Milestones
 - [x] Public IP from own STUN client (Step 3)
 - [x] Chrome uses own STUN server (Step 5)
-- [ ] ESP32 prints its public IP (Step 9)
+- [x] ESP32 prints its public IP (Step 9)
 - [ ] Two tabs call through Matter-shaped signaling (Step 12)
 - [ ] ICE connected: your peer ↔ Chrome (Step 17)
 - [ ] DTLS connected (Step 20)
@@ -336,3 +336,12 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - STUN transaction IDs must be **unpredictable** (RFC 8489) — a guessable txid lets an off-path attacker inject a fake response — so they now come from the CSPRNG, not `std::random_device`.
 - New tests feed malicious input: attribute claiming 500 bytes in an 8-byte body, 6-byte "header", sticky error flag. 21 tests pass.
 - Limit of a desktop-only pass: it can't catch header differences between macOS and lwIP — that's what the real ESP32 build in Step 9 is for.
+
+### Step 9 — 🎯 stun_probe on ESP32-P4 (Wi-Fi via C6, ESP-IDF 6.2)
+- The **same** `src/` and `apps/stun_probe.cpp` run on macOS and on the ESP32-P4. Only `esp32/stun_probe/main/main.cpp` is ESP-specific: bring up Wi-Fi, then call `stun_probe_main()` — the same function the Mac's `main()` calls. The stack is an ESP-IDF component that compiles the desktop sources directly (`esp32/components/wr`).
+- Result: `got IP 192.168.0.105` (host candidate) → STUN to Google → `182.74.241.53:64002` (srflx candidate), 20 ms RTT. Router preserved the port.
+- The first real ESP-IDF build caught what the desktop couldn't: `<poll.h>` doesn't exist (use `<sys/poll.h>`), lwIP has no `gai_strerror`, and lwIP declares `AF_INET`/`inet_ntop` in `<sys/socket.h>`, not `<arpa/inet.h>`.
+- ESP32-P4 has **no radio**. `esp_wifi_remote` keeps the normal `esp_wifi_*` API and forwards each call over **esp-hosted (SDIO)** to the ESP32-C6, which runs the real Wi-Fi. The C6 is flashed **once** with the esp-hosted slave (2.13.1); host and slave versions must match.
+- Board is the **ESP32-P4 + C6 Core Board**, not the Function EV board: SDIO CMD=52, CLK=51, D0–D3=50/49/48/47, C6 reset GPIO54. With Function-EV pins the P4 got `sdmmc_init_ocr … 0x107` = nobody answering on the bus.
+- Debugging lessons: read both chips' logs at the same time; a P4 crash loop keeps resetting the C6 (making it look dead); `0x49` ('I') during flashing means the target was running and logging instead of in download mode.
+- ESP-IDF 6.2 lives in a separate git worktree (`~/esp/esp-idf-v6.2`) so v5.5.5 stays intact for esp-matter/KVS. Wi-Fi credentials stay in a git-ignored `sdkconfig.defaults.local`. Flash at 2000000 baud.

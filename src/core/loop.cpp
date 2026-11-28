@@ -2,7 +2,7 @@
 
 #include "platform/platform.h"
 
-#include <poll.h>
+#include <sys/poll.h>  // Step 9: <poll.h> does not exist on ESP-IDF; <sys/poll.h> works everywhere
 
 #include <cerrno>
 #include <cstdio>

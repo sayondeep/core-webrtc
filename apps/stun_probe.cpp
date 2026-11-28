@@ -136,7 +136,9 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
   }
 }
 
-int main(int argc, char** argv) {
+// Step 9: the same function runs on macOS (called from main) and on the ESP32
+// (called from app_main after Wi-Fi is up) — the portability proof.
+int stun_probe_main(int argc, char** argv) {
   // Usage: stun_probe [host] [port] [--no-fp] [--user U --pass P]
   std::string host = "stun.l.google.com";
   uint16_t port = 19302;
@@ -222,3 +224,7 @@ int main(int argc, char** argv) {
   loop.run();
   return got_reply ? 0 : 1;
 }
+
+#ifndef ESP_PLATFORM
+int main(int argc, char** argv) { return stun_probe_main(argc, argv); }
+#endif

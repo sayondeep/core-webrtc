@@ -1,0 +1,13 @@
+# Step 9 — stun_probe app settings. Board settings (P4 + C6 core board, esp-hosted
+# SDIO pins) come from ../boards/esp32p4_c6_core_board.defaults.
+
+# Our code is plain C++17 and builds with exceptions/RTTI OFF (IDF default) —
+# stated explicitly so nobody turns them on by accident.
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n
+
+# stun_probe keeps a 1500-byte packet buffer + std::map on the stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# lwIP: SO_REUSEADDR is used by UdpSocket::bind().
+CONFIG_LWIP_SO_REUSE=y

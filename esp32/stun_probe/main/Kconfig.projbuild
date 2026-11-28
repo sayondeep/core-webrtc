@@ -1,0 +1,19 @@
+menu "WebRTC Step 9"
+
+    config WR_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+
+    config WR_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config WR_STUN_HOST
+        string "STUN server host"
+        default "stun.l.google.com"
+
+    config WR_STUN_PORT
+        int "STUN server port"
+        default 19302
+
+endmenu

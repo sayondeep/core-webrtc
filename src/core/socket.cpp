@@ -24,7 +24,11 @@ std::optional<SocketAddr> SocketAddr::resolve(const std::string& host, uint16_t 
   std::string port_str = std::to_string(port);
   int rc = getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
   if (rc != 0 || !res) {
+#ifdef ESP_PLATFORM
+    std::fprintf(stderr, "resolve(%s): getaddrinfo error %d\n", host.c_str(), rc);  // lwIP has no gai_strerror
+#else
     std::fprintf(stderr, "resolve(%s): %s\n", host.c_str(), gai_strerror(rc));
+#endif
     return std::nullopt;
   }
   SocketAddr a = from_raw(res->ai_addr, socklen_t(res->ai_addrlen));

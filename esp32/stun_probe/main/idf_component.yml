@@ -1,0 +1,13 @@
+# ESP32-P4 has no radio. esp_wifi_remote provides the normal esp_wifi_* API and
+# forwards each call over esp_hosted (SDIO) to the C6, which runs the real Wi-Fi.
+# Our code just calls esp_wifi_connect() as if Wi-Fi were local.
+dependencies:
+  idf: ">=6.0"
+  espressif/esp_wifi_remote:
+    version: "*"
+    rules:
+      - if: "target in [esp32p4, esp32h2]"
+  espressif/esp_hosted:
+    version: "~2.13"   # must match the C6 slave firmware (flashed: 2.13)
+    rules:
+      - if: "target in [esp32p4, esp32h2]"

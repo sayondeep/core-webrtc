@@ -1,0 +1,30 @@
+# ESP32-P4 + C6 Core Board — shared board config for every ESP project in this repo.
+# Include it from a project's CMakeLists.txt via SDKCONFIG_DEFAULTS (see stun_probe).
+#
+# Wi-Fi: the P4 has no radio. The on-board ESP32-C6 runs esp-hosted slave
+# firmware (2.13.1) and the P4 talks to it over SDIO (esp_wifi_remote + esp_hosted).
+#
+# Pins come from the internal esp_hosted_mcu preset ESP_HOSTED_P4_C6_CORE_BOARD
+# (the public esp_hosted 2.13 component has no preset for this board yet).
+# NOT the Function-EV pins (CLK18/CMD19/D0-D3 14-17) — those give
+# "sdmmc_init_ocr ... returned 0x107" (nobody answers on the SDIO bus).
+
+CONFIG_IDF_TARGET="esp32p4"
+
+# esp-hosted host side: SDIO to the C6
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_BUS_WIDTH=4
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=52
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=51
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=50
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=49
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=48
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=47
+# C6 EN driven by P4 GPIO54 (default active-high polarity works on this board)
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+
+# esp-hosted recommends a 1 kHz tick to avoid SDIO bus jitter
+CONFIG_FREERTOS_HZ=1000
