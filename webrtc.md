@@ -7,7 +7,7 @@ runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
   Matter controller (phone / matterjs-camera-viewer)          Chrome test page
         │ Matter commands (ProvideOffer, Answer, …)                 │ JSON over WebSocket
         ▼                                                           ▼
-  ┌─ Matter adapter (ESP only) ─┐                     ┌─ WebSocket harness (desktop) ─┐
+  ┌─ Matter adapter (ESP only) ─┐                     ┌─ WebSocket test harness ──────┐
   └──────────────┬──────────────┘                     └───────────────┬───────────────┘
                  └──────────────────────┬─────────────────────────────┘
                      generic PeerConnection API (standard WebRTC names)
@@ -27,7 +27,7 @@ runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 | Language | C++17, CMake on desktop; same sources build as an ESP-IDF component later |
 | Libraries | **None**, except **mbedTLS** (DTLS + AES) — ships in ESP-IDF with HW crypto |
 | ESP32-portable | No exceptions, no RTTI (ESP-IDF defaults); platform layer for sockets / time / random; BSD sockets only (lwIP) |
-| Layering | The stack is a **generic WebRTC stack** with a standard PeerConnection-style API (`create_offer`, `set_remote_description`, `add_ice_candidate`, …). It never includes Matter or ESP-IDF headers. Matter is an **adapter** in the ESP application layer; a WebSocket harness plays the same role on the desktop |
+| Layering | The stack is a **generic WebRTC stack** with a standard PeerConnection-style API (`create_offer`, `set_remote_description`, `add_ice_candidate`, …). It never includes Matter or ESP-IDF headers. Matter is an **adapter** in the ESP application layer; a WebSocket **test harness** plays the same role on the desktop, and on the P4 until the Matter adapter exists (Steps 36–47) |
 | Matter-centric | Means the generic stack has every **capability** a Matter camera needs (both offer/answer roles, trickle ICE, ICE servers per session, several sessions, `m=` line per stream with `a=rid`, RFC 7728, close reasons) — not that it uses Matter's names |
 | Test peer | Chrome (desktop), then Matter controller |
 | Tools | Wireshark, `ffmpeg`/`ffplay`, `chrome://webrtc-internals`, lldb |
@@ -184,12 +184,12 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | **8** ✅ | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
 | **9** ✅ | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
-## A3 — Signaling  *(generic; the desktop test harness)*
+## A3 — Signaling  *(generic; the test harness — desktop, and the P4 until Step 48)*
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **10** ✅ | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
-| **11** | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
+| **11** ✅ | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
 | **12** | Generic signaling: JSON messages `offer`, `answer`, `candidate`, `bye` (+ `request-offer`) relayed between peers in a room, matching the browser's own objects one to one; exercises the three flows a camera needs (viewer offers · camera offers on request · camera initiates) | RFC 8829 §3 (JSEP overview), spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
 
 ## A4 — ICE, the full agent
@@ -464,3 +464,16 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - The stack is a **generic WebRTC stack** with a standard PeerConnection-style API; it never includes Matter or ESP-IDF headers. Matter's spec is itself a thin wrapper around JSEP offer/answer (its candidate and ICE-server structs mirror the browser API), so each command maps to one generic call.
 - The **Matter adapter** lives in the ESP application layer (`esp32/components/wr_matter`): cluster delegates translate commands to the generic API and back; session IDs, stream allocation and EndReason mapping stay there.
 - "Matter-centric" = the stack has every capability a Matter camera needs, not Matter's names. The desktop WebSocket harness uses neutral JSON messages and exercises the same three flows.
+
+### Step 11 — WebSocket (handshake, frames, masking)
+- Where it fits: WebRTC does not define how offer, answer and candidates travel. WebSocket is our **test** signaling pipe (desktop, and on the P4 until the Matter adapter of Step 48 replaces it with Matter commands). It is not part of the stack.
+- Why not plain HTTP: HTTP is request → response, so the server cannot speak first. A WebSocket is one TCP connection that stays open and carries **messages** in both directions at any time — what trickle ICE needs.
+- It starts as HTTP: `GET` with `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key` (16 random bytes, Base64). The server answers `101 Switching Protocols` with `Sec-WebSocket-Accept = base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`. That proves the server understood WebSocket; it is not security.
+- After the 101 the same TCP connection carries **frames**: byte 0 = FIN + 3 reserved bits + 4-bit opcode; byte 1 = MASK bit + 7-bit length; length 126 → 16 more bits, 127 → 64 more bits; then a 4-byte mask key (if MASK); then the payload. This is the framing answer to "TCP has no boundaries" again.
+- Opcodes: text 1, binary 2, continuation 0 (data) · close 8, ping 9, pong 10 (control: ≤ 125 bytes, never fragmented, may arrive between the fragments of a message).
+- **Masking:** every client → server frame is XORed with a random 4-byte key; server → client frames are not. It protects old proxies from cache poisoning — it is not encryption (the key travels in the frame). A server must reject an unmasked client frame (close code 1002).
+- Fragmentation: a message may be split — first frame carries the opcode with FIN=0, then continuation frames, the last with FIN=1. Chrome sent 100 kB as a single frame.
+- Close handshake: a close frame (2-byte code + reason) is echoed, then TCP closes. Codes used: 1000 normal, 1002 protocol error, 1009 too big.
+- Untrusted input again: the length is checked from the header alone (a frame claiming 4 GB is rejected before any payload arrives); reserved bits and unknown opcodes are rejected.
+- Base64 by hand: 3 bytes → 4 characters of 6 bits each, `=` padding. Needed again for H.264 `sprop-parameter-sets` in SDP.
+- `WebServer` (`src/ws/server.h`) wraps the Step 10 loop into a reusable class: a connection starts in HTTP mode and can switch to WebSocket mode; bytes that arrive right after the upgrade request are handed to the frame parser.

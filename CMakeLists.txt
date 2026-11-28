@@ -32,6 +32,10 @@ add_library(wr STATIC
   # Step 10 — TCP + HTTP
   src/core/tcp.cpp
   src/http/http.cpp
+  # Step 11 — WebSocket
+  src/core/base64.cpp
+  src/ws/websocket.cpp
+  src/ws/server.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -41,6 +45,7 @@ add_executable(tests
   tests/test_stun.cpp
   tests/test_crypto.cpp
   tests/test_http.cpp
+  tests/test_ws.cpp
 )
 target_link_libraries(tests wr)
 
@@ -56,3 +61,6 @@ target_link_libraries(stun_server wr)
 
 add_executable(http_server apps/http_server.cpp) # Step 10
 target_link_libraries(http_server wr)
+
+add_executable(ws_echo_server apps/ws_echo_server.cpp) # Step 11
+target_link_libraries(ws_echo_server wr)

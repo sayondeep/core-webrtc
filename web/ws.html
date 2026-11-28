@@ -1,0 +1,76 @@
+<!doctype html>
+<!--
+  Step 11 — WebSocket echo against YOUR C++ server (apps/ws_echo_server.cpp).
+
+    ./build/ws_echo_server
+    open http://localhost:8080/ws.html
+
+  The page opens ws://<host>/ws, shows what the server pushes, and lets you send
+  messages. Watch the server terminal next to it: every frame is logged.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Step 11 — WebSocket</title>
+<style>
+  body { font: 14px ui-monospace, Menlo, monospace; margin: 24px; background: #fff; color: #111; }
+  input { font: inherit; width: 320px; }
+  button { font: inherit; }
+  pre { background: #f4f4f4; padding: 12px; white-space: pre-wrap; max-height: 60vh; overflow: auto; }
+  .in { color: #0a7d24; } .out { color: #0645ad; } .sys { color: #666; } .bad { color: #b00020; }
+</style>
+</head>
+<body>
+<h3>WebSocket to your C++ server</h3>
+<p>
+  <input id="msg" value="hello over a WebSocket">
+  <button id="send">Send</button>
+  <button id="big">Send 100 kB</button>
+  <button id="burst">Send 20 quickly</button>
+  <button id="close">Close</button>
+</p>
+<pre id="log"></pre>
+<script>
+const logEl = document.getElementById('log');
+const log = (text, cls = 'sys') => {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = text;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+
+const url = `ws://${location.host}/ws`;
+log(`connecting to ${url} …`);
+const ws = new WebSocket(url);
+const sentAt = new Map();   // message -> send time, to measure the round trip
+
+ws.onopen = () => log('open — the HTTP connection was upgraded (101 Switching Protocols)');
+ws.onmessage = (e) => {
+  const t = sentAt.get(e.data);
+  const rtt = t ? `  (round trip ${(performance.now() - t).toFixed(1)} ms)` : '  (pushed by the server)';
+  const shown = e.data.length > 80 ? `${e.data.length} characters` : `"${e.data}"`;
+  log(`<- ${shown}${rtt}`, 'in');
+  sentAt.delete(e.data);
+};
+ws.onclose = (e) => log(`closed: code=${e.code} clean=${e.wasClean}`, e.wasClean ? 'sys' : 'bad');
+ws.onerror = () => log('error', 'bad');
+
+function send(text) {
+  sentAt.set(text, performance.now());
+  ws.send(text);                       // the browser masks this frame with a random key
+  log(`-> ${text.length > 80 ? text.length + ' characters' : '"' + text + '"'}`, 'out');
+}
+
+document.getElementById('send').onclick = () => send(document.getElementById('msg').value);
+document.getElementById('big').onclick = () => send('x'.repeat(100000));   // > 65535: 64-bit length field
+document.getElementById('burst').onclick = () => { for (let i = 1; i <= 20; i++) send(`burst message ${i}`); };
+document.getElementById('close').onclick = () => ws.close(1000, 'bye');
+
+// For automated checks: run a small scripted exchange when ?auto is in the URL.
+if (location.search.includes('auto')) {
+  ws.addEventListener('open', () => { send('auto test'); send('x'.repeat(100000)); setTimeout(() => ws.close(1000, 'bye'), 500); });
+}
+</script>
+</body>
+</html>

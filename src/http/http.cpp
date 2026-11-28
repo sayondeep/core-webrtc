@@ -1,6 +1,7 @@
 #include "http/http.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 
 namespace wr::http {
@@ -151,6 +152,22 @@ const char* mime_type(const std::string& path) {
   if (ends_with(".png")) return "image/png";
   if (ends_with(".svg")) return "image/svg+xml";
   return "application/octet-stream";
+}
+
+Response file_response(const std::string& root, const std::string& url_path) {
+  // Never let a request climb out of the web root ("/../../etc/passwd").
+  if (url_path.find("..") != std::string::npos) return text_response(400, "Bad Request", "bad path\n");
+  std::string path = url_path == "/" ? "/index.html" : url_path;
+
+  std::FILE* f = std::fopen((root + path).c_str(), "rb");
+  if (!f) return text_response(404, "Not Found", "no such file\n");
+  Response r;
+  char buf[4096];
+  size_t n;
+  while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) r.body.append(buf, n);
+  std::fclose(f);
+  r.headers.emplace_back("Content-Type", mime_type(path));
+  return r;
 }
 
 }  // namespace wr::http

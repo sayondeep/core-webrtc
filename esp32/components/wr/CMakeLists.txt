@@ -15,6 +15,9 @@ idf_component_register(
     ${WR_ROOT}/src/crypto/hmac.cpp
     ${WR_ROOT}/src/core/tcp.cpp
     ${WR_ROOT}/src/http/http.cpp
+    ${WR_ROOT}/src/core/base64.cpp
+    ${WR_ROOT}/src/ws/websocket.cpp
+    ${WR_ROOT}/src/ws/server.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

@@ -93,4 +93,8 @@ Response text_response(int status, const std::string& reason, const std::string&
 
 const char* mime_type(const std::string& path);  // by file extension
 
+// Serve a file from `root` for a URL path ("/" -> "/index.html").
+// 400 for paths containing "..", 404 if the file doesn't exist.
+Response file_response(const std::string& root, const std::string& url_path);
+
 }  // namespace wr::http
