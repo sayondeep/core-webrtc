@@ -1,0 +1,264 @@
+<!doctype html>
+<!--
+  Step 12 — a call between two browser pages, set up through YOUR signaling server.
+
+    ./build/signaling_server
+    open http://localhost:8080/both.html                 (both pages side by side)
+    or   http://localhost:8080/call.html?role=camera     in one window
+    and  http://localhost:8080/call.html?role=viewer     in another
+
+  Options:  &room=NAME   (default "demo")
+            &cam         camera role: use the real webcam instead of the drawn test picture
+
+  The browser does ICE, DTLS, SRTP and the codec for us here. What this step
+  teaches is the ORDER of the calls and messages around them — the same order
+  your C++ stack must follow from Step 13 on:
+
+    offerer                                      answerer
+    createOffer()
+    setLocalDescription(offer)   ── offer ──►    setRemoteDescription(offer)
+                                                 createAnswer()
+    setRemoteDescription(answer) ◄── answer ──   setLocalDescription(answer)
+    onicecandidate               ── candidate ─► addIceCandidate()      (both ways,
+    addIceCandidate()            ◄─ candidate ── onicecandidate          as they are found)
+                       ...ICE checks, DTLS handshake, media: directly peer to peer...
+
+  Three ways to start, the three a Matter camera needs:
+    1. viewer offers            (Matter: ProvideOffer -> Answer)
+    2. viewer asks, camera offers (Matter: SolicitOffer -> Offer -> ProvideAnswer)
+    3. camera offers on its own  (camera-initiated session)
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Step 12 — call</title>
+<style>
+  body { font: 13px ui-monospace, Menlo, monospace; margin: 16px; background: #fff; color: #111; }
+  h3 { margin: 0 0 8px; }
+  button { font: inherit; margin: 0 4px 6px 0; }
+  video, canvas { width: 320px; height: 180px; background: #000; display: block; margin-bottom: 6px; }
+  #status { margin-bottom: 8px; color: #444; }
+  #log { background: #f4f4f4; padding: 10px; max-height: 55vh; overflow: auto; }
+  #log div { white-space: pre-wrap; word-break: break-all; }
+  .in { color: #0a7d24; } .out { color: #0645ad; } .sys { color: #666; } .bad { color: #b00020; } .state { color: #8a5a00; }
+  details { margin: 2px 0 6px 18px; } details pre { margin: 4px 0; font-size: 11px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h3 id="title"></h3>
+<canvas id="canvas" width="640" height="360" hidden></canvas>
+<video id="video" autoplay playsinline muted hidden></video>
+<div id="buttons"></div>
+<div id="status">not connected</div>
+<div id="log"></div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const role = params.get('role') === 'camera' ? 'camera' : 'viewer';
+const room = params.get('room') || 'demo';
+const auto = params.get('auto');          // scripted run, for automated checks
+document.getElementById('title').textContent = `${role.toUpperCase()}  (room "${room}")`;
+
+// ---------------------------------------------------------------- logging
+const logEl = document.getElementById('log');
+function log(text, cls = 'sys', sdp = null) {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = text;
+  logEl.appendChild(line);
+  if (sdp) {                               // click to read the whole SDP
+    const d = document.createElement('details');
+    d.innerHTML = '<summary>show SDP</summary>';
+    const pre = document.createElement('pre');
+    pre.textContent = sdp;
+    d.appendChild(pre);
+    logEl.appendChild(d);
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+  if (auto) console.log(`[${role}] ${text}`);
+}
+
+// One line that says what a signaling message carries.
+function describe(m) {
+  if (m.type === 'offer' || m.type === 'answer') {
+    const dir = (m.sdp.match(/^a=(sendrecv|sendonly|recvonly|inactive)/m) || [])[1];
+    const ufrag = (m.sdp.match(/^a=ice-ufrag:(.*)/m) || [])[1];
+    const mlines = (m.sdp.match(/^m=/gm) || []).length;
+    return `${m.type}  (${m.sdp.length} bytes of SDP: ${mlines} m-line, ${dir}, ice-ufrag ${ufrag})`;
+  }
+  if (m.type === 'candidate') return m.candidate ? `candidate  ${m.candidate.candidate}` : 'candidate  (end of candidates)';
+  return m.type + (m.peers !== undefined ? `  (peers already here: ${m.peers})` : '');
+}
+
+// ---------------------------------------------------------------- signaling channel
+const ws = new WebSocket(`ws://${location.host}/ws?room=${encodeURIComponent(room)}`);
+ws.onopen = () => log('signaling channel open');
+ws.onclose = () => log('signaling channel closed', 'bad');
+
+function sendMsg(m) {
+  ws.send(JSON.stringify(m));              // RTCSessionDescription / RTCIceCandidate serialize themselves
+  log('-> ' + describe(m), 'out', m.sdp);
+}
+
+// Messages are handled strictly ONE AFTER THE OTHER. The handlers are async
+// (setRemoteDescription takes a moment), and a candidate that arrives right
+// behind an offer must not reach addIceCandidate() before the offer is applied.
+let queue = Promise.resolve();
+ws.onmessage = (e) => {
+  const m = JSON.parse(e.data);
+  queue = queue.then(() => onMessage(m)).catch((err) => log('error: ' + err, 'bad'));
+};
+
+async function onMessage(m) {
+  log('<- ' + describe(m), 'in', m.sdp);
+  switch (m.type) {
+    case 'welcome':       if (m.peers > 0) await peerPresent(); break;
+    case 'peer-joined':   await peerPresent(); break;
+    case 'offer':         await answerOffer(m); break;
+    case 'answer':        await pc.setRemoteDescription(m); break;
+    case 'candidate':     if (pc) await pc.addIceCandidate(m.candidate ?? undefined); break;
+    case 'request-offer': if (role === 'camera') await sendOffer(); break;
+    case 'bye':
+    case 'peer-left':     hangUp(false); break;
+    case 'full':          log('this room already has two peers', 'bad'); break;
+  }
+}
+
+// ---------------------------------------------------------------- media (camera role only)
+const canvas = document.getElementById('canvas');
+const video = document.getElementById('video');
+let localStream = null;
+
+async function getLocalStream() {
+  if (localStream) return localStream;
+  if (params.has('cam')) {
+    localStream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.hidden = false;
+    video.srcObject = localStream;         // local preview
+    return localStream;
+  }
+  // No webcam needed: draw a test picture and capture the canvas as a video track.
+  // The clock makes delay visible when you compare camera and viewer side by side.
+  canvas.hidden = false;
+  const g = canvas.getContext('2d');
+  let frame = 0;
+  setInterval(() => {
+    frame++;
+    g.fillStyle = '#102040'; g.fillRect(0, 0, 640, 360);
+    g.fillStyle = '#30c060'; g.fillRect((frame * 6) % 640, 300, 60, 30);   // moving bar
+    g.fillStyle = '#fff'; g.font = '40px Menlo, monospace';
+    g.fillText(new Date().toISOString().slice(11, 23), 40, 150);
+    g.font = '24px Menlo, monospace';
+    g.fillText(`frame ${frame}`, 40, 200);
+  }, 33);
+  localStream = canvas.captureStream(30);
+  return localStream;
+}
+
+// ---------------------------------------------------------------- the peer connection
+let pc = null;
+let statsTimer = null;
+
+async function newPeerConnection() {
+  if (pc) hangUp(false);
+  // No ICE servers: host candidates only. That is the Matter in-home case
+  // (both devices on the same LAN). STUN/TURN come back in later steps.
+  pc = new RTCPeerConnection({ iceServers: [] });
+
+  // Trickle ICE: every candidate goes out the moment it is found.
+  // A null candidate means "gathering finished".
+  pc.onicecandidate = (e) => sendMsg({ type: 'candidate', candidate: e.candidate });
+
+  pc.onsignalingstatechange = () => log(`   signalingState     = ${pc.signalingState}`, 'state');
+  pc.oniceconnectionstatechange = () => log(`   iceConnectionState = ${pc.iceConnectionState}`, 'state');
+  pc.onconnectionstatechange = () => { log(`   connectionState    = ${pc.connectionState}`, 'state'); showStatus(); };
+
+  pc.ontrack = (e) => {                    // viewer: the remote video track arrived
+    log(`   ontrack: remote ${e.track.kind} track`, 'state');
+    video.hidden = false;
+    video.srcObject = e.streams[0] || new MediaStream([e.track]);
+  };
+
+  if (role === 'camera') {
+    const stream = await getLocalStream();
+    for (const track of stream.getTracks()) pc.addTrack(track, stream);
+    for (const t of pc.getTransceivers()) t.direction = 'sendonly';      // a camera only sends
+  }
+  statsTimer = setInterval(showStatus, 1000);
+}
+
+// The side that STARTS: createOffer -> setLocalDescription -> send.
+async function sendOffer() {
+  await newPeerConnection();
+  if (role === 'viewer') pc.addTransceiver('video', { direction: 'recvonly' });  // "I want one video"
+  await pc.setLocalDescription(await pc.createOffer());
+  sendMsg(pc.localDescription.toJSON());   // {type:'offer', sdp:'v=0...'}
+}
+
+// The side that RESPONDS: setRemoteDescription -> createAnswer -> setLocalDescription -> send.
+async function answerOffer(offer) {
+  await newPeerConnection();
+  await pc.setRemoteDescription(offer);
+  await pc.setLocalDescription(await pc.createAnswer());
+  sendMsg(pc.localDescription.toJSON());   // {type:'answer', sdp:'v=0...'}
+}
+
+function hangUp(tellPeer) {
+  if (!pc) return;
+  if (tellPeer) sendMsg({ type: 'bye' });
+  clearInterval(statsTimer);
+  pc.close();
+  pc = null;
+  if (role === 'viewer') { video.srcObject = null; video.hidden = true; }
+  log('call ended');
+  showStatus();
+}
+
+// What actually flows: read the counters the browser keeps (same data as chrome://webrtc-internals).
+async function showStatus() {
+  const el = document.getElementById('status');
+  if (!pc) { el.textContent = 'not connected'; return; }
+  let text = `connection: ${pc.connectionState}`;
+  const stats = await pc.getStats();
+  stats.forEach((s) => {
+    if (s.type === 'inbound-rtp' && s.kind === 'video')
+      text += ` · receiving ${s.frameWidth || '?'}x${s.frameHeight || '?'}, ${s.framesDecoded} frames decoded, ${s.packetsReceived} RTP packets`;
+    if (s.type === 'outbound-rtp' && s.kind === 'video')
+      text += ` · sending ${s.framesEncoded} frames, ${s.packetsSent} RTP packets`;
+    if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
+      const l = stats.get(s.localCandidateId), r = stats.get(s.remoteCandidateId);
+      if (l && r) text += ` · path ${l.candidateType} ${l.protocol} -> ${r.candidateType}`;
+    }
+  });
+  el.textContent = text;
+  if (auto && pc && pc.connectionState === 'connected') console.log(`[${role}] STATUS ${text}`);
+}
+
+// ---------------------------------------------------------------- buttons
+function button(label, fn) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.onclick = () => { queue = queue.then(fn).catch((err) => log('error: ' + err, 'bad')); };
+  document.getElementById('buttons').appendChild(b);
+}
+if (role === 'viewer') {
+  button('1. Call: I send the offer', sendOffer);
+  button('2. Ask the camera for an offer', async () => sendMsg({ type: 'request-offer' }));
+} else {
+  button('3. Call the viewer: camera sends the offer', sendOffer);
+  getLocalStream();                        // show the test picture straight away
+}
+button('Hang up', async () => hangUp(true));
+
+// Scripted run: ?auto=offer | request (viewer)   ?auto=call (camera). Starts when both peers are present.
+async function peerPresent() {
+  log('the other peer is in the room');
+  if (!auto) return;
+  if (role === 'viewer' && auto === 'offer') await sendOffer();
+  if (role === 'viewer' && auto === 'request') sendMsg({ type: 'request-offer' });
+  if (role === 'camera' && auto === 'call') await sendOffer();
+  if (role === 'viewer') setTimeout(() => { queue = queue.then(() => hangUp(true)); }, 6000);
+}
+</script>
+</body>
+</html>

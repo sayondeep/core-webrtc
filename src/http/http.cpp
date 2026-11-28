@@ -33,6 +33,22 @@ const std::string* Request::header(const std::string& name) const {
 
 std::string Request::path() const { return target.substr(0, target.find('?')); }
 
+std::string Request::query(const std::string& name) const {
+  size_t q = target.find('?');
+  if (q == std::string::npos) return "";
+  // "a=1&room=demo&b" -> walk the '&'-separated pairs.
+  size_t pos = q + 1;
+  while (pos <= target.size()) {
+    size_t amp = target.find('&', pos);
+    if (amp == std::string::npos) amp = target.size();
+    std::string pair = target.substr(pos, amp - pos);
+    size_t eq = pair.find('=');
+    if (pair.substr(0, eq) == name) return eq == std::string::npos ? "" : pair.substr(eq + 1);
+    pos = amp + 1;
+  }
+  return "";
+}
+
 // ---------------------------------------------------------------------------
 // RequestParser
 // ---------------------------------------------------------------------------

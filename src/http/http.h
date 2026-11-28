@@ -47,6 +47,10 @@ struct Request {
 
   // The target without the "?query" part.
   std::string path() const;
+
+  // One parameter of the query string: for "/ws?room=demo&x=1", query("room")
+  // is "demo". Empty string if absent. (No %-decoding: we only use plain names.)
+  std::string query(const std::string& name) const;
 };
 
 enum class ParseStatus { NeedMore, Complete, Error };

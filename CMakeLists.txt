@@ -64,3 +64,6 @@ target_link_libraries(http_server wr)
 
 add_executable(ws_echo_server apps/ws_echo_server.cpp) # Step 11
 target_link_libraries(ws_echo_server wr)
+
+add_executable(signaling_server apps/signaling_server.cpp) # Step 12
+target_link_libraries(signaling_server wr)

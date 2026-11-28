@@ -190,7 +190,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 |---|---|---|---|
 | **10** ✅ | TCP socket + minimal HTTP server | RFC 9112 (skim) | Browser loads page from your server |
 | **11** ✅ | WebSocket (handshake via SHA-1 + base64, framing, masking) | RFC 6455 §4–5 | Browser `ws.send()` echoes |
-| **12** | Generic signaling: JSON messages `offer`, `answer`, `candidate`, `bye` (+ `request-offer`) relayed between peers in a room, matching the browser's own objects one to one; exercises the three flows a camera needs (viewer offers · camera offers on request · camera initiates) | RFC 8829 §3 (JSEP overview), spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
+| **12** ✅ | Generic signaling: JSON messages `offer`, `answer`, `candidate`, `bye` (+ `request-offer`) relayed between peers in a room, matching the browser's own objects one to one; exercises the three flows a camera needs (viewer offers · camera offers on request · camera initiates) | RFC 8829 §3 (JSEP overview), spec `webrtc.adoc` §Signaling Flows | Two browser tabs call each other through your server, in both offer directions |
 
 ## A4 — ICE, the full agent
 
@@ -331,7 +331,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - [x] Public IP from own STUN client (Step 3)
 - [x] Chrome uses own STUN server (Step 5)
 - [x] ESP32 prints its public IP (Step 9)
-- [ ] Two tabs call through your signaling server (Step 12)
+- [x] Two tabs call through your signaling server (Step 12)
 - [ ] ICE connected: your peer ↔ Chrome (Step 17)
 - [ ] DTLS connected (Step 20)
 - [ ] `ffplay` plays a file from your own H.264 encoder (Step 28)
@@ -477,3 +477,14 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Untrusted input again: the length is checked from the header alone (a frame claiming 4 GB is rejected before any payload arrives); reserved bits and unknown opcodes are rejected.
 - Base64 by hand: 3 bytes → 4 characters of 6 bits each, `=` padding. Needed again for H.264 `sprop-parameter-sets` in SDP.
 - `WebServer` (`src/ws/server.h`) wraps the Step 10 loop into a reusable class: a connection starts in HTTP mode and can switch to WebSocket mode; bytes that arrive right after the upgrade request are handed to the frame parser.
+
+### Step 12 — Generic signaling (rooms, offer / answer / candidate)
+- A signaling server is a **message pipe between two peers that cannot yet reach each other**. Three jobs: introduce the peers (the room name pairs them), relay messages both ways unchanged, report presence (`welcome`, `peer-joined`, `peer-left` — also when a peer vanishes without `bye`). It never reads the SDP and never carries media.
+- WebRTC does not define signaling. Here it is JSON over WebSocket; on a Matter camera it is Matter commands over CASE. The messages map one to one: `offer` ↔ ProvideOffer/Offer · `answer` ↔ Answer/ProvideAnswer · `candidate` ↔ ProvideICECandidates/ICECandidates · `request-offer` ↔ SolicitOffer · `bye` ↔ EndSession/End.
+- Signaling is also the **trust** channel: the SDP carries the ICE password and the DTLS certificate fingerprint, so whoever controls signaling decides who you really talk to. The test server has no authentication; Matter's CASE session provides it.
+- The order of calls (JSEP): offerer `createOffer` → `setLocalDescription` → send; answerer `setRemoteDescription` → `createAnswer` → `setLocalDescription` → send; offerer `setRemoteDescription`. `signalingState`: `stable` → `have-local-offer` / `have-remote-offer` → `stable`.
+- **Trickle ICE:** candidates go out as they are found, in parallel with offer/answer — a candidate often travels before the answer. A `null` candidate means gathering finished. The receiver must apply messages in order: a candidate must not reach `addIceCandidate` before the offer was applied (the page handles messages through one promise queue).
+- Three ways to start, all working: viewer offers (`recvonly` offer, camera answers `sendonly`) · viewer sends `request-offer`, camera offers · camera offers on its own. Direction is negotiated: the answer is the offer's direction mirrored.
+- Observed: with no ICE servers Chrome gathers only a `typ host` candidate with an mDNS `.local` name (the Matter in-home case); the selected path was host → host over UDP. SDP of 6151 bytes became a 6594-byte message: JSON escapes every line ending as `\r\n`.
+- The server relays without a JSON parser: it peeks at `type` for the log and an allow-list, limits message size (64 kB), validates the room name, and allows two peers per room. A real JSON reader comes when the C++ peer must read the messages (Step 13).
+- Test picture without a webcam: draw on a canvas, `canvas.captureStream(30)` gives a video track.

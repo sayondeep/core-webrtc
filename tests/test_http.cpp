@@ -31,6 +31,18 @@ TEST(http_parses_a_complete_get) {
   CHECK(r.body.empty());
 }
 
+TEST(http_query_parameters) {
+  http::Request r;
+  r.target = "/ws?room=demo&role=camera&flag";
+  CHECK_EQ(r.path(), std::string("/ws"));
+  CHECK_EQ(r.query("room"), std::string("demo"));
+  CHECK_EQ(r.query("role"), std::string("camera"));
+  CHECK_EQ(r.query("flag"), std::string(""));
+  CHECK_EQ(r.query("oom"), std::string(""));  // not a suffix match
+  r.target = "/ws";
+  CHECK_EQ(r.query("room"), std::string(""));
+}
+
 TEST(http_header_names_are_case_insensitive) {
   http::RequestParser p;
   feed(p, kGet);
