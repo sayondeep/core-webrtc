@@ -126,3 +126,29 @@ TEST(error_code_roundtrip) {
   CHECK_EQ(code, 401);
   CHECK_EQ(reason, std::string("Unauthorized"));
 }
+
+// ---- Step 8: untrusted input without exceptions -----------------------------
+
+TEST(parse_rejects_attribute_that_lies_about_its_length) {
+  // Header says body = 8 bytes; the attribute inside claims 500 bytes of value.
+  Bytes b = from_hex("00010008" "2112a442" "000000000000000000000000" "802201f4" "41414141");
+  CHECK(!stun::parse(b.data(), b.size()).has_value());
+}
+
+TEST(parse_rejects_truncated_header) {
+  Bytes b = from_hex("00012112a442");  // 6 bytes: not even a header
+  CHECK(!stun::parse(b.data(), b.size()).has_value());
+}
+
+TEST(byte_reader_error_is_sticky) {
+  Bytes b = from_hex("0102");
+  ByteReader r(b.data(), b.size());
+  r.u32();               // too long -> error
+  CHECK(!r.ok());
+  CHECK_EQ(int(r.u8()), 0);  // even a 1-byte read now fails safely
+  CHECK(!r.ok());
+}
+
+TEST(random_txids_differ) {
+  CHECK(stun::random_txid() != stun::random_txid());
+}

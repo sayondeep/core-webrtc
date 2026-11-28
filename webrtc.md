@@ -106,7 +106,7 @@ on desktop and ESP32 alike:
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **8** | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
+| **8** ✅ | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
 | **9** | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
 ## A3 — Signaling, Matter-shaped  *(desktop test harness)*
@@ -328,3 +328,11 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Flow per pair: request → success, triggered request back → success (pair valid both ways), controlling side nominates with USE-CANDIDATE → selected pair → DTLS → SRTP → consent checks.
 - Key rule: each request/response exchange uses **one key — the password of whoever answers the request**. Requests carry USERNAME; responses don't (txid links them).
 - STUN shows up three times: gathering (to a server), checks (peer↔peer), consent (peer↔peer).
+
+### Step 8 — Portability pass (no exceptions, platform layer)
+- ESP-IDF builds C++ with **exceptions and RTTI off** by default. The Mac build now uses `-fno-exceptions -fno-rtti` too, so anything that would break on the ESP32 breaks on the desktop first.
+- `ByteReader` no longer throws: a **sticky error flag** — the first out-of-bounds read sets `ok() = false`, every later read returns 0/nullptr without touching memory. A parser does a run of reads and checks `ok()` once. Same protection against lying length fields.
+- `src/platform/` is the **only** code that knows the OS (`#ifdef ESP_PLATFORM`): `fill_random()` (arc4random_buf / esp_fill_random hardware RNG) and `now_ms()` (steady_clock / esp_timer). Sockets, `poll()`, `fcntl` need no wrapper — lwIP provides the BSD API.
+- STUN transaction IDs must be **unpredictable** (RFC 8489) — a guessable txid lets an off-path attacker inject a fake response — so they now come from the CSPRNG, not `std::random_device`.
+- New tests feed malicious input: attribute claiming 500 bytes in an 8-byte body, 6-byte "header", sticky error flag. 21 tests pass.
+- Limit of a desktop-only pass: it can't catch header differences between macOS and lwIP — that's what the real ESP32 build in Step 9 is for.

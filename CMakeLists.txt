@@ -11,8 +11,14 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
+# Step 8 — build exactly like ESP-IDF does by default, so anything that would
+# break on the ESP32 breaks HERE first.
+add_compile_options(-fno-exceptions -fno-rtti)
+
 # The stack: one static library that grows step by step.
 add_library(wr STATIC
+  # Step 8 — platform layer (POSIX here, ESP-IDF on device)
+  src/platform/platform.cpp
   # Step 1 — UDP + event loop
   src/core/socket.cpp
   src/core/loop.cpp

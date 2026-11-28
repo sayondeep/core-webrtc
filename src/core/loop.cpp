@@ -1,18 +1,16 @@
 #include "core/loop.h"
 
+#include "platform/platform.h"
+
 #include <poll.h>
 
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <vector>
 
 namespace wr {
 
-int64_t EventLoop::now_ms() {
-  using namespace std::chrono;
-  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
+int64_t EventLoop::now_ms() { return platform::now_ms(); }  // Step 8: platform clock
 
 void EventLoop::watch_readable(int fd, Callback cb) { readers_[fd] = std::move(cb); }
 

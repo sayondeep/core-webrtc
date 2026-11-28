@@ -17,7 +17,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -30,30 +29,40 @@ using Bytes = std::vector<uint8_t>;
 //
 // Network input is UNTRUSTED. A packet may claim "attribute length 500" while
 // only 10 bytes remain — a classic buffer-overflow bug in C parsers. Every read
-// here is bounds-checked and throws std::out_of_range instead of reading past
-// the end.
+// here is bounds-checked.
+//
+// Step 8 — no exceptions (ESP-IDF builds with -fno-exceptions by default).
+// Instead a STICKY ERROR FLAG: once any read runs past the end, ok() becomes
+// false forever, and every later read returns 0 / nullptr without touching
+// memory. So a parser can do a run of reads and check ok() once:
+//
+//     uint16_t type = r.u16();
+//     uint16_t len  = r.u16();
+//     const uint8_t* v = r.ptr(len);
+//     if (!r.ok()) return std::nullopt;   // one check covers all three
 // ---------------------------------------------------------------------------
 class ByteReader {
  public:
   ByteReader(const uint8_t* data, size_t size) : p_(data), size_(size) {}
 
+  bool ok() const { return ok_; }
   size_t remaining() const { return size_ - pos_; }
   bool empty() const { return remaining() == 0; }
 
   uint8_t u8() {
-    need(1);
+    if (!need(1)) return 0;
     return p_[pos_++];
   }
 
   uint16_t u16() {
-    need(2);
+    if (!need(2)) return 0;
     uint16_t v = uint16_t(p_[pos_] << 8 | p_[pos_ + 1]);  // high byte first
     pos_ += 2;
     return v;
   }
 
   uint32_t u32() {
-    need(4);
+    if (!need(4)) return 0;
     uint32_t v = uint32_t(p_[pos_]) << 24 | uint32_t(p_[pos_ + 1]) << 16 |
                  uint32_t(p_[pos_ + 2]) << 8 | uint32_t(p_[pos_ + 3]);
     pos_ += 4;
@@ -61,8 +70,9 @@ class ByteReader {
   }
 
   // Zero-copy: pointer to the next n bytes, then advance past them.
+  // Returns nullptr (and sets the error flag) if fewer than n bytes remain.
   const uint8_t* ptr(size_t n) {
-    need(n);
+    if (!need(n)) return nullptr;
     const uint8_t* q = p_ + pos_;
     pos_ += n;
     return q;
@@ -71,13 +81,15 @@ class ByteReader {
   void skip(size_t n) { ptr(n); }
 
  private:
-  void need(size_t n) const {
-    if (remaining() < n) throw std::out_of_range("packet too short");
+  bool need(size_t n) {
+    if (!ok_ || remaining() < n) ok_ = false;
+    return ok_;
   }
 
   const uint8_t* p_;
   size_t size_;
   size_t pos_ = 0;
+  bool ok_ = true;
 };
 
 class ByteWriter {

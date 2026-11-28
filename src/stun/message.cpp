@@ -3,10 +3,10 @@
 #include <arpa/inet.h>
 
 #include <cstring>
-#include <random>
 
 #include "crypto/crc32.h"
 #include "crypto/hmac.h"
+#include "platform/platform.h"
 
 namespace wr::stun {
 
@@ -24,35 +24,33 @@ std::string Address::to_string() const {
 // parse — RFC 8489 §5 + §14
 // ---------------------------------------------------------------------------
 std::optional<Message> parse(const uint8_t* data, size_t len) {
-  try {
-    ByteReader r(data, len);
-    Message m;
+  if (len < kHeaderSize) return std::nullopt;
+  ByteReader r(data, len);
+  Message m;
 
-    // --- Header ------------------------------------------------------------
-    m.type = r.u16();
-    if (m.type & 0xC000) return std::nullopt;  // top 2 bits must be 00 (not RTP/DTLS)
+  // --- Header --------------------------------------------------------------
+  m.type = r.u16();
+  if (m.type & 0xC000) return std::nullopt;  // top 2 bits must be 00 (not RTP/DTLS)
 
-    uint16_t body_len = r.u16();
-    if (body_len % 4 != 0) return std::nullopt;            // always 4-byte aligned
-    if (body_len != len - kHeaderSize) return std::nullopt;  // must match the datagram
+  uint16_t body_len = r.u16();
+  if (body_len % 4 != 0) return std::nullopt;              // always 4-byte aligned
+  if (body_len != len - kHeaderSize) return std::nullopt;  // must match the datagram
 
-    if (r.u32() != kMagicCookie) return std::nullopt;
-    std::memcpy(m.txid.data(), r.ptr(12), 12);
+  if (r.u32() != kMagicCookie) return std::nullopt;
+  std::memcpy(m.txid.data(), r.ptr(12), 12);  // safe: len >= 20 checked above
 
-    // --- Attributes: repeat TLV until the body is used up ------------------
-    while (!r.empty()) {
-      Attribute a;
-      a.type = r.u16();
-      uint16_t vlen = r.u16();
-      const uint8_t* v = r.ptr(vlen);  // throws if length lies about the data
-      a.value.assign(v, v + vlen);
-      r.skip((4 - vlen % 4) % 4);      // skip padding to the next 4-byte boundary
-      m.attrs.push_back(std::move(a));
-    }
-    return m;
-  } catch (const std::out_of_range&) {
-    return std::nullopt;  // truncated / malicious packet
+  // --- Attributes: repeat TLV until the body is used up --------------------
+  while (!r.empty()) {
+    Attribute a;
+    a.type = r.u16();
+    uint16_t vlen = r.u16();
+    const uint8_t* v = r.ptr(vlen);  // nullptr if the length lies about the data
+    r.skip((4 - vlen % 4) % 4);      // skip padding to the next 4-byte boundary
+    if (!r.ok()) return std::nullopt;  // truncated / malicious packet
+    a.value.assign(v, v + vlen);
+    m.attrs.push_back(std::move(a));
   }
+  return m;
 }
 
 // ---------------------------------------------------------------------------
@@ -76,42 +74,41 @@ std::optional<Message> parse(const uint8_t* data, size_t len) {
 // ---------------------------------------------------------------------------
 
 static std::optional<Address> decode_address(const Attribute& a, bool xored, const TransactionId* txid) {
-  try {
-    ByteReader r(a.value.data(), a.value.size());
-    r.u8();  // reserved
-    uint8_t family = r.u8();
-    uint16_t port = r.u16();
-    if (xored) port ^= uint16_t(kMagicCookie >> 16);
+  ByteReader r(a.value.data(), a.value.size());
+  r.u8();  // reserved
+  uint8_t family = r.u8();
+  uint16_t port = r.u16();
+  if (xored) port ^= uint16_t(kMagicCookie >> 16);
 
-    Address out;
-    out.port = port;
-    char buf[INET6_ADDRSTRLEN];
+  Address out;
+  out.port = port;
+  char buf[INET6_ADDRSTRLEN];
 
-    if (family == 0x01) {  // IPv4
-      uint32_t ip = r.u32();
-      if (xored) ip ^= kMagicCookie;
-      in_addr in{};
-      in.s_addr = htonl(ip);
-      inet_ntop(AF_INET, &in, buf, sizeof buf);
-      out.family = 4;
-    } else if (family == 0x02) {  // IPv6
-      uint8_t ip[16];
-      std::memcpy(ip, r.ptr(16), 16);
-      if (xored) {
-        uint8_t mask[16] = {0x21, 0x12, 0xA4, 0x42};
-        std::memcpy(mask + 4, txid->data(), 12);
-        for (int i = 0; i < 16; i++) ip[i] ^= mask[i];
-      }
-      inet_ntop(AF_INET6, ip, buf, sizeof buf);
-      out.family = 6;
-    } else {
-      return std::nullopt;
+  if (family == 0x01) {  // IPv4
+    uint32_t ip = r.u32();
+    if (!r.ok()) return std::nullopt;
+    if (xored) ip ^= kMagicCookie;
+    in_addr in{};
+    in.s_addr = htonl(ip);
+    inet_ntop(AF_INET, &in, buf, sizeof buf);
+    out.family = 4;
+  } else if (family == 0x02) {  // IPv6
+    const uint8_t* p = r.ptr(16);
+    if (!r.ok()) return std::nullopt;
+    uint8_t ip[16];
+    std::memcpy(ip, p, 16);
+    if (xored) {
+      uint8_t mask[16] = {0x21, 0x12, 0xA4, 0x42};
+      std::memcpy(mask + 4, txid->data(), 12);
+      for (int i = 0; i < 16; i++) ip[i] ^= mask[i];
     }
-    out.ip = buf;
-    return out;
-  } catch (const std::out_of_range&) {
+    inet_ntop(AF_INET6, ip, buf, sizeof buf);
+    out.family = 6;
+  } else {
     return std::nullopt;
   }
+  out.ip = buf;
+  return out;
 }
 
 std::optional<Address> decode_xor_address(const Attribute& a, const TransactionId& txid) {
@@ -272,9 +269,10 @@ Attribute make_software(const std::string& name) {
 }
 
 TransactionId random_txid() {
-  static std::random_device rng;
+  // Must be unpredictable (RFC 8489 §5): a guessable txid lets an off-path
+  // attacker inject a fake response. platform::fill_random is a CSPRNG.
   TransactionId t;
-  for (auto& b : t) b = uint8_t(rng());
+  platform::fill_random(t.data(), t.size());
   return t;
 }
 
