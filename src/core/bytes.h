@@ -123,4 +123,29 @@ inline std::string to_hex(const uint8_t* d, size_t n) {
   return s;
 }
 
+// "21 12 a4 42" or "2112a442" -> bytes. For tests and RFC test vectors.
+// Returns an empty vector on malformed input.
+inline Bytes from_hex(const std::string& hex) {
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  Bytes out;
+  int hi = -1;
+  for (char c : hex) {
+    if (c == ' ' || c == '\n') continue;
+    int v = nibble(c);
+    if (v < 0) return {};
+    if (hi < 0) {
+      hi = v;
+    } else {
+      out.push_back(uint8_t(hi << 4 | v));
+      hi = -1;
+    }
+  }
+  return hi < 0 ? out : Bytes{};
+}
+
 }  // namespace wr

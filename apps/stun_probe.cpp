@@ -44,6 +44,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 
@@ -107,6 +108,13 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
     std::printf("\n");
   }
 
+  // Step 6: verify FINGERPRINT (if the server sent one).
+  switch (stun::check_fingerprint(buf, n)) {
+    case stun::Fingerprint::Absent: std::printf("\nfingerprint: not present\n"); break;
+    case stun::Fingerprint::Valid: std::printf("\nfingerprint: VALID (CRC32 ^ 0x5354554E matches)\n"); break;
+    case stun::Fingerprint::Invalid: std::printf("\nfingerprint: INVALID — corrupted or not STUN\n"); break;
+  }
+
   if (auto* x = msg->find(stun::kAttrXorMappedAddress)) {
     if (auto addr = stun::decode_xor_address(*x, msg->txid))
       std::printf("\n>>> Your public address (srflx candidate): %s\n", addr->to_string().c_str());
@@ -114,8 +122,19 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
 }
 
 int main(int argc, char** argv) {
-  std::string host = argc > 1 ? argv[1] : "stun.l.google.com";
-  uint16_t port = argc > 2 ? uint16_t(std::atoi(argv[2])) : 19302;
+  // Usage: stun_probe [host] [port] [--no-fp]
+  std::string host = "stun.l.google.com";
+  uint16_t port = 19302;
+  bool fingerprint = true;  // Step 6: send FINGERPRINT by default
+  int pos = 0;
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "--no-fp") == 0)
+      fingerprint = false;
+    else if (pos++ == 0)
+      host = argv[i];
+    else
+      port = uint16_t(std::atoi(argv[i]));
+  }
 
   auto server = SocketAddr::resolve(host, port);
   if (!server) return 1;
@@ -128,7 +147,7 @@ int main(int argc, char** argv) {
   // ---- Build the 20-byte Binding Request -----------------------------------
   // (Step 2 wrote these bytes inline; now stun/message.cpp does it.)
   stun::TransactionId txid = stun::random_txid();
-  Bytes req = stun::build_binding_request(txid);
+  Bytes req = stun::build_binding_request(txid, fingerprint);
 
   std::printf("request (%zu bytes):\n", req.size());
   hex_dump(req.data(), req.size());

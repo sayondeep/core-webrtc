@@ -62,6 +62,16 @@ int main(int argc, char** argv) {
         continue;
       }
 
+      // Step 6: a request with a BAD fingerprint is silently discarded
+      // (RFC 8489 §7.3: it's corrupted, or not STUN at all). If the request
+      // carried a fingerprint, we add one to our response as well.
+      stun::Fingerprint fp = stun::check_fingerprint(buf, size_t(n));
+      if (fp == stun::Fingerprint::Invalid) {
+        std::printf("  dropped request from %s: INVALID fingerprint\n", from.to_string().c_str());
+        continue;
+      }
+      bool with_fp = fp == stun::Fingerprint::Valid;
+
       // The answer: the source address of the packet we just received.
       stun::Address seen{4, from.ip(), from.port()};
 
@@ -71,10 +81,11 @@ int main(int argc, char** argv) {
       resp.attrs.push_back(stun::make_xor_address(seen, req->txid));
       resp.attrs.push_back(stun::make_software("wr-stun step4"));  // 13 bytes -> 3 padding bytes
 
-      Bytes out = stun::serialize(resp);
+      Bytes out = stun::serialize(resp, with_fp);
       sock.send_to(out.data(), out.size(), from);
-      std::printf("  Binding Request from %-21s -> told it: \"you are %s\"\n",
-                  from.to_string().c_str(), seen.to_string().c_str());
+      std::printf("  Binding Request from %-21s -> told it: \"you are %s\"%s\n",
+                  from.to_string().c_str(), seen.to_string().c_str(),
+                  with_fp ? "  [fingerprint ok, replied with fingerprint]" : "");
     }
   });
 

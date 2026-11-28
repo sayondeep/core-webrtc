@@ -18,8 +18,17 @@ add_library(wr STATIC
   src/core/loop.cpp
   # Step 3 — STUN message parsing
   src/stun/message.cpp
+  # Step 6 — FINGERPRINT
+  src/crypto/crc32.cpp
 )
 target_include_directories(wr PUBLIC src)
+
+# Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
+add_executable(tests
+  tests/test_main.cpp
+  tests/test_stun.cpp
+)
+target_link_libraries(tests wr)
 
 # Runnable programs, one per step.
 add_executable(udp_echo apps/udp_echo.cpp)     # Step 1

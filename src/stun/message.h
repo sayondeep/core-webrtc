@@ -73,11 +73,28 @@ std::optional<Message> parse(const uint8_t* data, size_t len);
 std::optional<Address> decode_xor_address(const Attribute& a, const TransactionId& txid);
 std::optional<Address> decode_plain_address(const Attribute& a);
 
-// A Binding Request with no attributes (what stun_probe hand-built in Step 2).
-Bytes build_binding_request(const TransactionId& txid);
+// A Binding Request (what stun_probe hand-built in Step 2), optionally with FINGERPRINT.
+Bytes build_binding_request(const TransactionId& txid, bool with_fingerprint = false);
 
 // Step 4 — the reverse of parse(): header + TLV attributes with padding.
-Bytes serialize(const Message& m);
+// Step 6 — with_fingerprint appends FINGERPRINT as the very last attribute.
+Bytes serialize(const Message& m, bool with_fingerprint = false);
+
+// Step 6 — FINGERPRINT (RFC 8489 §14.7)
+//
+//   value = CRC32(every byte of the message BEFORE this attribute) XOR 0x5354554E
+//
+// Two subtle rules:
+//   1. FINGERPRINT must be the LAST attribute.
+//   2. The header's length field must ALREADY include the 8-byte FINGERPRINT
+//      attribute when the CRC is computed — so the length is patched first,
+//      then the CRC is taken over the header + preceding attributes.
+constexpr uint32_t kFingerprintXor = 0x5354554E;  // "STUN" in ASCII
+
+enum class Fingerprint { Absent, Valid, Invalid };
+
+// Check the FINGERPRINT of a raw received datagram (already accepted by parse()).
+Fingerprint check_fingerprint(const uint8_t* data, size_t len);
 
 // Step 4 — build attribute values.
 Attribute make_xor_address(const Address& addr, const TransactionId& txid);

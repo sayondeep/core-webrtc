@@ -5,6 +5,8 @@
 #include <cstring>
 #include <random>
 
+#include "crypto/crc32.h"
+
 namespace wr::stun {
 
 const Attribute* Message::find(uint16_t attr_type) const {
@@ -121,19 +123,17 @@ std::optional<Address> decode_plain_address(const Attribute& a) {
 
 // ---------------------------------------------------------------------------
 
-Bytes build_binding_request(const TransactionId& txid) {
-  ByteWriter w;
-  w.u16(kBindingRequest);
-  w.u16(0);  // no attributes
-  w.u32(kMagicCookie);
-  w.bytes(txid.data(), txid.size());
-  return w.buffer();
+Bytes build_binding_request(const TransactionId& txid, bool with_fingerprint) {
+  Message m;
+  m.type = kBindingRequest;
+  m.txid = txid;
+  return serialize(m, with_fingerprint);
 }
 
 // ---------------------------------------------------------------------------
 // serialize — Step 4. Mirror image of parse().
 // ---------------------------------------------------------------------------
-Bytes serialize(const Message& m) {
+Bytes serialize(const Message& m, bool with_fingerprint) {
   ByteWriter w;
   w.u16(m.type);
   w.u16(0);  // length placeholder — we don't know it until attributes are written
@@ -149,7 +149,32 @@ Bytes serialize(const Message& m) {
 
   // Back-patch the length: everything after the 20-byte header.
   w.put_u16_at(2, uint16_t(w.size() - kHeaderSize));
+
+  if (with_fingerprint) {
+    // Rule 2: the length must already count the FINGERPRINT attribute
+    // (4-byte TLV header + 4-byte value = 8) BEFORE we compute the CRC.
+    w.put_u16_at(2, uint16_t(w.size() - kHeaderSize + 8));
+    uint32_t crc = crc32(w.data(), w.size()) ^ kFingerprintXor;
+    w.u16(kAttrFingerprint);
+    w.u16(4);
+    w.u32(crc);  // Rule 1: nothing may follow this
+  }
   return w.buffer();
+}
+
+Fingerprint check_fingerprint(const uint8_t* data, size_t len) {
+  // FINGERPRINT, if present, is the last 8 bytes: type(2) len(2) value(4).
+  if (len < kHeaderSize + 8) return Fingerprint::Absent;
+  const uint8_t* attr = data + len - 8;
+  uint16_t type = uint16_t(attr[0] << 8 | attr[1]);
+  uint16_t alen = uint16_t(attr[2] << 8 | attr[3]);
+  if (type != kAttrFingerprint || alen != 4) return Fingerprint::Absent;
+
+  uint32_t got = uint32_t(attr[4]) << 24 | uint32_t(attr[5]) << 16 | uint32_t(attr[6]) << 8 | attr[7];
+  // The received header length already includes the FINGERPRINT attribute,
+  // which is exactly the state the sender computed its CRC in.
+  uint32_t want = crc32(data, len - 8) ^ kFingerprintXor;
+  return got == want ? Fingerprint::Valid : Fingerprint::Invalid;
 }
 
 // The encoder for XOR-MAPPED-ADDRESS — same XOR as decode_address(), applied
