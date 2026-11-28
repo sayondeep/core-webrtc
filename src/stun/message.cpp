@@ -6,6 +6,7 @@
 #include <random>
 
 #include "crypto/crc32.h"
+#include "crypto/hmac.h"
 
 namespace wr::stun {
 
@@ -123,17 +124,17 @@ std::optional<Address> decode_plain_address(const Attribute& a) {
 
 // ---------------------------------------------------------------------------
 
-Bytes build_binding_request(const TransactionId& txid, bool with_fingerprint) {
+Bytes build_binding_request(const TransactionId& txid, Seal seal) {
   Message m;
   m.type = kBindingRequest;
   m.txid = txid;
-  return serialize(m, with_fingerprint);
+  return serialize(m, seal);
 }
 
 // ---------------------------------------------------------------------------
 // serialize — Step 4. Mirror image of parse().
 // ---------------------------------------------------------------------------
-Bytes serialize(const Message& m, bool with_fingerprint) {
+Bytes serialize(const Message& m, Seal seal) {
   ByteWriter w;
   w.u16(m.type);
   w.u16(0);  // length placeholder — we don't know it until attributes are written
@@ -150,7 +151,19 @@ Bytes serialize(const Message& m, bool with_fingerprint) {
   // Back-patch the length: everything after the 20-byte header.
   w.put_u16_at(2, uint16_t(w.size() - kHeaderSize));
 
-  if (with_fingerprint) {
+  if (seal.integrity_key) {
+    // Step 7: same trick as FINGERPRINT — the length must already count the
+    // 24-byte MESSAGE-INTEGRITY attribute (4 header + 20 HMAC) before hashing.
+    // (A FINGERPRINT added afterwards is NOT counted at this point.)
+    w.put_u16_at(2, uint16_t(w.size() - kHeaderSize + 24));
+    const Bytes& key = *seal.integrity_key;
+    Sha1::Digest mac = hmac_sha1(key.data(), key.size(), w.data(), w.size());
+    w.u16(kAttrMessageIntegrity);
+    w.u16(20);
+    w.bytes(mac.data(), mac.size());
+  }
+
+  if (seal.fingerprint) {
     // Rule 2: the length must already count the FINGERPRINT attribute
     // (4-byte TLV header + 4-byte value = 8) BEFORE we compute the CRC.
     w.put_u16_at(2, uint16_t(w.size() - kHeaderSize + 8));
@@ -175,6 +188,61 @@ Fingerprint check_fingerprint(const uint8_t* data, size_t len) {
   // which is exactly the state the sender computed its CRC in.
   uint32_t want = crc32(data, len - 8) ^ kFingerprintXor;
   return got == want ? Fingerprint::Valid : Fingerprint::Invalid;
+}
+
+// ---------------------------------------------------------------------------
+// check_integrity — Step 7
+// ---------------------------------------------------------------------------
+Integrity check_integrity(const uint8_t* data, size_t len, const Bytes& key) {
+  // Walk the attributes to find where MESSAGE-INTEGRITY starts.
+  size_t off = kHeaderSize;
+  while (off + 4 <= len) {
+    uint16_t type = uint16_t(data[off] << 8 | data[off + 1]);
+    uint16_t alen = uint16_t(data[off + 2] << 8 | data[off + 3]);
+    if (off + 4 + alen > len) return Integrity::Invalid;  // lying length
+
+    if (type == kAttrMessageIntegrity) {
+      if (alen != 20) return Integrity::Invalid;
+      // Recreate exactly what the sender hashed: the bytes before MI, with the
+      // header length pointing at the END of MI (ignoring a trailing FINGERPRINT).
+      Bytes signed_part(data, data + off);
+      uint16_t len_at_mi = uint16_t(off + 24 - kHeaderSize);
+      signed_part[2] = uint8_t(len_at_mi >> 8);
+      signed_part[3] = uint8_t(len_at_mi);
+
+      Sha1::Digest want = hmac_sha1(key.data(), key.size(), signed_part.data(), signed_part.size());
+
+      // Constant-time compare: don't leak HOW MANY bytes matched through timing.
+      uint8_t diff = 0;
+      for (int i = 0; i < 20; i++) diff |= uint8_t(want[i] ^ data[off + 4 + i]);
+      return diff == 0 ? Integrity::Valid : Integrity::Invalid;
+    }
+    off += 4 + alen + (4 - alen % 4) % 4;
+  }
+  return Integrity::Absent;
+}
+
+Attribute make_username(const std::string& username) {
+  return Attribute{kAttrUsername, Bytes(username.begin(), username.end())};
+}
+
+// ERROR-CODE (RFC 8489 §14.8):
+//   | 0 (21 bits)  | Class (3 bits) | Number (8 bits) | Reason phrase (UTF-8) ...
+//   code 401 -> class 4, number 1
+Attribute make_error_code(int code, const std::string& reason) {
+  ByteWriter w;
+  w.u16(0);
+  w.u8(uint8_t(code / 100));
+  w.u8(uint8_t(code % 100));
+  w.bytes(reinterpret_cast<const uint8_t*>(reason.data()), reason.size());
+  return Attribute{kAttrErrorCode, w.buffer()};
+}
+
+std::optional<int> decode_error_code(const Attribute& a, std::string* reason) {
+  if (a.value.size() < 4) return std::nullopt;
+  int code = (a.value[2] & 0x07) * 100 + a.value[3];
+  if (reason) reason->assign(a.value.begin() + 4, a.value.end());
+  return code;
 }
 
 // The encoder for XOR-MAPPED-ADDRESS — same XOR as decode_address(), applied
@@ -216,9 +284,9 @@ const char* attr_name(uint16_t type) {
     case kAttrXorMappedAddress: return "XOR-MAPPED-ADDRESS";
     case kAttrSoftware: return "SOFTWARE";
     case kAttrFingerprint: return "FINGERPRINT";
-    case 0x0006: return "USERNAME";
-    case 0x0008: return "MESSAGE-INTEGRITY";
-    case 0x0009: return "ERROR-CODE";
+    case kAttrUsername: return "USERNAME";
+    case kAttrMessageIntegrity: return "MESSAGE-INTEGRITY";
+    case kAttrErrorCode: return "ERROR-CODE";
     case 0x802B: return "RESPONSE-ORIGIN";
     case 0x802C: return "OTHER-ADDRESS";
     default: return "unknown";

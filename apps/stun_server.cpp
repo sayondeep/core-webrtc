@@ -29,8 +29,22 @@
 //   So "success response to Binding" = Binding method with class bits 10.
 // ---------------------------------------------------------------------------
 
+//
+// ---------------------------------------------------------------------------
+// --password P  (Step 7) — behave like an ICE agent answering a check
+// ---------------------------------------------------------------------------
+// In ICE, each peer puts a password in its SDP (a=ice-pwd). A connectivity
+// check must carry USERNAME + MESSAGE-INTEGRITY keyed with the RECEIVER's
+// password. With --password the server enforces exactly that
+// (RFC 8489 §9.1.3, short-term credentials):
+//   no USERNAME or no MESSAGE-INTEGRITY -> 400 Bad Request
+//   MESSAGE-INTEGRITY doesn't verify    -> 401 Unauthorized
+//   valid                               -> success, itself signed with the same key
+
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 
 #include "core/loop.h"
 #include "core/socket.h"
@@ -39,12 +53,21 @@
 using namespace wr;
 
 int main(int argc, char** argv) {
-  uint16_t port = argc > 1 ? uint16_t(std::atoi(argv[1])) : 3478;
+  uint16_t port = 3478;
+  std::string password;
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "--password") == 0 && i + 1 < argc)
+      password = argv[++i];
+    else
+      port = uint16_t(std::atoi(argv[i]));
+  }
+  Bytes key(password.begin(), password.end());
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // flush each line, even when piped to a file
 
   UdpSocket sock;
   if (!sock.bind(port)) return 1;
-  std::printf("STUN server listening on %s\n", sock.local_addr().to_string().c_str());
+  std::printf("STUN server listening on %s%s\n", sock.local_addr().to_string().c_str(),
+              password.empty() ? "" : "  [requires USERNAME + MESSAGE-INTEGRITY]");
 
   EventLoop loop;
   loop.watch_readable(sock.fd(), [&] {
@@ -72,6 +95,32 @@ int main(int argc, char** argv) {
       }
       bool with_fp = fp == stun::Fingerprint::Valid;
 
+      // Step 7: authenticate the request when a password is configured.
+      if (!password.empty()) {
+        const stun::Attribute* user = req->find(stun::kAttrUsername);
+        stun::Integrity in = stun::check_integrity(buf, size_t(n), key);
+        int err = 0;
+        const char* why = "";
+        if (!user || in == stun::Integrity::Absent) {
+          err = 400, why = "Bad Request";
+        } else if (in == stun::Integrity::Invalid) {
+          err = 401, why = "Unauthorized";
+        }
+        if (err) {
+          stun::Message e;
+          e.type = stun::kBindingError;
+          e.txid = req->txid;
+          e.attrs.push_back(stun::make_error_code(err, why));
+          // Error replies are NOT signed: we couldn't verify the sender's key.
+          Bytes out = stun::serialize(e, {nullptr, with_fp});
+          sock.send_to(out.data(), out.size(), from);
+          std::printf("  rejected request from %-21s -> %d %s\n", from.to_string().c_str(), err, why);
+          continue;
+        }
+        std::printf("  authenticated USERNAME \"%.*s\"\n", int(user->value.size()),
+                    reinterpret_cast<const char*>(user->value.data()));
+      }
+
       // The answer: the source address of the packet we just received.
       stun::Address seen{4, from.ip(), from.port()};
 
@@ -81,7 +130,8 @@ int main(int argc, char** argv) {
       resp.attrs.push_back(stun::make_xor_address(seen, req->txid));
       resp.attrs.push_back(stun::make_software("wr-stun step4"));  // 13 bytes -> 3 padding bytes
 
-      Bytes out = stun::serialize(resp, with_fp);
+      // Sign the success with the same key, so the client knows it's genuine.
+      Bytes out = stun::serialize(resp, {password.empty() ? nullptr : &key, with_fp});
       sock.send_to(out.data(), out.size(), from);
       std::printf("  Binding Request from %-21s -> told it: \"you are %s\"%s\n",
                   from.to_string().c_str(), seen.to_string().c_str(),

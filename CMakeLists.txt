@@ -20,6 +20,9 @@ add_library(wr STATIC
   src/stun/message.cpp
   # Step 6 — FINGERPRINT
   src/crypto/crc32.cpp
+  # Step 7 — MESSAGE-INTEGRITY
+  src/crypto/sha1.cpp
+  src/crypto/hmac.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -27,6 +30,7 @@ target_include_directories(wr PUBLIC src)
 add_executable(tests
   tests/test_main.cpp
   tests/test_stun.cpp
+  tests/test_crypto.cpp
 )
 target_link_libraries(tests wr)
 

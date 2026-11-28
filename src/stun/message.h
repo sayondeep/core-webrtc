@@ -40,6 +40,9 @@ constexpr uint16_t kBindingError = 0x0111;
 // a receiver that doesn't understand one must reject the message.
 // 0x8000–0xFFFF are "comprehension-optional": safe to ignore.
 constexpr uint16_t kAttrMappedAddress = 0x0001;     // old, un-XOR'd form
+constexpr uint16_t kAttrUsername = 0x0006;          // Step 7
+constexpr uint16_t kAttrMessageIntegrity = 0x0008;  // Step 7
+constexpr uint16_t kAttrErrorCode = 0x0009;         // Step 7
 constexpr uint16_t kAttrXorMappedAddress = 0x0020;
 constexpr uint16_t kAttrSoftware = 0x8022;
 constexpr uint16_t kAttrFingerprint = 0x8028;
@@ -73,12 +76,18 @@ std::optional<Message> parse(const uint8_t* data, size_t len);
 std::optional<Address> decode_xor_address(const Attribute& a, const TransactionId& txid);
 std::optional<Address> decode_plain_address(const Attribute& a);
 
-// A Binding Request (what stun_probe hand-built in Step 2), optionally with FINGERPRINT.
-Bytes build_binding_request(const TransactionId& txid, bool with_fingerprint = false);
+// How to finish a message when serializing.
+struct Seal {
+  const Bytes* integrity_key = nullptr;  // Step 7: append MESSAGE-INTEGRITY with this key
+  bool fingerprint = false;              // Step 6: append FINGERPRINT (always last)
+};
+
+// A Binding Request (what stun_probe hand-built in Step 2).
+Bytes build_binding_request(const TransactionId& txid, Seal seal = {});
 
 // Step 4 — the reverse of parse(): header + TLV attributes with padding.
-// Step 6 — with_fingerprint appends FINGERPRINT as the very last attribute.
-Bytes serialize(const Message& m, bool with_fingerprint = false);
+// Steps 6/7 — then MESSAGE-INTEGRITY and/or FINGERPRINT, in that order.
+Bytes serialize(const Message& m, Seal seal = {});
 
 // Step 6 — FINGERPRINT (RFC 8489 §14.7)
 //
@@ -96,9 +105,29 @@ enum class Fingerprint { Absent, Valid, Invalid };
 // Check the FINGERPRINT of a raw received datagram (already accepted by parse()).
 Fingerprint check_fingerprint(const uint8_t* data, size_t len);
 
-// Step 4 — build attribute values.
+// Step 7 — MESSAGE-INTEGRITY (RFC 8489 §14.5)
+//
+//   value = HMAC-SHA1(key, every byte of the message BEFORE this attribute)   (20 bytes)
+//
+// Same trick as FINGERPRINT, one level earlier: when the HMAC is computed, the
+// header length must point to the END of MESSAGE-INTEGRITY (it counts the
+// 24-byte MI attribute but NOT a FINGERPRINT that may follow).
+// Order on the wire:  ...attributes... | MESSAGE-INTEGRITY | FINGERPRINT
+//
+// The key:
+//   short-term credential (ICE): key = the password itself (the peer's ice-pwd)
+//   long-term credential (TURN): key = MD5(username ":" realm ":" password)  (Step 32)
+enum class Integrity { Absent, Valid, Invalid };
+
+Integrity check_integrity(const uint8_t* data, size_t len, const Bytes& key);
+
+// Step 4/7 — build attribute values.
 Attribute make_xor_address(const Address& addr, const TransactionId& txid);
 Attribute make_software(const std::string& name);
+Attribute make_username(const std::string& username);
+// ERROR-CODE: e.g. 401 "Unauthorized", 400 "Bad Request" (RFC 8489 §14.8)
+Attribute make_error_code(int code, const std::string& reason);
+std::optional<int> decode_error_code(const Attribute& a, std::string* reason = nullptr);
 
 TransactionId random_txid();
 const char* attr_name(uint16_t type);

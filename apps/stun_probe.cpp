@@ -79,7 +79,8 @@ static void hex_dump(const uint8_t* d, size_t n) {
 }
 
 // Step 3: decode the reply and explain it.
-static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionId& txid) {
+static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionId& txid,
+                          const Bytes* key) {
   auto msg = stun::parse(buf, n);
   if (!msg) {
     std::printf("\nnot a valid STUN message\n");
@@ -90,7 +91,9 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
     return;
   }
   std::printf("\ndecoded:\n  type 0x%04x %s\n", msg->type,
-              msg->type == stun::kBindingSuccess ? "(Binding Success Response)" : "");
+              msg->type == stun::kBindingSuccess ? "(Binding Success Response)"
+              : msg->type == stun::kBindingError ? "(Binding Error Response)"
+                                                 : "");
 
   for (auto& a : msg->attrs) {
     std::printf("  attr 0x%04x %-20s len %2zu  ", a.type, stun::attr_name(a.type), a.value.size());
@@ -100,8 +103,11 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
                     addr->to_string().c_str());
     } else if (a.type == stun::kAttrMappedAddress || a.type == 0x802B || a.type == 0x802C) {
       if (auto addr = stun::decode_plain_address(a)) std::printf("%s", addr->to_string().c_str());
-    } else if (a.type == stun::kAttrSoftware) {
+    } else if (a.type == stun::kAttrSoftware || a.type == stun::kAttrUsername) {
       std::printf("\"%.*s\"", int(a.value.size()), reinterpret_cast<const char*>(a.value.data()));
+    } else if (a.type == stun::kAttrErrorCode) {
+      std::string reason;
+      if (auto code = stun::decode_error_code(a, &reason)) std::printf("%d %s", *code, reason.c_str());
     } else {
       std::printf("%s", to_hex(a.value.data(), a.value.size()).c_str());
     }
@@ -115,6 +121,15 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
     case stun::Fingerprint::Invalid: std::printf("\nfingerprint: INVALID — corrupted or not STUN\n"); break;
   }
 
+  // Step 7: verify MESSAGE-INTEGRITY with our password.
+  if (key) {
+    switch (stun::check_integrity(buf, n, *key)) {
+      case stun::Integrity::Absent: std::printf("integrity  : not present (unsigned reply)\n"); break;
+      case stun::Integrity::Valid: std::printf("integrity  : VALID — reply came from someone who knows the password\n"); break;
+      case stun::Integrity::Invalid: std::printf("integrity  : INVALID — forged or wrong password\n"); break;
+    }
+  }
+
   if (auto* x = msg->find(stun::kAttrXorMappedAddress)) {
     if (auto addr = stun::decode_xor_address(*x, msg->txid))
       std::printf("\n>>> Your public address (srflx candidate): %s\n", addr->to_string().c_str());
@@ -122,14 +137,19 @@ static void print_decoded(const uint8_t* buf, size_t n, const stun::TransactionI
 }
 
 int main(int argc, char** argv) {
-  // Usage: stun_probe [host] [port] [--no-fp]
+  // Usage: stun_probe [host] [port] [--no-fp] [--user U --pass P]
   std::string host = "stun.l.google.com";
   uint16_t port = 19302;
   bool fingerprint = true;  // Step 6: send FINGERPRINT by default
+  std::string user, pass;   // Step 7: sign like an ICE connectivity check
   int pos = 0;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--no-fp") == 0)
       fingerprint = false;
+    else if (std::strcmp(argv[i], "--user") == 0 && i + 1 < argc)
+      user = argv[++i];
+    else if (std::strcmp(argv[i], "--pass") == 0 && i + 1 < argc)
+      pass = argv[++i];
     else if (pos++ == 0)
       host = argv[i];
     else
@@ -147,7 +167,15 @@ int main(int argc, char** argv) {
   // ---- Build the 20-byte Binding Request -----------------------------------
   // (Step 2 wrote these bytes inline; now stun/message.cpp does it.)
   stun::TransactionId txid = stun::random_txid();
-  Bytes req = stun::build_binding_request(txid, fingerprint);
+  Bytes key(pass.begin(), pass.end());
+  const Bytes* keyp = pass.empty() ? nullptr : &key;
+
+  stun::Message m;
+  m.type = stun::kBindingRequest;
+  m.txid = txid;
+  if (!user.empty()) m.attrs.push_back(stun::make_username(user));  // Step 7
+  // Order: [USERNAME] [MESSAGE-INTEGRITY] [FINGERPRINT]
+  Bytes req = stun::serialize(m, {keyp, fingerprint});
 
   std::printf("request (%zu bytes):\n", req.size());
   hex_dump(req.data(), req.size());
@@ -186,7 +214,7 @@ int main(int argc, char** argv) {
     std::printf("<- reply from %s after %lld ms (%ld bytes):\n", from.to_string().c_str(),
                 (long long)(EventLoop::now_ms() - sent_at), n);
     hex_dump(buf, size_t(n));
-    print_decoded(buf, size_t(n), txid);
+    print_decoded(buf, size_t(n), txid, keyp);
     loop.stop();
   });
 
