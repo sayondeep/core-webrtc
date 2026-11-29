@@ -36,6 +36,8 @@ add_library(wr STATIC
   src/core/base64.cpp
   src/ws/websocket.cpp
   src/ws/server.cpp
+  # Step 13 — SDP parser
+  src/sdp/sdp.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -46,8 +48,11 @@ add_executable(tests
   tests/test_crypto.cpp
   tests/test_http.cpp
   tests/test_ws.cpp
+  tests/test_sdp.cpp
 )
 target_link_libraries(tests wr)
+# Tests read real captures (e.g. a Chrome offer) from tests/data.
+target_compile_definitions(tests PRIVATE WR_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
 
 # Runnable programs, one per step.
 add_executable(udp_echo apps/udp_echo.cpp)     # Step 1
@@ -67,3 +72,6 @@ target_link_libraries(ws_echo_server wr)
 
 add_executable(signaling_server apps/signaling_server.cpp) # Step 12
 target_link_libraries(signaling_server wr)
+
+add_executable(sdp_dump apps/sdp_dump.cpp) # Step 13
+target_link_libraries(sdp_dump wr)

@@ -196,7 +196,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **13** | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
+| **13** ✅ | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
 | **14** | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
 | **15** | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
 | **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
@@ -488,3 +488,15 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Observed: with no ICE servers Chrome gathers only a `typ host` candidate with an mDNS `.local` name (the Matter in-home case); the selected path was host → host over UDP. SDP of 6151 bytes became a 6594-byte message: JSON escapes every line ending as `\r\n`.
 - The server relays without a JSON parser: it peeks at `type` for the log and an allow-list, limits message size (64 kB), validates the room name, and allows two peers per room. A real JSON reader comes when the C++ peer must read the messages (Step 13).
 - Test picture without a webcam: draw on a canvas, `canvas.captureStream(30)` gives a video track.
+
+### Step 13 — SDP parser
+- SDP is a **description**, not a running protocol: "the media I propose, the codecs I understand, and the keys you need to reach and trust me". Lines are `<letter>=<value>` ending in CRLF. Lines before the first `m=` describe the session; each `m=` starts a **media section** that owns the lines below it.
+- `m=video 9 UDP/TLS/RTP/SAVPF 96 97 …`: kind, port, protocol, payload types **in order of preference**. Port 9 is a placeholder ("ask ICE"), port 0 means the section is rejected. `c=IN IP4 0.0.0.0` is a dummy too — real addresses come from candidates.
+- What each layer takes from it: ICE → `a=ice-ufrag` / `a=ice-pwd` (Step 7's USERNAME and HMAC key) · DTLS → `a=fingerprint` (hash of the certificate; this is what ties the media keys to the signaling channel) and `a=setup` (actpass in offers; active = DTLS client) · RTP → `a=rtpmap` (payload type → codec/clock), `a=fmtp` (codec parameters), `a=rtcp-fb` (feedback the sender accepts: `nack`, `nack pli`, `transport-cc`), `a=extmap` (header extensions), `a=ssrc` (stream id in every RTP packet), `a=mid`, direction.
+- `a=group:BUNDLE 0 1 2`: all listed sections share **one** ICE + DTLS transport; Chrome repeats the same ufrag, pwd and fingerprint in each. Credentials may also be written once at session level; the parser copies them down.
+- Retransmission is its own payload type: `a=rtpmap:109 rtx/90000` + `a=fmtp:109 apt=108`, with its own SSRC paired by `a=ssrc-group:FID <media> <rtx>`.
+- H.264 `profile-level-id` = 3 hex bytes: profile (42 Baseline, 4d Main, 64 High), constraint flags (e0 → Constrained Baseline), level (1f = 3.1). Chrome offers each profile twice: `packetization-mode=1` (fragments allowed) and `0`. Level 3.1 formally means ≤ 720p30 — to settle for the 1080p30 camera in Step 14 / on the P4.
+- Direction is from the writer's point of view. A viewer's `recvonly` offer lists more H.264 variants than a camera's `sendonly` one (Chrome decodes more profiles than it encodes): 6151 vs 4759 bytes.
+- A data channel is a media section too: `m=application 9 UDP/DTLS/SCTP webrtc-datachannel` + `a=sctp-port:5000`, no codecs.
+- Parser design: typed fields for what the stack needs, every `a=` line also kept as written; untrusted input → size limit (64 kB), ≤ 16 media sections, bounded numbers, ICE length rules (ufrag ≥ 4, pwd ≥ 22), fingerprint must be valid hex of the right length; a known attribute with a broken value is an error with its line number. Accepts bare LF. No exceptions (`std::stoi` avoided).
+- Tool: `./build/sdp_dump file` or `pbpaste | ./build/sdp_dump`. Fixture: `tests/data/chrome_offer.sdp` (audio + video + data channel).

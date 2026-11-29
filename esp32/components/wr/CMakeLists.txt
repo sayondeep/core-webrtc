@@ -18,6 +18,7 @@ idf_component_register(
     ${WR_ROOT}/src/core/base64.cpp
     ${WR_ROOT}/src/ws/websocket.cpp
     ${WR_ROOT}/src/ws/server.cpp
+    ${WR_ROOT}/src/sdp/sdp.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

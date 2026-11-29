@@ -72,6 +72,10 @@ function log(text, cls = 'sys', sdp = null) {
     const pre = document.createElement('pre');
     pre.textContent = sdp;
     d.appendChild(pre);
+    const copy = document.createElement('button');   // for:  pbpaste | ./build/sdp_dump
+    copy.textContent = 'copy SDP';
+    copy.onclick = () => navigator.clipboard.writeText(sdp).then(() => { copy.textContent = 'copied'; });
+    d.appendChild(copy);
     logEl.appendChild(d);
   }
   logEl.scrollTop = logEl.scrollHeight;
