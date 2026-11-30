@@ -51,6 +51,8 @@ runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 cmake -B build && cmake --build build -j
 ```
 
+**CI** (`.github/workflows/ci.yml`, every push): desktop build + unit tests on macOS and Linux · the same tests under ASan + UBSan · a build of every ESP32-P4 app with ESP-IDF 6.2. CI cannot run on the board: the on-device run of each step stays manual.
+
 ---
 
 ## What the Matter spec requires of a camera  *(from `webrtc.adoc`, `Camera.adoc`, `CameraAVStreamManagement.adoc`)*
@@ -536,3 +538,9 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Seen with Chrome, on the Mac and on the P4 (round trip 6–9 ms over Wi-Fi): `iceConnectionState = connected` in both offer directions — Chrome needs only a working pair, even before we nominate. Right after, Chrome sends its DTLS ClientHello to our socket (first byte 22); nothing answers until Step 20.
 - Tests: two of our agents on 127.0.0.1 in one process (both directions, prflx, role conflict, wrong password, stranger). The P4 test app now starts lwIP, so these run on the board too: 82/82.
 - Not built yet: nomination (USE-CANDIDATE) and consent freshness — Step 17.
+
+### CI (GitHub Actions)
+- Three jobs on every push and pull request: desktop build + unit tests (macOS with `-Werror`, Ubuntu 24.04) · the unit tests under AddressSanitizer + UndefinedBehaviorSanitizer (the stack parses untrusted network input, so a memory error must fail the build) · a build of each ESP32-P4 app in Espressif's IDF image.
+- The ESP apps build from a clean checkout: the Wi-Fi credentials file is optional, the SSID is then empty.
+- CI proves "it builds and the logic is right", not "it works on the board": the poll() and PSRAM surprises of Steps 14–15 only showed on hardware. The on-device run stays a manual part of every step.
+- Open until the first run: the Linux build was never compiled locally, and the IDF image tag `release-v6.2` is assumed.

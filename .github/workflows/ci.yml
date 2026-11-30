@@ -1,0 +1,79 @@
+# CI — every push and pull request.
+#
+#   desktop    build the stack + all apps and run the unit tests (macOS and Linux)
+#   sanitizers the same tests under AddressSanitizer + UndefinedBehaviorSanitizer:
+#              the stack parses untrusted network input (STUN, SDP, JSON, HTTP,
+#              WebSocket), so memory errors must fail the build
+#   esp32      build every ESP32-P4 app with ESP-IDF 6.2
+#
+# What CI can NOT do: run on the board. The on-device checks (esp32/unit_tests
+# and esp32/peer against a browser) stay a manual step — see esp32/README.md.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: desktop (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Warnings are errors on macOS (clang), as they are in the ESP-IDF build.
+          - os: macos-latest
+            flags: -Werror
+          # glibc >= 2.36 is needed for arc4random_buf (src/platform/platform.cpp).
+          - os: ubuntu-24.04
+            flags: ""
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_FLAGS=${{ matrix.flags }}"
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Unit tests
+        run: ./build/tests
+
+  sanitizers:
+    name: unit tests with ASan + UBSan
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      - name: Build
+        run: cmake --build build -j 4 --target tests
+      - name: Unit tests
+        run: ./build/tests
+
+  esp32:
+    name: esp32p4 build (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [unit_tests, peer, stun_probe]
+    steps:
+      - uses: actions/checkout@v4
+      # Builds inside the espressif/idf Docker image. The target, flash size and
+      # PSRAM come from esp32/boards/*.defaults; there is no Wi-Fi credentials
+      # file in the repo, so the SSID is empty (fine for a build).
+      - uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: release-v6.2
+          target: esp32p4
+          path: esp32/${{ matrix.app }}
