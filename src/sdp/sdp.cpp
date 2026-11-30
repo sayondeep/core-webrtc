@@ -1,6 +1,7 @@
 #include "sdp/sdp.h"
 
 #include <cctype>
+#include <initializer_list>
 
 namespace wr::sdp {
 
@@ -402,6 +403,117 @@ std::optional<Session> parse(const std::string& text, std::string* error) {
   if (parse_into(text, s, why, line_no)) return s;
   if (error) *error = line_no ? "line " + std::to_string(line_no) + ": " + why : why;
   return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// serialize()
+// ---------------------------------------------------------------------------
+
+static bool one_of(const std::string& name, std::initializer_list<const char*> names) {
+  for (const char* n : names)
+    if (name == n) return true;
+  return false;
+}
+
+// Attributes that serialize() writes from the decoded fields.
+static bool is_decoded_media_attribute(const std::string& n) {
+  return one_of(n, {"mid", "sendrecv", "sendonly", "recvonly", "inactive", "ice-ufrag", "ice-pwd", "fingerprint",
+                    "setup", "rtcp-mux", "rtcp-rsize", "msid", "rtpmap", "fmtp", "rtcp-fb", "extmap", "ssrc",
+                    "ssrc-group", "rid"});
+}
+
+static void line(std::string& out, const std::string& text) { out += text + "\r\n"; }
+
+static void attribute_line(std::string& out, const Attribute& a) {
+  line(out, a.value.empty() ? "a=" + a.name : "a=" + a.name + ":" + a.value);
+}
+
+static std::string fingerprint_text(const Fingerprint& f) {
+  static const char* kHex = "0123456789ABCDEF";
+  std::string out = f.algorithm + " ";
+  for (size_t i = 0; i < f.digest.size(); i++) {
+    if (i) out += ':';
+    out += kHex[f.digest[i] >> 4];
+    out += kHex[f.digest[i] & 0xF];
+  }
+  return out;
+}
+
+static void serialize_media(std::string& out, const Media& m) {
+  // m=<kind> <port> <protocol> <formats>. For RTP the formats ARE the payload
+  // types of the codec list, in order of preference.
+  std::string mline = "m=" + m.kind + " " + std::to_string(m.port) + " " + m.protocol;
+  if (!m.codecs.empty()) {
+    for (const Codec& c : m.codecs) mline += " " + std::to_string(c.payload_type);
+  } else {
+    for (const std::string& f : m.formats) mline += " " + f;
+  }
+  line(out, mline);
+  line(out, "c=IN IP4 0.0.0.0");  // dummy: the real addresses are ICE candidates
+
+  if (!m.ice_ufrag.empty()) line(out, "a=ice-ufrag:" + m.ice_ufrag);
+  if (!m.ice_pwd.empty()) line(out, "a=ice-pwd:" + m.ice_pwd);
+  if (m.fingerprint.present()) line(out, "a=fingerprint:" + fingerprint_text(m.fingerprint));
+  if (m.setup != Setup::Unset) line(out, std::string("a=setup:") + to_string(m.setup));
+  if (!m.mid.empty()) line(out, "a=mid:" + m.mid);
+  for (const Extension& e : m.extensions) line(out, "a=extmap:" + std::to_string(e.id) + " " + e.uri);
+
+  // Direction only applies to RTP media that is not rejected.
+  if (!m.codecs.empty() && !m.rejected()) line(out, std::string("a=") + to_string(m.direction));
+  if (!m.msid.empty()) line(out, "a=msid:" + m.msid);
+  if (m.rtcp_mux) line(out, "a=rtcp-mux");
+  if (m.rtcp_rsize) line(out, "a=rtcp-rsize");
+
+  for (const Codec& c : m.codecs) {
+    std::string pt = std::to_string(c.payload_type);
+    if (!c.name.empty()) {
+      std::string map = "a=rtpmap:" + pt + " " + c.name + "/" + std::to_string(c.clock_rate);
+      if (c.channels) map += "/" + std::to_string(c.channels);
+      line(out, map);
+    }
+    for (const std::string& fb : c.rtcp_fb) line(out, "a=rtcp-fb:" + pt + " " + fb);
+    if (!c.fmtp.empty()) line(out, "a=fmtp:" + pt + " " + c.fmtp);
+  }
+
+  for (const Rid& r : m.rids)
+    line(out, "a=rid:" + r.id + (r.send ? " send" : " recv") + (r.params.empty() ? "" : " " + r.params));
+  for (const SsrcGroup& g : m.ssrc_groups) {
+    std::string text = "a=ssrc-group:" + g.semantics;
+    for (uint32_t id : g.ssrcs) text += " " + std::to_string(id);
+    line(out, text);
+  }
+  for (const Ssrc& s : m.ssrcs)
+    if (!s.cname.empty()) line(out, "a=ssrc:" + std::to_string(s.id) + " cname:" + s.cname);
+
+  for (const Attribute& a : m.attributes)
+    if (!is_decoded_media_attribute(a.name)) attribute_line(out, a);
+}
+
+std::string serialize(const Session& s) {
+  std::string out;
+  line(out, "v=0");
+  line(out, "o=" + (s.origin.username.empty() ? "-" : s.origin.username) + " " +
+                (s.origin.session_id.empty() ? "0" : s.origin.session_id) + " " +
+                (s.origin.session_version.empty() ? "0" : s.origin.session_version) + " IN IP4 " +
+                (s.origin.address.empty() ? "0.0.0.0" : s.origin.address));
+  line(out, "s=" + (s.name.empty() ? "-" : s.name));
+  line(out, "t=0 0");
+
+  if (!s.bundle.empty()) {
+    std::string group = "a=group:BUNDLE";
+    for (const std::string& mid : s.bundle) group += " " + mid;
+    line(out, group);
+  }
+  if (s.ice_lite) line(out, "a=ice-lite");
+  for (const Attribute& a : s.attributes) {
+    // Session-level credentials were copied into every media section by parse().
+    if (one_of(a.name, {"ice-lite", "ice-ufrag", "ice-pwd", "fingerprint", "setup"})) continue;
+    if (a.name == "group" && a.value.compare(0, 6, "BUNDLE") == 0) continue;
+    attribute_line(out, a);
+  }
+
+  for (const Media& m : s.media) serialize_media(out, m);
+  return out;
 }
 
 }  // namespace wr::sdp

@@ -1,24 +1,13 @@
 // SDP parser tests: a real Chrome offer (tests/data/chrome_offer.sdp — audio,
 // video and a data channel in one BUNDLE) plus small hand-written cases.
 
-#include <cstdio>
 #include <string>
 
 #include "sdp/sdp.h"
 #include "test.h"
+#include "test_data.h"
 
 using namespace wr;
-
-static std::string read_file(const std::string& name) {
-  std::string path = std::string(WR_TEST_DATA) + "/" + name, out;
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) return out;
-  char buf[4096];
-  size_t n;
-  while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
-  std::fclose(f);
-  return out;
-}
 
 // The smallest SDP a WebRTC peer could send: one video section.
 static const char* kSmall =
@@ -179,7 +168,7 @@ TEST(sdp_rejects_malformed_input_and_says_where) {
 // ---- A real offer from Chrome ---------------------------------------------------
 
 TEST(sdp_parses_a_real_chrome_offer) {
-  std::string text = read_file("chrome_offer.sdp");
+  std::string text = test_data("chrome_offer.sdp");
   CHECK(!text.empty());
   std::string err;
   auto s = sdp::parse(text, &err);

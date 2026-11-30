@@ -1,0 +1,5 @@
+# unit_tests app settings (board settings come from ../boards/).
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n
+# All tests run in app_main's task; some keep a few kB on the stack.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768

@@ -167,4 +167,13 @@ constexpr size_t kMaxMediaSections = 16;
 // only ever look at Media.
 std::optional<Session> parse(const std::string& text, std::string* error = nullptr);
 
+// Write a Session as SDP text (Step 14), CRLF line endings.
+//
+// The decoded fields are the source of truth: m= line, ICE, DTLS, mid,
+// direction, codecs, extensions, SSRCs, rids. Entries of `attributes` are
+// written only if their name is NOT one of the decoded ones — that is how an
+// attribute this parser does not know survives parse() -> serialize().
+// The output is equivalent to the input, not byte-identical (order may differ).
+std::string serialize(const Session& s);
+
 }  // namespace wr::sdp

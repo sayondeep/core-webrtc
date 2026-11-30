@@ -28,3 +28,11 @@ CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
 
 # esp-hosted recommends a 1 kHz tick to avoid SDIO bus jitter
 CONFIG_FREERTOS_HZ=1000
+
+# Flash: the chip reports 16 MB (bootloader warned "Detected size(16384k) larger
+# than the size in the binary image header(2048k)").
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# PSRAM: without this the heap is internal RAM only (~380 KB free) — far too
+# little for 1080p frames (a 1080p YUV420 frame alone is ~3 MB).
+CONFIG_SPIRAM=y

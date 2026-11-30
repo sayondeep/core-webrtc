@@ -27,6 +27,7 @@ runs on **ESP32-P4** and plugs into **Matter's WebRTC camera clusters**.
 | Language | C++17, CMake on desktop; same sources build as an ESP-IDF component later |
 | Libraries | **None**, except **mbedTLS** (DTLS + AES) — ships in ESP-IDF with HW crypto |
 | ESP32-portable | No exceptions, no RTTI (ESP-IDF defaults); platform layer for sockets / time / random; BSD sockets only (lwIP) |
+| Checked on the P4 | Every step that can run on the board is **run** there, not only compiled: `esp32/unit_tests` runs all unit tests on the P4; `esp32/peer` runs the current peer against Chrome on the LAN (see `esp32/README.md`) |
 | Layering | The stack is a **generic WebRTC stack** with a standard PeerConnection-style API (`create_offer`, `set_remote_description`, `add_ice_candidate`, …). It never includes Matter or ESP-IDF headers. Matter is an **adapter** in the ESP application layer; a WebSocket **test harness** plays the same role on the desktop, and on the P4 until the Matter adapter exists (Steps 36–47) |
 | Matter-centric | Means the generic stack has every **capability** a Matter camera needs (both offer/answer roles, trickle ICE, ICE servers per session, several sessions, `m=` line per stream with `a=rid`, RFC 7728, close reasons) — not that it uses Matter's names |
 | Test peer | Chrome (desktop), then Matter controller |
@@ -197,7 +198,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **13** ✅ | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
-| **14** | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
+| **14** ✅ | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
 | **15** | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
 | **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
 | **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
@@ -500,3 +501,14 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - A data channel is a media section too: `m=application 9 UDP/DTLS/SCTP webrtc-datachannel` + `a=sctp-port:5000`, no codecs.
 - Parser design: typed fields for what the stack needs, every `a=` line also kept as written; untrusted input → size limit (64 kB), ≤ 16 media sections, bounded numbers, ICE length rules (ufrag ≥ 4, pwd ≥ 22), fingerprint must be valid hex of the right length; a known attribute with a broken value is an error with its line number. Accepts bare LF. No exceptions (`std::stoi` avoided).
 - Tool: `./build/sdp_dump file` or `pbpaste | ./build/sdp_dump`. Fixture: `tests/data/chrome_offer.sdp` (audio + video + data channel).
+
+### Step 14 — SDP answer and offer (+ ESP32 on-device checks)
+- JSON reader (`src/core/json.*`, RFC 8259): recursive descent, depth limit 16, every escape including `\uXXXX` and surrogate pairs. Needed because the SDP arrives as a JSON string with `\r\n` escaped.
+- **Answer rules** (RFC 3264 / RFC 8829 §5.3): the same media sections in the same order with the same `mid`s; reuse the **offer's** payload type numbers; pick codecs both sides support (H.264 must match profile *and* `packetization-mode`); keep each codec's `rtx` partner; mirror the direction (`recvonly` offer → `sendonly` answer); `actpass` → `active` (we become the DTLS client); a section we can't use goes back with port 0 and leaves the BUNDLE group; one ufrag/pwd/fingerprint for the whole bundle.
+- **Our offer** (`create_offer`): payload types from 96, `a=setup:actpass`, extmap ids from 1, `a=rid hi send max-width=1920;max-height=1080;max-fps=30`. `check_answer` verifies Chrome's reply against what we offered.
+- Chrome accepted both directions: it answered our offer and took our answer, ending in `signalingState stable`. Chrome **drops `a=rid` when there is no `a=simulcast`**, so a single rid means nothing to it (revisit at Steps 46/50).
+- The fingerprint is a random placeholder until Step 19; Chrome accepts the SDP but DTLS would fail later. ICE credentials (`ice::random_credentials`): ufrag 4 chars (24 bits), pwd 24 chars (144 bits ≥ the 128 required).
+- `apps/peer.cpp` is the test camera: web server + WebSocket end point + offer/answer logic in one process. On a Matter camera only the offer/answer logic stays; Matter carries the messages.
+- **On the P4** (`esp32/unit_tests`, `esp32/peer`): all 64 unit tests pass on the board, and Chrome on the Mac reached `stable` against the board in both directions. Running on the board found what compiling never would: **PSRAM was off** (heap 383 KB → now 32 MB at 200 MHz) and the **flash was set to 2 MB** (the chip has 16 MB). Fixed in the board defaults; the old `sdkconfig` must be deleted for that to take effect.
+- C6 bring-up sometimes fails (`Not able to connect with ESP-Hosted slave`); the C6 kept its uptime through the P4's reset pulse, likely because the ESP-Prog-2 is still attached. A retry loop covers it.
+- Still open: H.264 level 3.1 (`42e01f`) formally means ≤ 720p30; a 1080p30 stream needs level 4.0 (`42e028`), to be settled when the encoder runs (Step 24+).

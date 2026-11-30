@@ -39,6 +39,21 @@ std::string str(const T& v) {
   return std::to_string(v);
 }
 
+// Run every registered test; returns the number that failed.
+// Used by tests/test_main.cpp (desktop) and esp32/unit_tests (on the board).
+inline int run_all() {
+  int failed_tests = 0;
+  for (auto& c : registry()) {
+    int before = failures();
+    c.fn();
+    bool ok = failures() == before;
+    if (!ok) failed_tests++;
+    std::printf("%s  %s\n", ok ? "PASS" : "FAIL", c.name);
+  }
+  std::printf("\n%zu tests, %d failed\n", registry().size(), failed_tests);
+  return failed_tests;
+}
+
 }  // namespace test
 
 #define TEST(name)                                          \

@@ -1,0 +1,11 @@
+menu "WebRTC board"
+
+    config WR_WIFI_SSID
+        string "Wi-Fi SSID"
+        default ""
+
+    config WR_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+endmenu

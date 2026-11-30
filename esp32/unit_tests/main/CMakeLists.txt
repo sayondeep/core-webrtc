@@ -1,0 +1,26 @@
+set(ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
+
+idf_component_register(
+  SRCS
+    main.cpp
+    test_data_embedded.cpp
+    # the desktop test files, unchanged (everything except test_main / test_data_files)
+    ${ROOT}/tests/test_stun.cpp
+    ${ROOT}/tests/test_crypto.cpp
+    ${ROOT}/tests/test_http.cpp
+    ${ROOT}/tests/test_ws.cpp
+    ${ROOT}/tests/test_sdp.cpp
+    ${ROOT}/tests/test_json.cpp
+    ${ROOT}/tests/test_negotiate.cpp
+  INCLUDE_DIRS
+    ${ROOT}/tests
+  PRIV_REQUIRES
+    wr
+  # tests/data files become arrays in flash (no filesystem needed).
+  EMBED_FILES
+    ${ROOT}/tests/data/chrome_offer.sdp
+  # Each TEST() registers itself from a static constructor, and nothing calls the
+  # test functions by name. Without WHOLE_ARCHIVE the linker would see the test
+  # objects as unused and drop them -> "0 tests".
+  WHOLE_ARCHIVE
+)

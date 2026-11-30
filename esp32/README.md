@@ -1,7 +1,17 @@
 # ESP32 builds
 
 The WebRTC stack in `../src` builds unchanged as an ESP-IDF component (`components/wr`).
-Each step that runs on hardware gets a small app here (`stun_probe/`, …).
+**Every step that can run on the P4 is checked there**, not only compiled.
+
+| App | What it runs on the P4 | Done when |
+|---|---|---|
+| [`unit_tests/`](unit_tests) | All desktop unit tests (`tests/`), unchanged | `… tests, 0 failed` |
+| [`peer/`](peer) | `apps/peer.cpp`: web server + WebSocket signaling + our WebRTC peer (port 80, page from flash) | Chrome on the Mac reaches `stable` at `http://<P4 IP>/call.html?role=viewer` |
+| [`stun_probe/`](stun_probe) | `apps/stun_probe.cpp` (Step 9) | Prints the public IP |
+
+Shared pieces: [`components/wr`](components/wr) (the stack from `../src`),
+[`components/wr_board`](components/wr_board) (NVS + Wi-Fi via the C6),
+[`common.cmake`](common.cmake) (sdkconfig defaults order, component path).
 
 ## Board: ESP32-P4 + C6 Core Board
 
@@ -11,6 +21,7 @@ Each step that runs on hardware gets a small app here (`stun_probe/`, …).
 | Wi-Fi | On-board ESP32-C6 running **esp-hosted slave 2.13.1**, talking to the P4 over **SDIO** |
 | SDIO pins (P4 side) | CMD 52 · CLK 51 · D0 50 · D1 49 · D2 48 · D3 47 (slot 1, 4-bit) |
 | C6 reset | P4 GPIO 54 → C6 EN (active-high, default) |
+| Memory | 16 MB flash · **32 MB PSRAM** (AP, 200 MHz, x16) — must be enabled (`CONFIG_SPIRAM`), else only ~380 KB internal heap |
 | Config | [`boards/esp32p4_c6_core_board.defaults`](boards/esp32p4_c6_core_board.defaults) — included by every app |
 
 Pins come from the internal `esp_hosted_mcu` preset `ESP_HOSTED_P4_C6_CORE_BOARD`; the public
@@ -28,17 +39,20 @@ ESP-IDF 6.2 in a separate worktree, so `~/esp/esp-idf` (v5.5.5) stays intact for
 ## Build and flash an app (P4)
 
 ```bash
-cd esp32/stun_probe
+cd esp32/unit_tests        # or peer, stun_probe
 idf.py set-target esp32p4
 idf.py -p /dev/cu.usbserial-1130 -b 2000000 flash monitor
 ```
 
-Wi-Fi credentials go in `sdkconfig.defaults.local` next to the app (git-ignored):
+Wi-Fi credentials go in **`esp32/sdkconfig.defaults.local`** (git-ignored, shared by all apps):
 
 ```
 CONFIG_WR_WIFI_SSID="..."
 CONFIG_WR_WIFI_PASSWORD="..."
 ```
+
+sdkconfig defaults only seed a **new** `sdkconfig`. After changing the board file or the
+credentials, delete `<app>/sdkconfig` (or `idf.py fullclean`) so they are applied.
 
 ## One-time: C6 esp-hosted slave firmware
 
@@ -63,5 +77,9 @@ hence `--connect-attempts 10`. Disconnect the programmer afterwards.
 ## Debugging notes
 
 - `sdmmc_init_ocr … 0x107` → wrong SDIO pins / C6 not running.
+- `Card init success` then `Not able to connect with ESP-Hosted slave device` (then 0x107 and a host restart)
+  → the C6 was not really reset. Seen with the ESP-Prog-2 still attached to the C6: the C6's uptime kept
+  running across the P4's "Reset slave using GPIO[54]". Usually works on the next host restart; disconnect
+  the programmer to make bring-up reliable.
 - To see the C6's own log, hold the P4 in reset (otherwise a P4 crash loop keeps resetting the C6).
 - `Invalid head of packet (0x49)` while flashing → target was running and logging (`I (…)`), not in download mode; retry.

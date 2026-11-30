@@ -38,17 +38,24 @@ add_library(wr STATIC
   src/ws/server.cpp
   # Step 13 — SDP parser
   src/sdp/sdp.cpp
+  # Step 14 — JSON reader, SDP answer, ICE credentials
+  src/core/json.cpp
+  src/sdp/negotiate.cpp
+  src/ice/credentials.cpp
 )
 target_include_directories(wr PUBLIC src)
 
 # Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
 add_executable(tests
   tests/test_main.cpp
+  tests/test_data_files.cpp
   tests/test_stun.cpp
   tests/test_crypto.cpp
   tests/test_http.cpp
   tests/test_ws.cpp
   tests/test_sdp.cpp
+  tests/test_json.cpp
+  tests/test_negotiate.cpp
 )
 target_link_libraries(tests wr)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.
@@ -75,3 +82,6 @@ target_link_libraries(signaling_server wr)
 
 add_executable(sdp_dump apps/sdp_dump.cpp) # Step 13
 target_link_libraries(sdp_dump wr)
+
+add_executable(peer apps/peer.cpp) # Step 14 onwards: our C++ WebRTC peer
+target_link_libraries(peer wr)
