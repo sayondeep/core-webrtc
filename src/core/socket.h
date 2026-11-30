@@ -31,6 +31,11 @@ class SocketAddr {
   // DNS lookup (blocking). "stun.l.google.com" -> 74.125.x.x. Prefers IPv4.
   static std::optional<SocketAddr> resolve(const std::string& host, uint16_t port);
 
+  // Step 16 — from an IPv4 literal, WITHOUT DNS: "192.168.0.7" works, a name
+  // ("x.local", "example.com") gives nullopt. Used for remote ICE candidates:
+  // a blocking lookup of an address the other side chose would be a gift to an attacker.
+  static std::optional<SocketAddr> from_ipv4(const std::string& ip, uint16_t port);
+
   // Build from what recvfrom() hands us.
   static SocketAddr from_raw(const sockaddr* sa, socklen_t len);
 

@@ -60,6 +60,9 @@ enum class TransportPolicy { All, Relay };
 struct GatherConfig {
   std::vector<StunServer> stun_servers;
   TransportPolicy policy = TransportPolicy::All;
+  // Tests only: use 127.0.0.1 as the one and only interface, so two agents in
+  // one process can talk without any network (also on the P4 before Wi-Fi is up).
+  bool loopback_only = false;
 };
 
 class Gatherer {

@@ -1,0 +1,188 @@
+// ice/agent.h — the ICE agent: connectivity checks (RFC 8445 §6-7).
+//
+// After Step 15 each side knows a LIST of addresses of the other. Which of them
+// actually work? Nobody knows — a NAT or firewall may drop any of them. So ICE
+// simply TRIES: for every (local, remote) address PAIR it sends a STUN Binding
+// Request and waits for the answer. A pair works when a check succeeded in
+// BOTH directions.
+//
+//      camera (us)                                   viewer (Chrome)
+//        | -- Binding Request ----------------------------> |   our check
+//        |    USERNAME  "<their ufrag>:<our ufrag>"         |
+//        |    PRIORITY, ICE-CONTROLLING or ICE-CONTROLLED   |
+//        |    MESSAGE-INTEGRITY keyed with THEIR ice-pwd    |
+//        | <------------------ Binding Success Response --- |
+//        |    XOR-MAPPED-ADDRESS = where our request came from
+//        |    MESSAGE-INTEGRITY keyed with THEIR ice-pwd    |
+//        |                                                  |
+//        | <---------------------------- Binding Request -- |   their check
+//        |    USERNAME  "<our ufrag>:<their ufrag>", MI keyed with OUR ice-pwd
+//        | -- Binding Success Response -------------------> |
+//
+// Why the password matters: the ufrag/pwd travelled in the SDP, through
+// signaling. A check that carries a valid MESSAGE-INTEGRITY proves the sender
+// saw that SDP — so it is the peer we negotiated with, not a stranger who
+// found our port. (This is the STUN short-term credential of Step 7.)
+//
+// The pieces:
+//
+//   PAIR         (local base, remote candidate). Pair priority (§6.1.2.3) is
+//                computed from both candidate priorities so that BOTH agents
+//                sort their lists the same way and try the best path first.
+//   STATE        Waiting -> In-Progress -> Succeeded | Failed.
+//                (RFC 8445 also has "Frozen", used to avoid testing alike
+//                pairs of several media streams at once. With BUNDLE there is
+//                one stream and one component, so every pair starts Waiting.)
+//   PACING       one new check every Ta = 50 ms (§14.2), never a burst.
+//   RETRANSMIT   a request is re-sent after 500, 1000, 2000 ... ms; the pair
+//                fails after 7 sends (39.5 s, RFC 8489 §6.2.1).
+//   TRIGGERED    when a request ARRIVES on a pair, we immediately schedule our
+//   CHECK        own check on that same pair (§7.3.1.4): the path evidently
+//                works in one direction, so test the other at once.
+//   PEER         a valid request from an address that is in no candidate list
+//   REFLEXIVE    is a new remote candidate, type prflx (§7.3.1.3). This is how
+//                we reach Chrome on a LAN at all: its host candidate is an
+//                mDNS name we cannot resolve, but its checks come from the
+//                real address.
+//   ROLES        one agent is CONTROLLING (it will pick the final pair, Step
+//                17), the other CONTROLLED. The offerer is controlling. If
+//                both think the same (possible when both sides offer at once),
+//                the 64-bit random tie-breaker in ICE-CONTROLLING/-CONTROLLED
+//                decides, and the loser gets a 487 "Role Conflict" (§7.3.1.1).
+//
+// Not here yet: nomination (USE-CANDIDATE) and consent freshness — Step 17.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "core/bytes.h"
+#include "core/loop.h"
+#include "core/socket.h"
+#include "ice/candidate.h"
+#include "ice/credentials.h"
+#include "ice/gatherer.h"
+#include "stun/message.h"
+
+namespace wr::ice {
+
+enum class Role { Controlling, Controlled };
+enum class PairState { Waiting, InProgress, Succeeded, Failed };
+
+const char* role_name(Role r);
+const char* state_name(PairState s);
+
+// RFC 8445 §6.1.2.3 — G = priority of the CONTROLLING agent's candidate,
+// D = of the CONTROLLED agent's:
+//
+//   pair priority = 2^32 * MIN(G,D) + 2 * MAX(G,D) + (G > D ? 1 : 0)
+//
+// MIN first: a pair is only as good as its worse end. The formula uses G and
+// D, not "local" and "remote", so both agents compute the SAME number.
+constexpr uint64_t pair_priority(uint32_t g, uint32_t d) {
+  return (uint64_t(g < d ? g : d) << 32) + 2 * uint64_t(g > d ? g : d) + (g > d ? 1 : 0);
+}
+
+class Agent {
+ public:
+  struct Config {
+    Credentials local;  // our ufrag/pwd, the ones in our SDP
+    Role role = Role::Controlled;  // offerer: Controlling, answerer: Controlled
+    GatherConfig gather;
+  };
+
+  struct RemoteCandidate {
+    Candidate candidate;
+    SocketAddr addr;
+  };
+
+  struct Pair {
+    size_t base = 0;    // index into bases(): the local socket
+    size_t remote = 0;  // index into remote_candidates()
+    uint64_t priority = 0;
+    PairState state = PairState::Waiting;
+    int requests_received = 0;  // their checks on this pair that we answered
+    int64_t rtt_ms = -1;        // of our successful check
+    // The check in flight (state InProgress).
+    stun::TransactionId txid{};
+    Role sent_as = Role::Controlled;
+    int sends = 0;
+    int64_t first_sent_ms = 0;
+    EventLoop::TimerId timer = 0;
+    bool trigger_queued = false;
+  };
+
+  Agent(EventLoop& loop, Config config);
+  ~Agent();
+  Agent(const Agent&) = delete;
+  Agent& operator=(const Agent&) = delete;
+
+  // Called from inside the event loop.
+  std::function<void(const Candidate&)> on_candidate;  // a local candidate to trickle
+  std::function<void()> on_gathering_done;
+  std::function<void(const std::string&)> on_log;
+  std::function<void(const Pair&)> on_pair_succeeded;  // OUR check on this pair got its answer
+  std::function<void(const Pair&)> on_first_request;   // THEIR first valid check on this pair was answered
+
+  void start();  // open the sockets and gather (Step 15). Call first.
+
+  // From the remote SDP. Checks can only be SENT once these are known; requests
+  // that arrive earlier are answered already (they need only our own password).
+  void set_remote_credentials(const std::string& ufrag, const std::string& pwd);
+
+  // A trickled remote candidate. Returns false when it cannot be used (not UDP,
+  // not an IPv4 literal — e.g. an mDNS name — or too many); *why says which.
+  bool add_remote_candidate(const Candidate& c, std::string* why = nullptr);
+
+  Role role() const { return role_; }
+  const std::vector<Pair>& pairs() const { return pairs_; }
+  const std::vector<RemoteCandidate>& remote_candidates() const { return remotes_; }
+  const Gatherer& gatherer() const { return gatherer_; }
+  size_t succeeded_pairs() const;
+  std::string describe(const Pair& p) const;  // "192.168.0.105:50000 -> 192.168.0.137:58590 (prflx)"
+
+  static constexpr int64_t kPacingMs = 50;       // Ta
+  static constexpr int64_t kInitialRtoMs = 500;  // RTO
+  static constexpr int kMaxSends = 7;            // Rc
+  static constexpr size_t kMaxRemoteCandidates = 20;  // untrusted input: bound the work
+  static constexpr size_t kMaxPairs = 100;            // RFC 8445 §6.1.2.5
+
+ private:
+  void on_packet(size_t base, const uint8_t* data, size_t len, const SocketAddr& from);
+  void handle_request(size_t base, const stun::Message& m, const uint8_t* data, size_t len, const SocketAddr& from);
+  void handle_response(size_t base, const stun::Message& m, const uint8_t* data, size_t len, const SocketAddr& from);
+  void reply_error(size_t base, const stun::Message& req, const SocketAddr& to, int code, const char* reason, bool sign);
+
+  size_t add_remote(const Candidate& c, const SocketAddr& addr);  // returns its index; forms pairs
+  Pair* find_pair(size_t base, size_t remote);
+  uint64_t priority_of(const Pair& p) const;
+  uint32_t local_priority(size_t base, CandidateType t) const { return ice::priority(t, uint16_t(65535 - base)); }
+
+  void trigger(Pair& p);  // schedule a check on p as soon as pacing allows
+  void arm_ticker();      // make sure the pacing timer runs while there is work
+  void tick();            // every Ta: one triggered check, else the best Waiting pair
+  void send_check(size_t pair_index, bool retransmit);
+  void switch_role(Role r, const char* why);
+  void log(const std::string& s) {
+    if (on_log) on_log(s);
+  }
+
+  EventLoop& loop_;
+  Config config_;
+  Role role_;
+  uint64_t tie_breaker_ = 0;
+  Bytes local_key_;   // our ice-pwd: verifies THEIR requests, signs OUR responses
+  std::string remote_ufrag_;
+  Bytes remote_key_;  // their ice-pwd: signs OUR requests, verifies THEIR responses
+  Gatherer gatherer_;
+  std::vector<RemoteCandidate> remotes_;
+  std::vector<Pair> pairs_;
+  std::vector<size_t> triggered_;  // pair indexes, first in first out
+  EventLoop::TimerId ticker_ = 0;
+  int other_packets_ = 0;
+};
+
+}  // namespace wr::ice

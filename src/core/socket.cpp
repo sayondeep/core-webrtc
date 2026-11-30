@@ -36,6 +36,14 @@ std::optional<SocketAddr> SocketAddr::resolve(const std::string& host, uint16_t 
   return a;
 }
 
+std::optional<SocketAddr> SocketAddr::from_ipv4(const std::string& ip, uint16_t port) {
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  if (inet_pton(AF_INET, ip.c_str(), &a.sin_addr) != 1) return std::nullopt;
+  return from_raw(reinterpret_cast<const sockaddr*>(&a), sizeof a);
+}
+
 SocketAddr SocketAddr::from_raw(const sockaddr* sa, socklen_t len) {
   SocketAddr a;
   std::memcpy(&a.ss_, sa, len);

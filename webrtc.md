@@ -200,7 +200,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | **13** ✅ | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
 | **14** ✅ | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
 | **15** ✅ | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
-| **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
+| **16** ✅ | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
 | **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
 
 ## A5 — Security
@@ -523,3 +523,16 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Interfaces: `getifaddrs()` on macOS/Linux, `esp_netif` on the P4 (lwIP has none) — in the platform layer. IPv4 only for now.
 - Bugs found: "end of candidates" went out before the srflx (now a test). **Only on the P4:** `%u` for `uint32_t` does not compile (it is `unsigned long` there), and the event loop failed with only timers and no sockets — ESP-IDF's `poll(nullptr, 0, t)` returns ENOENT where macOS just sleeps; in the loop since Step 1.
 - On the P4: 74/74 unit tests; the board's host and srflx candidates reached Chrome in both offer directions and Chrome's checks arrived at the board. The app partition (1 MB) is 78 % full: enlarge before mbedTLS (Step 19).
+
+### Step 16 — Connectivity checks
+- Candidates are only guesses. ICE **tries** each (local, remote) **pair** with a STUN Binding Request; a pair works when a check succeeded in **both** directions.
+- A check carries: USERNAME `<receiver's ufrag>:<sender's ufrag>` · PRIORITY (what the sender's address would be worth as a prflx candidate) · ICE-CONTROLLING or ICE-CONTROLLED with a 64-bit tie-breaker · MESSAGE-INTEGRITY keyed with the **receiver's** `ice-pwd` · FINGERPRINT. The answer carries XOR-MAPPED-ADDRESS and is signed with the same password. The password came through signaling, so a valid HMAC proves "this is the peer I negotiated with" — a stranger who finds the port gets 400/401, unsigned, and no pair.
+- **Pair priority** `2^32·MIN(G,D) + 2·MAX(G,D) + (G>D)`, G = the controlling side's candidate priority: both agents compute the same number and try the best path first. States: Waiting → In-Progress → Succeeded / Failed (Frozen is not needed with one BUNDLE transport).
+- **Pacing**: one new check per Ta = 50 ms. **Retransmission**: 500 ms doubling, 7 sends, fail after 39.5 s.
+- **Triggered check**: a request that arrives on a pair makes us check that pair back at once.
+- **Peer-reflexive**: a valid request from an unknown address is a new remote candidate (priority from its PRIORITY attribute). On a LAN this is the only way we reach Chrome: its host candidate is an mDNS name we do not resolve (no DNS on addresses the other side chose), but its checks come from the real address.
+- **Roles**: offerer = controlling. Both the same → the larger tie-breaker wins, the loser gets `487 Role Conflict` and switches.
+- When we offer, Chrome's checks arrive **before** its answer: they need only our password (already in our offer), so we answer at once and send our own once the answer brings Chrome's password.
+- Seen with Chrome, on the Mac and on the P4 (round trip 6–9 ms over Wi-Fi): `iceConnectionState = connected` in both offer directions — Chrome needs only a working pair, even before we nominate. Right after, Chrome sends its DTLS ClientHello to our socket (first byte 22); nothing answers until Step 20.
+- Tests: two of our agents on 127.0.0.1 in one process (both directions, prflx, role conflict, wrong password, stranger). The P4 test app now starts lwIP, so these run on the board too: 82/82.
+- Not built yet: nomination (USE-CANDIDATE) and consent freshness — Step 17.

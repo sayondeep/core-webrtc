@@ -45,6 +45,8 @@ add_library(wr STATIC
   # Step 15 — ICE candidates and gathering
   src/ice/candidate.cpp
   src/ice/gatherer.cpp
+  # Step 16 — connectivity checks
+  src/ice/agent.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -60,6 +62,7 @@ add_executable(tests
   tests/test_json.cpp
   tests/test_negotiate.cpp
   tests/test_ice.cpp
+  tests/test_ice_agent.cpp
 )
 target_link_libraries(tests wr)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.

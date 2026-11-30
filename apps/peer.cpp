@@ -1,5 +1,6 @@
 // peer — Step 14: OUR C++ code takes the place of one browser.
 //          Step 15: it gathers ICE candidates and trickles them to the viewer.
+//          Step 16: it answers the viewer's ICE checks and sends its own.
 //
 //   ./build/peer [port] [web root] [--call] [--stun host:port]... [--no-stun] [--relay]
 //                                                  (port 8080, serves ./web,
@@ -23,12 +24,17 @@
 //   - in both directions Chrome reaches signalingState "stable"
 //   - Step 15: right after our offer/answer goes out, we gather candidates (host
 //     per interface, srflx from STUN) and trickle each one; then a null
-//     candidate = "end of candidates". Chrome adds them (addIceCandidate) and
-//     starts sending connectivity checks to them — logged here as they arrive.
+//     candidate = "end of candidates".
+//   - Step 16: an ice::Agent per session. It answers Chrome's connectivity
+//     checks (after verifying USERNAME and MESSAGE-INTEGRITY with our ice-pwd)
+//     and sends its own, signed with Chrome's ice-pwd. Chrome's address is
+//     learned from its first check (peer-reflexive): its candidate is an mDNS
+//     name. Watch for "request ... answered" and "SUCCESS ...".
 // What does not work yet, and what you will see because of it:
-//   - no replies to Chrome's ICE checks (Steps 16-17)
-//     -> Chrome stays at iceConnectionState "checking", then "failed"
-//   - the DTLS fingerprint in the answer is a random placeholder (certificate: A5)
+//   - no nomination when WE are controlling, no consent checks (Step 17)
+//   - when Chrome is controlling it may already show iceConnectionState
+//     "connected", then start DTLS ("first byte 22 = DTLS") which nobody
+//     answers: the DTLS fingerprint is a random placeholder (certificate: A5)
 
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +47,7 @@
 #include "core/bytes.h"
 #include "core/json.h"
 #include "core/loop.h"
+#include "ice/agent.h"
 #include "ice/candidate.h"
 #include "ice/credentials.h"
 #include "ice/gatherer.h"
@@ -147,25 +154,40 @@ int peer_main(int argc, char** argv) {
   // The offer we sent and are waiting to see answered (JSEP: "have-local-offer").
   std::optional<sdp::Session> pending_offer;
 
-  // ---- Step 15: ICE candidate gathering, one gatherer per session -----------------------
-  std::unique_ptr<ice::Gatherer> gatherer;
-  int checks_seen = 0;  // Chrome's connectivity checks arriving at our candidates
+  // ---- Steps 15-16: one ICE agent per session ---------------------------------------------
+  std::unique_ptr<ice::Agent> agent;
+
+  // The ICE parameters of the other side, from its SDP. With BUNDLE they are
+  // the same in every media section; take the first section that is in use.
+  auto apply_remote_ice = [&](const sdp::Session& remote) {
+    for (const sdp::Media& m : remote.media) {
+      if (m.rejected() || m.ice_ufrag.empty()) continue;
+      agent->set_remote_credentials(m.ice_ufrag, m.ice_pwd);
+      std::printf("   ice: remote ufrag %s, checks can be sent now\n", m.ice_ufrag.c_str());
+      return;
+    }
+  };
 
   // JSEP: setLocalDescription() starts gathering. We call this right after our
   // offer or answer went out, so every candidate travels BEHIND the SDP it
   // belongs to (the page applies messages strictly in order).
-  auto start_gathering = [&](ClientId id, const sdp::Session& local) {
-    gatherer = std::make_unique<ice::Gatherer>(loop);  // a new session = new sockets
-    checks_seen = 0;
+  //   local  = the SDP we just sent (its ufrag/pwd are what Chrome will use to reach us)
+  //   role   = offerer: controlling, answerer: controlled (RFC 8445 §6.1.1)
+  auto start_ice = [&](ClientId id, const sdp::Session& local, ice::Role role) {
+    ice::Agent::Config cfg;
+    cfg.role = role;
+    cfg.gather = ice_config;
     // With BUNDLE every media section shares one transport, so every candidate
     // belongs to the first section: sdpMid of media[0], sdpMLineIndex 0.
     std::string mid = local.media.empty() ? "0" : local.media[0].mid;
-    std::string ufrag = local.media.empty() ? "" : local.media[0].ice_ufrag;
-    std::printf("\ngathering candidates (%zu STUN server(s), policy %s)\n", ice_config.stun_servers.size(),
+    if (!local.media.empty()) cfg.local = {local.media[0].ice_ufrag, local.media[0].ice_pwd};
+    std::string ufrag = cfg.local.ufrag;
+    std::printf("\nICE starts: %zu STUN server(s), policy %s\n", ice_config.stun_servers.size(),
                 ice_config.policy == ice::TransportPolicy::All ? "all" : "relay");
 
-    gatherer->on_log = [](const std::string& s) { std::printf("   ice: %s\n", s.c_str()); };
-    gatherer->on_candidate = [&, id, mid, ufrag](const ice::Candidate& c) {
+    agent = std::make_unique<ice::Agent>(loop, cfg);  // a new session = new sockets
+    agent->on_log = [](const std::string& s) { std::printf("   ice: %s\n", s.c_str()); };
+    agent->on_candidate = [&, id, mid, ufrag](const ice::Candidate& c) {
       // The same JSON a browser's RTCIceCandidate.toJSON() produces.
       std::string line = c.to_sdp();
       server->ws_send(id, "{\"type\":\"candidate\",\"candidate\":{\"candidate\":" + json::quote(line) +
@@ -173,30 +195,17 @@ int peer_main(int argc, char** argv) {
                               json::quote(ufrag) + "}}");
       std::printf("-> candidate %s\n", line.c_str());
     };
-    gatherer->on_done = [&, id] {
+    agent->on_gathering_done = [&, id] {
       server->ws_send(id, "{\"type\":\"candidate\",\"candidate\":null}");
       std::printf("-> candidate null  (end of candidates)\n");
     };
-    // Anything else arriving on our candidate sockets. Once Chrome has our
-    // candidates it starts ICE connectivity checks (STUN Binding Requests with
-    // USERNAME "<our ufrag>:<its ufrag>") — proof our candidate reached it and is
-    // reachable. Answering them is Step 16; for now we only look.
-    gatherer->on_packet = [&](size_t base, const uint8_t* data, size_t len, const SocketAddr& from) {
-      if (++checks_seen > 5) {
-        if (checks_seen == 6) std::printf("<- (more checks from Chrome not shown)\n");
-        return;
-      }
-      auto m = stun::parse(data, len);
-      if (!m || m->type != stun::kBindingRequest) {
-        std::printf("<- %zu bytes from %s on base %zu (not a STUN request)\n", len, from.to_string().c_str(), base);
-        return;
-      }
-      std::string user;
-      if (const stun::Attribute* u = m->find(stun::kAttrUsername)) user.assign(u->value.begin(), u->value.end());
-      std::printf("<- ICE check from %s to %s, USERNAME \"%s\"  (answered in Step 16)\n", from.to_string().c_str(),
-                  gatherer->bases()[base]->local.to_string().c_str(), user.c_str());
+    // A pair works when BOTH directions were checked: their request answered by
+    // us (Chrome's side "succeeded") and our request answered by them.
+    agent->on_pair_succeeded = [&](const ice::Agent::Pair& p) {
+      std::printf("ICE: pair %s works in both directions: %d request(s) from them answered, our check answered in %lld ms\n",
+                  agent->describe(p).c_str(), p.requests_received, static_cast<long long>(p.rtt_ms));
     };
-    gatherer->start(ice_config);
+    agent->start();
   };
 
   auto send_offer = [&](ClientId id) {
@@ -206,7 +215,7 @@ int peer_main(int argc, char** argv) {
     server->ws_send(id, "{\"type\":\"offer\",\"sdp\":" + json::quote(text) + "}");
     std::printf("-> offer sent, waiting for the answer\n");
     pending_offer = offer;
-    start_gathering(id, offer);
+    start_ice(id, offer, ice::Role::Controlling);  // we offer: we are controlling
   };
 
   WebServer::Handlers h;
@@ -236,7 +245,7 @@ int peer_main(int argc, char** argv) {
     if (id != viewer) return;
     viewer = -1;
     pending_offer.reset();
-    gatherer.reset();  // closes the candidate sockets
+    agent.reset();  // closes the candidate sockets
     std::printf("viewer #%d left\n", id);
   };
 
@@ -278,7 +287,8 @@ int peer_main(int argc, char** argv) {
       server->ws_send(id, "{\"type\":\"answer\",\"sdp\":" + json::quote(answer_text) + "}");
       std::printf("-> answer sent\n");
       pending_offer.reset();  // their offer replaces ours, if we had one out
-      start_gathering(id, *answer);
+      start_ice(id, *answer, ice::Role::Controlled);  // they offered: they are controlling
+      apply_remote_ice(*offer);
 
     } else if (type == "answer") {
       if (!pending_offer) {
@@ -301,6 +311,10 @@ int peer_main(int argc, char** argv) {
       for (const std::string& n : notes) std::printf("   %s\n", n.c_str());
       std::printf("   negotiation complete (signalingState stable on both sides)\n");
       pending_offer.reset();
+      // Chrome's checks may have arrived BEFORE this answer (they need only our
+      // password, which was in our offer) and were answered already. Only now
+      // do we know Chrome's password and can send our own.
+      if (agent) apply_remote_ice(*answer);
 
     } else if (type == "candidate") {
       const json::Value* c = msg->get("candidate");
@@ -314,11 +328,17 @@ int peer_main(int argc, char** argv) {
           return;
         }
         // Chrome hides its LAN address behind a random mDNS name "<uuid>.local"
-        // (privacy: a web page must not learn your local IP). Step 16 meets it
-        // the other way round: its checks arrive FROM the real address.
-        bool mdns = cand->address.size() > 6 && cand->address.compare(cand->address.size() - 6, 6, ".local") == 0;
-        std::printf("<- candidate: %s, priority %u%s   (pairs are checked in Step 16)\n", cand->to_string().c_str(),
-                    unsigned(cand->priority), mdns ? ", an mDNS name" : "");  // uint32_t is "unsigned long" on the P4
+        // (privacy: a web page must not learn your local IP). We do not resolve
+        // it: the real address shows up as the source of Chrome's first check.
+        std::string why;
+        if (!agent) {
+          std::printf("<- candidate: %s   (no session, ignored)\n", cand->to_string().c_str());
+        } else if (agent->add_remote_candidate(*cand, &why)) {
+          std::printf("<- candidate: %s, priority %u   (paired with our bases)\n", cand->to_string().c_str(),
+                      unsigned(cand->priority));  // uint32_t is "unsigned long" on the P4
+        } else {
+          std::printf("<- candidate: %s   (not usable: %s)\n", cand->to_string().c_str(), why.c_str());
+        }
       }
 
     } else if (type == "request-offer") {
@@ -327,7 +347,7 @@ int peer_main(int argc, char** argv) {
 
     } else if (type == "bye") {
       std::printf("<- bye\n");
-      gatherer.reset();
+      agent.reset();
 
     } else {
       std::printf("<- unknown message type \"%s\", ignored\n", type.c_str());

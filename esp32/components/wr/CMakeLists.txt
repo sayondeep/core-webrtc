@@ -24,6 +24,7 @@ idf_component_register(
     ${WR_ROOT}/src/ice/credentials.cpp
     ${WR_ROOT}/src/ice/candidate.cpp
     ${WR_ROOT}/src/ice/gatherer.cpp
+    ${WR_ROOT}/src/ice/agent.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

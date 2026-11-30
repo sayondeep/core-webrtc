@@ -2,13 +2,18 @@
 
 #include <cstdio>
 
+#include "esp_event.h"
 #include "esp_heap_caps.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "test.h"
 
 extern "C" void app_main() {
   std::printf("\n=== WebRTC stack unit tests on the ESP32-P4 ===\n\n");
+  // Start lwIP (no Wi-Fi): the ICE tests open UDP sockets on 127.0.0.1.
+  esp_netif_init();
+  esp_event_loop_create_default();
   size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
 
   int failed = test::run_all();

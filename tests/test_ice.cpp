@@ -107,8 +107,7 @@ TEST(ice_local_addresses_skip_loopback_and_link_local) {
 
 // ---- gathering against a fake STUN server ----------------------------------------------
 //
-// The "server" is a UDP socket in the same event loop, on this machine's first
-// interface. It answers every Binding Request with `mapped` — or, if mapped is
+// The "server" is a UDP socket in the same event loop, on 127.0.0.1. It answers every Binding Request with `mapped` — or, if mapped is
 // unset, with the sender's real address (= no NAT).
 struct GatherRun {
   std::vector<Candidate> got;
@@ -118,12 +117,11 @@ struct GatherRun {
 };
 
 static bool run_gathering(const std::optional<stun::Address>& mapped, GatherRun& r) {
-  auto addrs = platform::local_ipv4_addresses();
-  if (addrs.empty()) return false;  // no network (e.g. the P4 test app: Wi-Fi not started)
-
+  // Everything on 127.0.0.1: no network needed, so this also runs on the P4
+  // before Wi-Fi is up.
   EventLoop loop;
   UdpSocket server;
-  if (!server.bind(0, addrs[0].ip)) return false;
+  if (!server.bind(0, "127.0.0.1")) return false;
   SocketAddr server_addr = server.local_addr();
   loop.watch_readable(server.fd(), [&] {
     uint8_t buf[1500];
@@ -151,6 +149,7 @@ static bool run_gathering(const std::optional<stun::Address>& mapped, GatherRun&
   g.on_done = [&] { r.done = true; };  // keep running: nothing may follow "done"
   ice::GatherConfig cfg;
   cfg.stun_servers.push_back({server_addr.ip(), server_addr.port()});
+  cfg.loopback_only = true;
   g.start(cfg);
   loop.add_timer(400, [&] { loop.stop(); });
   loop.run();
@@ -161,15 +160,13 @@ static bool run_gathering(const std::optional<stun::Address>& mapped, GatherRun&
 TEST(ice_gather_host_then_srflx_then_done) {
   GatherRun r;
   if (!run_gathering(stun::Address{4, "203.0.113.7", 61234}, r)) {
-    std::printf("    (skipped: no network interface)\n");
+    CHECK(false);  // could not open a loopback socket
     return;
   }
   CHECK(r.done);
   CHECK(!r.after_done);
-  size_t bases = platform::local_ipv4_addresses().size();
-  CHECK_EQ(r.requests, int(bases));  // one request per base, none lost on this machine
-  // The fake NAT maps every base to the same address: the second srflx is dropped.
-  CHECK_EQ(r.got.size(), bases + 1);
+  CHECK_EQ(r.requests, 1);  // one base, one server, nothing lost on loopback
+  CHECK_EQ(r.got.size(), size_t(2));
   CHECK(r.got[0].type == CandidateType::Host);  // hosts are reported first
   const Candidate& s = r.got.back();
   CHECK(s.type == CandidateType::Srflx);
@@ -182,7 +179,7 @@ TEST(ice_gather_host_then_srflx_then_done) {
 TEST(ice_gather_without_nat_drops_redundant_srflx) {
   GatherRun r;
   if (!run_gathering(std::nullopt, r)) {
-    std::printf("    (skipped: no network interface)\n");
+    CHECK(false);  // could not open a loopback socket
     return;
   }
   CHECK(r.done);

@@ -20,7 +20,9 @@ void Gatherer::start(const GatherConfig& config) {
   }
 
   // ---- 1. bases = host candidates --------------------------------------------------
-  std::vector<platform::LocalAddress> addrs = platform::local_ipv4_addresses();
+  std::vector<platform::LocalAddress> addrs;
+  if (config.loopback_only) addrs.push_back({"lo", "127.0.0.1"});
+  else addrs = platform::local_ipv4_addresses();
   if (addrs.empty()) log("no usable network interface (not connected?)");
   for (const platform::LocalAddress& a : addrs) {
     auto base = std::make_unique<Base>();

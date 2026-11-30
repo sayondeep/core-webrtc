@@ -44,6 +44,11 @@ constexpr uint16_t kAttrUsername = 0x0006;          // Step 7
 constexpr uint16_t kAttrMessageIntegrity = 0x0008;  // Step 7
 constexpr uint16_t kAttrErrorCode = 0x0009;         // Step 7
 constexpr uint16_t kAttrXorMappedAddress = 0x0020;
+// Step 16 — the four attributes ICE adds to a Binding Request (RFC 8445 §16.1)
+constexpr uint16_t kAttrPriority = 0x0024;        // u32: priority of the sender's candidate, were it prflx
+constexpr uint16_t kAttrUseCandidate = 0x0025;    // empty: "I nominate this pair" (Step 17)
+constexpr uint16_t kAttrIceControlled = 0x8029;   // u64 tie-breaker: "I am the controlled agent"
+constexpr uint16_t kAttrIceControlling = 0x802A;  // u64 tie-breaker: "I am the controlling agent"
 constexpr uint16_t kAttrSoftware = 0x8022;
 constexpr uint16_t kAttrFingerprint = 0x8028;
 
@@ -128,6 +133,17 @@ Attribute make_username(const std::string& username);
 // ERROR-CODE: e.g. 401 "Unauthorized", 400 "Bad Request" (RFC 8489 §14.8)
 Attribute make_error_code(int code, const std::string& reason);
 std::optional<int> decode_error_code(const Attribute& a, std::string* reason = nullptr);
+
+// Step 16 — ICE attributes. u32 / u64 values are big-endian like everything in STUN.
+Attribute make_u32(uint16_t type, uint32_t v);  // PRIORITY
+Attribute make_u64(uint16_t type, uint64_t v);  // ICE-CONTROLLED / ICE-CONTROLLING
+std::optional<uint32_t> decode_u32(const Attribute& a);
+std::optional<uint64_t> decode_u64(const Attribute& a);
+
+// Error codes used by ICE.
+constexpr int kErrBadRequest = 400;
+constexpr int kErrUnauthorized = 401;
+constexpr int kErrRoleConflict = 487;  // RFC 8445 §7.3.1.1
 
 TransactionId random_txid();
 const char* attr_name(uint16_t type);

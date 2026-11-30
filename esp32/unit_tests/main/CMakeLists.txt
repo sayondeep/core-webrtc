@@ -13,10 +13,13 @@ idf_component_register(
     ${ROOT}/tests/test_json.cpp
     ${ROOT}/tests/test_negotiate.cpp
     ${ROOT}/tests/test_ice.cpp
+    ${ROOT}/tests/test_ice_agent.cpp
   INCLUDE_DIRS
     ${ROOT}/tests
   PRIV_REQUIRES
     wr
+    esp_netif   # starts lwIP for the loopback ICE tests
+    esp_event
   # tests/data files become arrays in flash (no filesystem needed).
   EMBED_FILES
     ${ROOT}/tests/data/chrome_offer.sdp

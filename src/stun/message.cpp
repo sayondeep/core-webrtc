@@ -270,6 +270,28 @@ Attribute make_software(const std::string& name) {
   return Attribute{kAttrSoftware, Bytes(name.begin(), name.end())};
 }
 
+Attribute make_u32(uint16_t type, uint32_t v) {
+  return Attribute{type, Bytes{uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)}};
+}
+
+Attribute make_u64(uint16_t type, uint64_t v) {
+  Bytes b(8);
+  for (int i = 0; i < 8; i++) b[size_t(i)] = uint8_t(v >> (56 - 8 * i));
+  return Attribute{type, b};
+}
+
+std::optional<uint32_t> decode_u32(const Attribute& a) {
+  if (a.value.size() != 4) return std::nullopt;
+  return uint32_t(a.value[0]) << 24 | uint32_t(a.value[1]) << 16 | uint32_t(a.value[2]) << 8 | a.value[3];
+}
+
+std::optional<uint64_t> decode_u64(const Attribute& a) {
+  if (a.value.size() != 8) return std::nullopt;
+  uint64_t v = 0;
+  for (uint8_t byte : a.value) v = v << 8 | byte;
+  return v;
+}
+
 TransactionId random_txid() {
   // Must be unpredictable (RFC 8489 §5): a guessable txid lets an off-path
   // attacker inject a fake response. platform::fill_random is a CSPRNG.
@@ -287,6 +309,10 @@ const char* attr_name(uint16_t type) {
     case kAttrUsername: return "USERNAME";
     case kAttrMessageIntegrity: return "MESSAGE-INTEGRITY";
     case kAttrErrorCode: return "ERROR-CODE";
+    case kAttrPriority: return "PRIORITY";
+    case kAttrUseCandidate: return "USE-CANDIDATE";
+    case kAttrIceControlled: return "ICE-CONTROLLED";
+    case kAttrIceControlling: return "ICE-CONTROLLING";
     case 0x802B: return "RESPONSE-ORIGIN";
     case 0x802C: return "OTHER-ADDRESS";
     default: return "unknown";
