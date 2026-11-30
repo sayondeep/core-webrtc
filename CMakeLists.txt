@@ -42,6 +42,9 @@ add_library(wr STATIC
   src/core/json.cpp
   src/sdp/negotiate.cpp
   src/ice/credentials.cpp
+  # Step 15 — ICE candidates and gathering
+  src/ice/candidate.cpp
+  src/ice/gatherer.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -56,6 +59,7 @@ add_executable(tests
   tests/test_sdp.cpp
   tests/test_json.cpp
   tests/test_negotiate.cpp
+  tests/test_ice.cpp
 )
 target_link_libraries(tests wr)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.

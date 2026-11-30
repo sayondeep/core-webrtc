@@ -199,7 +199,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 |---|---|---|---|
 | **13** ✅ | SDP parser | RFC 8866 §5 | Chrome's offer → structs |
 | **14** ✅ | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
-| **15** | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
+| **15** ✅ | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
 | **16** | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
 | **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
 
@@ -512,3 +512,14 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - **On the P4** (`esp32/unit_tests`, `esp32/peer`): all 64 unit tests pass on the board, and Chrome on the Mac reached `stable` against the board in both directions. Running on the board found what compiling never would: **PSRAM was off** (heap 383 KB → now 32 MB at 200 MHz) and the **flash was set to 2 MB** (the chip has 16 MB). Fixed in the board defaults; the old `sdkconfig` must be deleted for that to take effect.
 - C6 bring-up sometimes fails (`Not able to connect with ESP-Hosted slave`); the C6 kept its uptime through the P4's reset pulse, likely because the ESP-Prog-2 is still attached. A retry loop covers it.
 - Still open: H.264 level 3.1 (`42e01f`) formally means ≤ 720p30; a 1080p30 stream needs level 4.0 (`42e028`), to be settled when the encoder runs (Step 24+).
+
+### Step 15 — Candidate gathering (host + srflx, trickled)
+- A **candidate** is one address where a peer might be reachable. `host` = the address of a local interface (works on the same LAN: the Matter in-home case) · `srflx` = that same socket as the NAT shows it to the internet, learned from a STUN server (Steps 2–3) · `relay` = TURN (Step 32) · `prflx` = learned from an incoming check (Step 16). Every candidate has a **base**: the local socket it really sends from; a srflx candidate's base is its host candidate (`raddr`/`rport`).
+- One line: `candidate:<foundation> 1 udp <priority> <ip> <port> typ host`. **Priority** = `type pref << 24 | local pref << 8 | (256 − component)`; host 126, prflx 110, srflx 100, relay 0, so host + local pref 65535 = 2130706431 (`0x7EFFFFFF`), the number in every browser's first candidate. **Foundation**: equal for alike candidates (same type, base IP, server).
+- Gathering (`ice::Gatherer`): one UDP socket per IPv4 interface → host candidate at once; then a Binding Request per (base, STUN server), new ones paced every Ta = 50 ms, re-sent after 500/1000/2000 ms, given up after 4 sends. A reply equal to the base means no NAT: the srflx is redundant and dropped. The sockets stay open: ICE checks, DTLS and RTP will use the same ones.
+- **Trickle** (RFC 8838): each candidate is sent as JSON (`candidate`, `sdpMid`, `sdpMLineIndex`, `usernameFragment`) the moment it is found, after the SDP it belongs to; a `null` candidate ends the list. With BUNDLE all candidates belong to the first media section.
+- Seen: the moment Chrome gets our host candidate it goes to `checking` and sends STUN Binding Requests to it with USERNAME `<our ufrag>:<its ufrag>`, before the srflx even arrives. Chrome's own host candidate is an mDNS name (`<uuid>.local`, hides the LAN IP from web pages), but its checks arrive from the real address.
+- ICE servers and transport policy (`all` / `relay`) are per session (`GatherConfig`), as Matter passes them; `relay` gives no candidates until TURN exists.
+- Interfaces: `getifaddrs()` on macOS/Linux, `esp_netif` on the P4 (lwIP has none) — in the platform layer. IPv4 only for now.
+- Bugs found: "end of candidates" went out before the srflx (now a test). **Only on the P4:** `%u` for `uint32_t` does not compile (it is `unsigned long` there), and the event loop failed with only timers and no sockets — ESP-IDF's `poll(nullptr, 0, t)` returns ENOENT where macOS just sleeps; in the loop since Step 1.
+- On the P4: 74/74 unit tests; the board's host and srflx candidates reached Chrome in both offer directions and Chrome's checks arrived at the board. The app partition (1 MB) is 78 % full: enlarge before mbedTLS (Step 19).

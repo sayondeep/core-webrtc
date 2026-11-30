@@ -51,6 +51,12 @@ void EventLoop::run() {
     std::vector<pollfd> fds;
     for (auto& [fd, events] : wanted) fds.push_back(pollfd{fd, events, 0});
 
+    // Only timers, no sockets? An empty vector's data() is nullptr. macOS and
+    // Linux accept poll(nullptr, 0, t) as "just sleep", but ESP-IDF's poll()
+    // fails with ENOENT (found by the unit tests on the P4). A pollfd with
+    // fd = -1 is ignored everywhere (POSIX), so it makes a portable sleep.
+    if (fds.empty()) fds.push_back(pollfd{-1, 0, 0});
+
     int n = ::poll(fds.data(), nfds_t(fds.size()), timeout);
     if (n < 0 && errno != EINTR) {
       std::perror("poll");

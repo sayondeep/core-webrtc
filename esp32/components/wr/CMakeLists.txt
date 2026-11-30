@@ -22,10 +22,13 @@ idf_component_register(
     ${WR_ROOT}/src/core/json.cpp
     ${WR_ROOT}/src/sdp/negotiate.cpp
     ${WR_ROOT}/src/ice/credentials.cpp
+    ${WR_ROOT}/src/ice/candidate.cpp
+    ${WR_ROOT}/src/ice/gatherer.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES
     esp_timer   # platform::now_ms()
     esp_hw_support  # platform::fill_random() -> esp_fill_random()
     lwip        # BSD sockets
+    esp_netif   # platform::local_ipv4_addresses()
 )

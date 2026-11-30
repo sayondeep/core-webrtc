@@ -12,6 +12,7 @@ idf_component_register(
     ${ROOT}/tests/test_sdp.cpp
     ${ROOT}/tests/test_json.cpp
     ${ROOT}/tests/test_negotiate.cpp
+    ${ROOT}/tests/test_ice.cpp
   INCLUDE_DIRS
     ${ROOT}/tests
   PRIV_REQUIRES

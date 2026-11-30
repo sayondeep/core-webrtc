@@ -2,6 +2,7 @@
 
 #ifdef ESP_PLATFORM
 // ---------------------------------------------------------------- ESP32 ----
+#include "esp_netif.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 
@@ -11,10 +12,37 @@ void fill_random(uint8_t* out, size_t len) { esp_fill_random(out, len); }
 
 int64_t now_ms() { return esp_timer_get_time() / 1000; }
 
+// Walk the esp_netif list (Wi-Fi station, Ethernet, ...). The list belongs to the
+// TCP/IP task, so the walk runs there via esp_netif_tcpip_exec().
+static esp_err_t collect(void* ctx) {
+  auto* out = static_cast<std::vector<LocalAddress>*>(ctx);
+  for (esp_netif_t* n = esp_netif_next_unsafe(nullptr); n; n = esp_netif_next_unsafe(n)) {
+    if (!esp_netif_is_netif_up(n)) continue;
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(n, &info) != ESP_OK || info.ip.addr == 0) continue;  // no DHCP lease yet
+    char ip[16];
+    esp_ip4addr_ntoa(&info.ip, ip, sizeof ip);
+    if (std::string(ip).compare(0, 4, "127.") == 0 || std::string(ip).compare(0, 8, "169.254.") == 0) continue;
+    out->push_back({esp_netif_get_ifkey(n), ip});  // ifkey: "WIFI_STA_DEF"
+  }
+  return ESP_OK;
+}
+
+std::vector<LocalAddress> local_ipv4_addresses() {
+  std::vector<LocalAddress> out;
+  esp_netif_tcpip_exec(collect, &out);
+  return out;
+}
+
 }  // namespace wr::platform
 
 #else
 // ---------------------------------------------------------- macOS / Linux --
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+
 #include <chrono>
 #include <cstdlib>  // arc4random_buf (macOS, glibc >= 2.36)
 
@@ -25,6 +53,24 @@ void fill_random(uint8_t* out, size_t len) { arc4random_buf(out, len); }
 int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::vector<LocalAddress> local_ipv4_addresses() {
+  std::vector<LocalAddress> out;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0) return out;
+  // One entry per (interface, address): en0 appears once for IPv4, again for IPv6, ...
+  for (ifaddrs* i = list; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    if (!(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING)) continue;
+    if (i->ifa_flags & IFF_LOOPBACK) continue;
+    char ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(i->ifa_addr)->sin_addr, ip, sizeof ip);
+    if (std::string(ip).compare(0, 8, "169.254.") == 0) continue;
+    out.push_back({i->ifa_name, ip});
+  }
+  freeifaddrs(list);
+  return out;
 }
 
 }  // namespace wr::platform
