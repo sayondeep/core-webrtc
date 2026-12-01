@@ -7,6 +7,7 @@ The WebRTC stack in `../src` builds unchanged as an ESP-IDF component (`componen
 |---|---|---|
 | [`unit_tests/`](unit_tests) | All desktop unit tests (`tests/`), unchanged | `… tests, 0 failed` |
 | [`peer/`](peer) | `apps/peer.cpp`: web server + WebSocket signaling + our WebRTC peer (port 80, page from flash) | Chrome on the Mac reaches `stable` at `http://<P4 IP>/call.html?role=viewer` |
+| [`streamer/`](streamer) | `apps/streamer.cpp`: the streaming part alone; the signaling program runs on the Mac (`./build/signaling --link-bind 0.0.0.0`), linked over TCP. Build with `idf.py -DWR_LINK_HOST=<Mac IP> build` | Chrome on the Mac reaches ICE connected at `http://localhost:8080/call.html?role=viewer` |
 | [`stun_probe/`](stun_probe) | `apps/stun_probe.cpp` (Step 9) | Prints the public IP |
 
 Shared pieces: [`components/wr`](components/wr) (the stack from `../src`),
@@ -53,6 +54,45 @@ CONFIG_WR_WIFI_PASSWORD="..."
 
 sdkconfig defaults only seed a **new** `sdkconfig`. After changing the board file or the
 credentials, delete `<app>/sdkconfig` (or `idf.py fullclean`) so they are applied.
+
+## Boards
+
+| Board file (`boards/`) | Board | Co-processor | P4 console / flash port |
+|---|---|---|---|
+| `esp32p4_c6_core_board` (default) | ESP32-P4 + C6 Core Board | ESP32-C6, Wi-Fi 6 2.4 GHz | USB-UART bridge |
+| `esp32p4_c5_core_board` | ESP32-P4 + C5 Core Board | ESP32-C5 (dual-band Wi-Fi 6, 8 MB PSRAM, 8 MB flash) | the P4's own USB (`/dev/cu.usbmodem…`) |
+
+A non-default board gets its own build folder and its own `sdkconfig.<board>`:
+
+```bash
+cd esp32/peer
+idf.py -B build_p4_c5 -DWR_BOARD=esp32p4_c5_core_board build
+idf.py -B build_p4_c5 -p <P4 port> -b 2000000 flash monitor
+```
+
+The two boards use different SDIO pins. Wrong pins show as
+`sdmmc_init_ocr: send_op_cond (1) returned 0x107` (nobody answers on the bus): on the
+P4 + C5 board the Function-EV pin map (CLK18/CMD19/D0-D3 14-17) fails this way, the Core
+Board map (CMD51 CLK50 D0-D3 49,48,53,52, reset 54) works.
+
+## One-time: C5 esp-hosted slave firmware
+
+A new P4 + C5 board has an empty C5 (`invalid header: 0xffffffff` on its console). Same
+recipe as for the C6 below, with the C5 as target; its USB-UART bridge resets it reliably:
+
+```bash
+cd esp32
+idf.py create-project-from-example "espressif/esp_hosted^2.13:slave"
+mv slave c5_slave && cd c5_slave              # git-ignored, generated
+idf.py set-target esp32c5                     # default transport: SDIO
+echo 'target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=stringop-overread)' >> main/CMakeLists.txt
+idf.py build
+cd build && python -m esptool --chip esp32c5 -p <C5 port> -b 2000000 \
+  --before default-reset --after hard-reset write-flash "@flash_args"
+```
+
+Its console must then show `ESP-Hosted-MCU Slave FW version :: 2.13.1` and `Transport used :: SDIO only`;
+the P4 side prints `Identified slave [esp32c5]`.
 
 ## One-time: C6 esp-hosted slave firmware
 

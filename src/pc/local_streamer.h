@@ -45,6 +45,7 @@ class LocalStreamer : public Streamer {
   std::function<void(ice::State)> on_ice_connection_state;
 
   const PeerConnection* peer_connection() const { return pc_.get(); }
+  const Configuration& configuration() const { return config_; }
 
  private:
   void new_peer_connection();

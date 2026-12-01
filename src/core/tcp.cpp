@@ -64,6 +64,20 @@ void TcpConnection::close() {
   fd_ = -1;
 }
 
+std::optional<TcpConnection> TcpConnection::connect(const SocketAddr& to) {
+  int fd = ::socket(to.family(), SOCK_STREAM, 0);
+  if (fd < 0) return std::nullopt;
+  if (::connect(fd, to.raw(), to.raw_len()) < 0) {  // the three-way handshake happens here
+    ::close(fd);
+    return std::nullopt;
+  }
+  set_nonblocking(fd);
+  disable_sigpipe(fd);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  return TcpConnection(fd, to);
+}
+
 long TcpConnection::recv(uint8_t* buf, size_t cap) {
   ssize_t n = ::recv(fd_, buf, cap, 0);
   if (n > 0) return long(n);

@@ -19,6 +19,8 @@ std::string to_json(const Message& m) {
     case MessageType::EndOfCandidates: return "{\"type\":\"candidate\",\"candidate\":null}";
     case MessageType::RequestOffer: return "{\"type\":\"request-offer\"}";
     case MessageType::Bye: return "{\"type\":\"bye\"}";
+    case MessageType::IceServers:
+    case MessageType::Ready: break;  // internal to the device: never shown to the viewer
   }
   return "{}";
 }
@@ -76,6 +78,7 @@ WebServer::Handlers WsSignaling::handlers() {
       return server_.ws_close(id, ws::kCloseNormal, "busy");
     }
     viewer_ = id;
+    said_bye_ = false;
     // The message the relay of Step 12 sent: "there is a peer in this room" — us.
     server_.ws_send(id, "{\"type\":\"welcome\",\"peers\":1}");
     if (on_viewer_joined) on_viewer_joined();
@@ -85,6 +88,7 @@ WebServer::Handlers WsSignaling::handlers() {
     viewer_ = -1;
     if (on_viewer_left) on_viewer_left();
     // Gone without a word (closed tab, lost Wi-Fi)? The streamer must hear it too.
+    if (said_bye_) return;
     Message bye;
     bye.type = MessageType::Bye;
     if (on_message) on_message(bye);
@@ -94,6 +98,7 @@ WebServer::Handlers WsSignaling::handlers() {
     std::string error;
     auto m = from_json(text, &error);
     if (!m) return log("message from the viewer ignored: " + error);
+    said_bye_ = m->type == MessageType::Bye;  // a later offer starts a new session
     if (on_message) on_message(*m);
   };
   return h;
@@ -106,6 +111,7 @@ bool WsSignaling::listen(uint16_t port) { return server_.listen(port); }
 
 void WsSignaling::send(const Message& m) {
   if (viewer_ == -1) return log(std::string("no viewer: ") + pc::type_name(m.type) + " dropped");
+  if (m.type == MessageType::IceServers || m.type == MessageType::Ready) return;  // not for the viewer
   server_.ws_send(viewer_, to_json(m));
 }
 

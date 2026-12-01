@@ -1,0 +1,110 @@
+// streamer — Step 17b: the STREAMING part as a program of its own.
+//
+//   terminal 1:  ./build/signaling
+//   terminal 2:  ./build/streamer [--link host:port]        (default 127.0.0.1:9000)
+//   ESP32-P4:    esp32/streamer (same code; the signaling program stays on the Mac,
+//                started with --link-bind 0.0.0.0, and the link crosses the Wi-Fi)
+//
+// All the WebRTC work, and nothing else: no web server, no WebSocket, no JSON.
+// Offers and candidates reach it as bytes over a TCP link from the signaling
+// program; its answers and candidates go back the same way. Media (so far:
+// the ICE checks) flows over UDP DIRECTLY between this program and the browser.
+//
+//   (signaling program) <== TCP link ==> BridgeSignaling <-> LocalStreamer -- UDP --> browser
+//
+// It reaches out to the signaling program, retries until that is running,
+// and announces "ready" each time the link comes up. Stop and restart either
+// program: the other one carries on.
+//
+// This is the part that could sleep. On an ESP32-P4 + C6 camera the same
+// LocalStreamer runs on the P4, and only the link changes (SDIO for TCP).
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "core/loop.h"
+#include "link/tcp_link.h"
+#include "pc/bridge.h"
+#include "pc/local_streamer.h"
+#include "pc/parts.h"
+
+using namespace wr;
+
+static void print_sdp(const char* title, const std::string& text) {
+  std::printf("---- %s (%zu bytes) ----\n", title, text.size());
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t eol = text.find("\r\n", pos);
+    if (eol == std::string::npos) eol = text.size();
+    std::printf("  | %s\n", text.substr(pos, eol - pos).c_str());
+    pos = eol + 2;
+  }
+}
+
+int streamer_main(int argc, char** argv) {
+  std::string host = "127.0.0.1";
+  uint16_t port = 9000;
+  for (int i = 1; i < argc; i++) {
+    if (std::strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
+      std::string hp = argv[++i];
+      size_t colon = hp.rfind(':');
+      host = hp.substr(0, colon);
+      if (colon != std::string::npos) port = uint16_t(std::atoi(hp.c_str() + colon + 1));
+    }
+  }
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+
+  auto target = SocketAddr::resolve(host, port);
+  if (!target) return 1;
+
+  EventLoop loop;
+  link::TcpLink link(loop);
+
+  // ---- the stand-in for the signaling part -----------------------------------------------------
+  pc::BridgeSignaling signaling(link);
+  signaling.on_log = [](const std::string& s) { std::printf("   bridge: %s\n", s.c_str()); };
+
+  // ---- the real streaming part ---------------------------------------------------------------------
+  // What this device is. Its ICE servers are NOT set here: they arrive from the
+  // signaling side in an ice-servers message.
+  pc::Configuration config;
+  config.media.push_back(pc::camera_video_capability());
+  pc::LocalStreamer streamer(loop, config);
+  streamer.on_log = [](const std::string& s) { std::printf("   %s\n", s.c_str()); };
+  streamer.on_ice_connection_state = [&](ice::State s) {
+    if (s == ice::State::Connected) {
+      const ice::Agent* agent = streamer.peer_connection()->ice_agent();
+      std::printf("ICE CONNECTED: selected pair %s, we are %s\n", agent->describe(*agent->selected()).c_str(),
+                  ice::role_name(agent->role()));
+    } else if (s == ice::State::Failed) {
+      std::printf("ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n");
+    }
+  };
+
+  pc::connect(signaling, streamer, [](bool to_streamer, const pc::Message& m) {
+    const char* arrow = to_streamer ? "<-" : "->";  // as seen from the camera
+    switch (m.type) {
+      case pc::MessageType::Offer:
+      case pc::MessageType::Answer:
+        std::printf("\n%s %s\n", arrow, pc::type_name(m.type));
+        print_sdp(to_streamer ? "their SDP" : "our SDP", m.sdp);
+        break;
+      case pc::MessageType::Candidate:
+        std::printf("%s candidate %s\n", arrow, m.candidate.candidate.c_str());
+        break;
+      default:
+        std::printf("%s %s\n", arrow, pc::type_name(m.type));
+    }
+  });
+
+  std::printf("streaming part: connecting to the signaling program at %s ...\n", target->to_string().c_str());
+  link.connect(*target);
+  loop.run();
+  return 0;
+}
+
+#ifndef ESP_PLATFORM
+int main(int argc, char** argv) { return streamer_main(argc, argv); }
+#endif

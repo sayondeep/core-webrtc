@@ -1,0 +1,5 @@
+# streamer app settings (board settings come from ../boards/).
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n
+# The event loop, the link and SDP parsing run in app_main's task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384

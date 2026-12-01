@@ -13,6 +13,8 @@ const char* type_name(MessageType t) {
     case MessageType::EndOfCandidates: return "end-of-candidates";
     case MessageType::RequestOffer: return "request-offer";
     case MessageType::Bye: return "bye";
+    case MessageType::IceServers: return "ice-servers";
+    case MessageType::Ready: return "ready";
   }
   return "?";
 }
@@ -112,6 +114,15 @@ void LocalStreamer::handle(const Message& m) {
       if (pc_) pc_->close();
       pc_.reset();
       break;
+    case MessageType::IceServers:
+      // For the sessions that START after this; a running one keeps its own.
+      config_.ice.stun_servers = m.stun_servers;
+      config_.ice.policy = m.policy;
+      log("ICE servers set: " + std::to_string(m.stun_servers.size()) + " STUN, policy " +
+          (m.policy == ice::TransportPolicy::All ? "all" : "relay"));
+      break;
+    case MessageType::Ready:
+      break;  // ours to send, not to receive
   }
 }
 

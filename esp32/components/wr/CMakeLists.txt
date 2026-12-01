@@ -28,6 +28,10 @@ idf_component_register(
     ${WR_ROOT}/src/pc/peer_connection.cpp
     ${WR_ROOT}/src/pc/local_streamer.cpp
     ${WR_ROOT}/src/harness/ws_signaling.cpp
+    ${WR_ROOT}/src/pc/wire.cpp
+    ${WR_ROOT}/src/pc/bridge.cpp
+    ${WR_ROOT}/src/link/link.cpp
+    ${WR_ROOT}/src/link/tcp_link.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

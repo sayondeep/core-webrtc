@@ -1,0 +1,37 @@
+# ESP32-P4 + C5 Core Board — board config.
+# Select it per build:  idf.py -B build_p4_c5 -DWR_BOARD=esp32p4_c5_core_board build
+#
+# Wi-Fi: the P4 has no radio. The on-board ESP32-C5 (dual-band Wi-Fi 6, 8 MB
+# PSRAM) runs esp-hosted slave firmware (2.13.1) and the P4 talks to it over
+# SDIO (esp_wifi_remote + esp_hosted). C5 firmware: see esp32/README.md.
+#
+# Pins: the esp_hosted preset ESP_HOSTED_P4_C5_CORE_BOARD (CMD51 CLK50 D0-D3 49,48,53,52),
+# NOT the Function-EV pins (CLK18/CMD19/D0-D3 14-17): those give "sdmmc_init_ocr ... 0x107";
+# written out so the file does not depend on the preset existing.
+# The C5's own SDIO pins are fixed by the chip (CMD10 CLK9 D0-D3 8,7,14,13).
+
+CONFIG_IDF_TARGET="esp32p4"
+
+# esp-hosted host side: SDIO to the C5
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_BUS_WIDTH=4
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=51
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=50
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=49
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=48
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=53
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=52
+# C5 EN driven by P4 GPIO54
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+
+# esp-hosted recommends a 1 kHz tick to avoid SDIO bus jitter
+CONFIG_FREERTOS_HZ=1000
+
+# Flash: 16 MB (esptool flash-id).
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# PSRAM for the 1080p pipeline (see the C6 core board file).
+CONFIG_SPIRAM=y

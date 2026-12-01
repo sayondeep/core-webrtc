@@ -234,7 +234,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **17a** ✅ | `Signaling` and `PeerConnection` interfaces + typed messages in `src/pc/`; the ICE/SDP logic moves out of `apps/peer.cpp` into the stack; `peer` becomes pure wiring (WebSocket signaling ↔ peer connection, in-process) | KVS port `app_webrtc_if.h` (for the shape), RFC 8829 §3–4 | Same result as Step 17 on the Mac and the P4, with no ICE or SDP code left in the app |
-| **17b** | Bridge implementations of both interfaces + `Link` layer: framing, byte-defined message encoding, ready handshake; links: in-process and local TCP socket; programs `signaling` and `streamer` | KVS port `signaling_serializer.h`, `docs/ice_server_bridge.md` | Two terminals on the Mac: Chrome reaches ICE connected with signaling and streamer in separate processes; "together" still works on the P4 |
+| **17b** ✅ | Bridge implementations of both interfaces + `Link` layer: framing, byte-defined message encoding, ready handshake; links: in-process and local TCP socket; programs `signaling` and `streamer` | KVS port `signaling_serializer.h`, `docs/ice_server_bridge.md` | Two terminals on the Mac: Chrome reaches ICE connected with signaling and streamer in separate processes; "together" still works on the P4 |
 
 Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) is **B7**: it needs firmware on the C6 too.
 
@@ -369,7 +369,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - [x] ESP32 prints its public IP (Step 9)
 - [x] Two tabs call through your signaling server (Step 12)
 - [x] ICE connected: your peer ↔ Chrome (Step 17)
-- [ ] ICE connected with signaling and streamer in two processes (Step 17b)
+- [x] ICE connected with signaling and streamer in two processes (Step 17b)
 - [ ] DTLS connected (Step 20)
 - [ ] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [ ] Chrome plays H.264 from your peer (Step 31)
@@ -603,3 +603,20 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - `LocalStreamer` maps messages ↔ PeerConnection calls; `harness::WsSignaling` maps the page's JSON ↔ messages and reports a vanished viewer as bye. `apps/peer.cpp` is now wiring only and prints every message that crosses — exactly what a link will carry in Step 17b.
 - STUN must be asked by the **streaming** side: the NAT mapping belongs to the socket that will carry media.
 - Tests: two PeerConnections driven like a web page; two streamers back to back in all three flows; wrong call order refused. 96/96 on the Mac (also `-Werror`, ASan + UBSan) and on the P4; Chrome ↔ P4 ICE connected in both offer directions, as before the restructuring.
+
+### Step 17b — Split: two programs, a link, bridges
+- **Messages as bytes** (`pc/wire.h`): inside one program a message is a struct; across a wire both ends must agree on every byte and may be different machines. Layout: `version(1) type(1) fields`, integers big-endian, strings length-prefixed, everything bounded, leftover bytes are an error. Type numbers are part of the format: add, never renumber.
+- **Link** (`link/link.h`): moves frames and knows nothing else — send, frame arrived, up, down. Two so far: in-process (frames delivered from the event loop, like a real wire) and TCP (`length(u32) | bytes` framing, because a byte stream has no message borders). The always-on side listens, the side that wakes up connects and retries.
+- **Bridges** (`pc/bridge.h`): each real part gets a stand-in for the other, so neither knows its partner is elsewhere; the wiring is the same `connect()` as together. Two new messages stay inside the device: `ready` (streamer → signaling, each time the link comes up) and `ice-servers` (signaling → streamer: they come from the outside world, so signaling owns them).
+- **Ready handshake**: a viewer may call while the streamer is not running (on hardware: asleep). The signaling side holds the offer and its candidates, calls a "wake the streamer" hook, and on `ready` sends the ICE servers, then what it held. Measured on the Mac: streamer started 5 s after the call → the offer waited 4.7 s, then ICE connected at once.
+- A link drop does **not** end a call: media never used the link. If the viewer leaves meanwhile, ICE consent ends the session.
+- Programs: `./build/signaling` (page + WebSocket, no WebRTC in it, prints sizes only) and `./build/streamer` (no web server, no JSON); `peer` stays the together flavour. P4 app `esp32/streamer`.
+- Proven: two terminals on the Mac in all three flows · **signaling on the Mac (ARM), streamer on the P4 (RISC-V) over Wi-Fi** in both offer directions — the byte format holds between two different machines.
+- The TCP link is plain text and carries the ICE passwords: default bind 127.0.0.1; `--link-bind 0.0.0.0` only on a trusted LAN. Missing for real use: TLS, pairing, discovery, heartbeat.
+- 105 tests on the Mac (also `-Werror`, ASan + UBSan) and on the P4, including a call over a TCP link on the board's own loopback.
+
+### Second board — ESP32-P4 + C5 Core Board
+- The C5 arrived with empty flash (`invalid header: 0xffffffff`); built and flashed esp-hosted slave 2.13.1 for it (SDIO). C5: dual-band Wi-Fi 6, 8 MB PSRAM.
+- Board files are now selected per build (`-DWR_BOARD=…`, own build folder and `sdkconfig.<board>`). SDIO pins differ per board; wrong ones show as `sdmmc_init_ocr … 0x107`. This board: CMD51 CLK50 D0–D3 49,48,53,52, reset 54 (the Function-EV map fails).
+- Verified on it: 105 unit tests, ICE connected with Chrome in both offer directions, and the split (signaling on the Mac). Lesson of the day: "the board is unreachable" was the Mac having moved to another network — compare the two IP addresses first.
+- Seen: ping times between 9 and 690 ms on this board; Wi-Fi power saving on the C5 is the suspect (Step 41).

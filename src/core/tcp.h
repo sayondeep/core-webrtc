@@ -42,6 +42,11 @@ class TcpConnection {
 
   TcpConnection() = default;
   TcpConnection(int fd, const SocketAddr& peer) : fd_(fd), peer_(peer) {}
+
+  // Step 17b — the CLIENT side: connect to a listening socket. Blocks until the
+  // connection is made or refused (instant on localhost; for far hosts a
+  // non-blocking connect would be needed). nullopt: nobody listens there (yet).
+  static std::optional<TcpConnection> connect(const SocketAddr& to);
   ~TcpConnection();
   TcpConnection(TcpConnection&& o) noexcept;
   TcpConnection& operator=(TcpConnection&& o) noexcept;

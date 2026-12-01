@@ -51,6 +51,11 @@ add_library(wr STATIC
   src/pc/peer_connection.cpp
   src/pc/local_streamer.cpp
   src/harness/ws_signaling.cpp
+  # Step 17b — split: wire encoding, links, bridges
+  src/pc/wire.cpp
+  src/pc/bridge.cpp
+  src/link/link.cpp
+  src/link/tcp_link.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -68,6 +73,7 @@ add_executable(tests
   tests/test_ice.cpp
   tests/test_ice_agent.cpp
   tests/test_pc.cpp
+  tests/test_split.cpp
 )
 target_link_libraries(tests wr)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.
@@ -95,5 +101,11 @@ target_link_libraries(signaling_server wr)
 add_executable(sdp_dump apps/sdp_dump.cpp) # Step 13
 target_link_libraries(sdp_dump wr)
 
-add_executable(peer apps/peer.cpp) # Step 14 onwards: our C++ WebRTC peer
+add_executable(peer apps/peer.cpp) # Step 14 onwards: our C++ WebRTC peer (signaling + streamer together)
 target_link_libraries(peer wr)
+
+# Step 17b — the same two parts as two programs, joined by a TCP link
+add_executable(signaling apps/signaling.cpp)
+target_link_libraries(signaling wr)
+add_executable(streamer apps/streamer.cpp)
+target_link_libraries(streamer wr)

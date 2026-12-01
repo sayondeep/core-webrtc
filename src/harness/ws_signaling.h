@@ -67,6 +67,7 @@ class WsSignaling : public pc::Signaling {
   std::function<http::Response(const std::string&)> serve_;
   WebServer server_;
   WebServer::ClientId viewer_ = -1;
+  bool said_bye_ = false;  // the viewer ended its session itself: no second bye when it disconnects
 };
 
 }  // namespace wr::harness
