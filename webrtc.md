@@ -275,6 +275,7 @@ src/                      generic WebRTC stack — portable C++, no Matter, no E
   pc/                     Signaling + PeerConnection interfaces, messages, bridge        (Steps 17a–17b)
   link/                   links under the bridge: in-process, local socket               (Step 17b)
   harness/                WebSocket signaling part for tests (desktop, and the P4 until Step 48)
+  mp4/ hls/ dash/ http2/ pushav/   the Push AV recorder — its own library, no WebRTC code      (track C1)
 apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
 esp32/
   boards/                 board configs (P4 + C6 core board)
@@ -435,8 +436,129 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 
 | Module | What | Read | ✅ Done when |
 |---|---|---|---|
-| **C1 Push AV Stream Transport** | Two more sinks on the frame bus: **pre-roll ring** in PSRAM and ISOBMFF/**CMAF** muxer (fMP4: `ftyp`/`moov`/`moof`/`mdat`) for H.264 + Opus + metadata · HTTP/2 client by hand (frames, HPACK) over TLS with client certificates (mbedTLS) · DASH-IF ingest Interface-1 (CMAF) and Interface-2 (DASH/HLS) · segment and chunk durations, 4 s keyframe interval, segment numbering · triggers (continuous, motion zones, command) | spec `PushAVStreamTransport.adoc`, RFC 9113, RFC 7541, DASH-IF Live Media Ingest 1.2, ISO/IEC 23000-19 | **1080p30 live view and 1080p30 recording upload at the same time**, from one encode |
+| **C1 Push AV Stream Transport** | *Broken into steps C1.0–C1.26 below; runs alongside Track A.* Two more sinks on the frame bus: **pre-roll ring** in PSRAM and ISOBMFF/**CMAF** muxer (fMP4: `ftyp`/`moov`/`moof`/`mdat`) for H.264 + Opus + metadata · HTTP/2 client by hand (frames, HPACK) over TLS with client certificates (mbedTLS) · DASH-IF ingest Interface-1 (CMAF) and Interface-2 (DASH/HLS) · segment and chunk durations, 4 s keyframe interval, segment numbering · triggers (continuous, motion zones, command) | spec `PushAVStreamTransport.adoc`, RFC 9113, RFC 7541, DASH-IF Live Media Ingest 1.2, ISO/IEC 23000-19 | **1080p30 live view and 1080p30 recording upload at the same time**, from one encode |
 | **C2 SFrame E2EE** *(provisional in spec)* | SFrame per-frame encryption, AES-256-CTR suites, KID ratcheting, RTP SFrame packetization, RFC 9626 key-frame marking, `UpdateSession` | RFC 9605, RFC 9626, draft-ietf-avtcore-rtp-sframe | Encrypted frames decrypt end to end |
+
+## C1 — Push AV, step by step  *(planned 2026-12-01; runs alongside Track A — see "Two lines of work")*
+
+**What it is.** A **standalone recorder component** (`src/pushav/`, library `wr_pushav`): encoded frames in,
+CMAF segments uploaded over HTTP/2 + TLS out. No Matter, no WebRTC and no ESP-IDF inside, with a C header on
+top, so any stack can feed it (ours, KVS, `esp_peer`, GStreamer). It is the camera-side implementation of the
+generic Push AV messages of the companion chip (upload settings, certificates, trigger; events back).
+
+**Second goal, equal in weight: learn fMP4, CMAF, HLS and DASH properly.** Every format is taken apart first,
+then written by hand, then played by a player we wrote ourselves, then by a real one, then broken on purpose.
+
+**Decisions**
+- Same repository, separate library. `wr_pushav` may link only the shared base, never the ICE / SDP / session code; CI builds it alone.
+- **HLS before DASH**: the playlist is plain text and Safari plays it without any library. DASH follows with the same media files — that is the point of CMAF.
+- Everything by hand: box reader and writer, playlists, manifests, HTTP/2 and HPACK. Espressif's existing code (esp-webrtc branch `feat/mpeg_dash_recording`: `cmaf_mux.c`, `mpd_gen.c`) is a reference to read and a comparison target, not a dependency.
+- Playlist and manifest **readers** live in the test pages (JavaScript, written by hand); the camera only **writes** them (C++). hls.js and dash.js appear only as reference players.
+- Receiving server for conformance: the Matter SDK's `src/tools/push_av_server`. Test video without `ffmpeg`: Step C1.2 extracts it from an existing MP4.
+
+**What the spec fixes**  *(`PushAVStreamTransport.adoc`, spec commit `df7dce5489`)*
+
+| Topic | Rule |
+|---|---|
+| Transport | HTTP/2 or newer, always TLS, always a **client certificate** (TLS endpoint = server root + client certificate, from the TLS Client Management cluster) |
+| Modes | Interface-1 (CMAF only) mandatory · Interface-2 DASH and Interface-2 HLS: "SHALL support" in the text, marked provisional in the table |
+| URL | `<publishing point, ends with "/">session_<N>/<track name>/segment_<M>.m4s` · init segment `<track name>/<track name>.init` · N: 64-bit, from 1, stored across reboots · M: from **1001** per track per session |
+| Session | A new one on every trigger activation and whenever 5 minutes have passed since the session started; at least two segments for motion and command triggers |
+| Tracks | Audio and video never in the same track · names given by the controller (1–16 characters) · up to 16 video and 16 audio streams per transport |
+| Segment | `SegmentDuration` 500–65500 ms, a multiple of the stream's keyframe interval, 4000 recommended · `ChunkDuration` at most half of it, 0 = no chunks; the spec counts 144 bytes per chunk (to verify in C1.10) |
+| Interface-2 HLS | `session_N/index.m3u8` (multivariant) first · per track: `index.m3u8` with `#EXT-X-PLAYLIST-TYPE:EVENT` and no segments, then the init segment, then segments in order, each with the HTTP header `X-EXTINF-duration` · last: the playlist again with every `#EXTINF` and `#EXT-X-ENDLIST` |
+| Interface-2 DASH | `session_N/index.mpd` first with `type="dynamic"` and a `SegmentTemplate` · tracks (init, then segments in order) · last: the manifest again with `type="static"` and a `SegmentTimeline` listing every segment's duration |
+| Triggers | Command, Motion, Continuous · motion timing: initial, augmentation, maximum and blind durations · pre-roll at least one keyframe interval · an upload always starts on a segment boundary |
+| Stop | Status Inactive: drop the queue, cancel running uploads with an HTTP/2 stream reset (RFC 9113 §6.4), send the closing uploads, raise the End event |
+| Also | Needs wall-clock time (else `InvalidTime`) · Begin / End events carry the session number · transports resume after a reboot · deallocate / modify during an upload → `BUSY` |
+| Still in progress in the spec | Segment encryption for HLS (AES-256-GCM, key ratcheting) · metadata track (`urim`, `urn:csa:matter:av-metadata`) |
+
+### Phase R — read the real thing  *(needs nothing from Track A)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **C1.0** | Build split: `wr_base` (platform, core, crypto) out of `wr`, on the desktop and as an ESP-IDF component; Push AV targets in `cmake/pushav.cmake`, defined before `wr` exists; `-DWR_PUSHAV_ONLY=ON` builds the Push AV line alone in `build-pushav/` (also a CI job) | — | All existing tests still pass on the Mac and the P4; the Push AV-only build contains no WebRTC code (the library itself gets its first file in C1.1) |
+| **C1.1** | **MP4 box reader** + `mp4_dump`: size / type headers, 64-bit and to-end-of-file sizes, version + flags, which boxes contain boxes, `ftyp` brands | ISO/IEC 14496-12 §4 | Box trees of a plain MP4 and of a fragmented MP4 recorded by Chrome (`web/record.html`), side by side |
+| **C1.2** | **Sample tables** of a plain MP4: `stsd` → `avc1` + `avcC`, `stts`, `stsc`, `stsz`, `stco`, `stss`, `ctts`; `mp4_extract` writes the video track as an Annex-B `.h264` file | 14496-12 §8.5–8.7, 14496-15 §5 | Per-sample table (offset, size, time, keyframe); the extracted file is our test clip (also for Steps 27 and 30). Why this layout cannot be written live |
+| **C1.3** | **Fragments**: `mvex` / `trex`, `mfhd`, `tfhd`, `tfdt`, `trun`; defaults and per-sample flags | 14496-12 §8.8 | Per-fragment timeline of the Chrome file: decode time, sample sizes, keyframes |
+| **C1.4** | **Media Source by hand**: a page that appends an init part and fragments to a `SourceBuffer`; the codec string `avc1.PPCCLL` | W3C Media Source Extensions, RFC 6381 | The page plays a real fragmented file piece by piece; appending out of order or without the init part fails as predicted |
+| **C1.5** | **CMAF rules**: `cmaf_check` — header, fragment, chunk, segment; brands; one track per file; every segment starts with a keyframe; decode times continue | ISO/IEC 23000-19 §7 | Report for a public CMAF stream and for the Chrome file (what Chrome does differently) |
+| **C1.6** | **HLS, reading**: a public fMP4 HLS stream taken apart by hand; own minimal player page: fetch playlist → parse tags → init (`EXT-X-MAP`) + segments → Media Source | RFC 8216 §4 | Own player plays the public stream; every tag in its playlists explained; Safari plays the same URL natively |
+| **C1.7** | **DASH, reading**: a public DASH stream taken apart; own minimal player page: manifest → Period / AdaptationSet / Representation → `SegmentTemplate` URL and time maths → Media Source | ISO/IEC 23009-1 §5, DASH-IF IOP | Own player plays the public stream; dash.js agrees |
+
+### Phase W — write our own  *(needs Steps 26–27: the H.264 parser in `src/h264/`)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **C1.8** | Box writer + **init segment**: `ftyp` + `moov` (empty sample tables, `mvex`), width / height / profile taken from the SPS | 23000-19 §7.3 | `mp4_dump` of ours next to Chrome's; `cmaf_check` passes |
+| **C1.9** | **Media segment**: `styp` + `moof` + `mdat`; start codes → length prefixes; durations from capture times; keyframe flags; `tfdt` | 14496-12 §8.8, 14496-15 §5.3 | Init + segments in one file play in Chrome and QuickTime; a wrong data offset or missing `tfdt` breaks as predicted |
+| **C1.10** | **Segmenter and chunks**: cut at keyframes every `SegmentDuration`; `ChunkDuration` → several `moof` + `mdat` per segment; bytes handed out as they are produced, no whole-segment buffer | 23000-19 §7.3.3 | Own Media Source page plays segments one by one; chunk overhead measured against the spec's 144 bytes; memory per track stays flat |
+| **C1.11** | **HLS, writing**: media playlist for finished segments, then growing (`EVENT`) and closed (`ENDLIST`); multivariant playlist with `CODECS`, `RESOLUTION`, `BANDWIDTH` | RFC 8216 §4.3–4.4, §6.2 | Safari and the own player play our stream from `http_server`, while growing and after it is closed |
+| **C1.12** | **DASH, writing**: static manifest with `SegmentTemplate` + `$Number$`; dynamic manifest (availability start time, update period); dynamic → static with `SegmentTimeline` | 23009-1 §5.3, DASH-IF Ingest §7 | dash.js and the own player play the same media files HLS used — one set of files, two descriptions |
+| **C1.13** | **Opus track** *(needs Step 38)*: `Opus` + `dOps`, own track, timelines of audio and video aligned; audio group in HLS, second AdaptationSet in DASH | Opus in ISOBMFF | Picture and sound in sync in Safari and dash.js |
+| **C1.14** | Metadata track (`urim`) — only once the spec feature is final | DASH-IF Ingest §6.6 | — |
+
+### Phase U — ingest and upload
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **C1.15** | **Matter's ingest rules** as pure logic: upload URLs, session and segment numbering, the three upload orders (Interface-1, Interface-2 HLS, Interface-2 DASH) written as a folder tree | spec §CMAF Ingestion, DASH-IF Ingest §6–7 | The tree matches the spec's example lists; pushed with `curl --http2` and a client certificate, `push_av_server` accepts all three |
+| **C1.16** | **HTTP/2 framing**: connection preface, 9-byte frame header, SETTINGS, PING, GOAWAY; own test server and client over plain TCP | RFC 9113 §3–6 | `curl --http2-prior-knowledge` talks to our server; our client talks to it too |
+| **C1.17** | **HPACK**: integer coding, static and dynamic table, literal headers, Huffman decoding | RFC 7541 | RFC 7541 Appendix C examples pass; curl's request headers decoded |
+| **C1.18** | **Streams and flow control**: HEADERS + DATA, windows, stream reset (cancel), several streams at once; a request body sent while it is still being produced | RFC 9113 §5, §6.9 | A segment uploads chunk by chunk as the segmenter makes it; cancel stops it mid-way |
+| **C1.19** | **TLS** *(needs Step 19: mbedTLS in the build)*: ALPN `h2`, server checked against a given root, client certificate, signing request made on the device | RFC 7301, spec TLS Client / Certificate Management | Our client uploads to `push_av_server`; without the client certificate it is refused |
+
+### Phase C — the component  *(needs Steps 30–31: frame type, frame bus, capture time)*
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **C1.20** | Recorder API (C++ and a C header): describe tracks, `push_frame`, upload settings, trigger, events; program `pushav` fed from a `.h264` file | A file is recorded to `push_av_server` in all three modes with no Matter and no WebRTC code linked |
+| **C1.21** | Pre-roll ring: encoded frames in a fixed memory budget, whole groups of pictures dropped, start at the keyframe at or before trigger time minus pre-roll | Unit tests with a fake clock; 8 s at 4 Mbit/s ≈ 4 MB |
+| **C1.22** | Transports and triggers: allocate / modify / deallocate, active / inactive, command, continuous, motion timing, expiry, 5-minute sessions, session number stored | Unit tests with a fake clock for every rule in the spec's command sections |
+| **C1.23** | Upload queue: never blocks the frame bus, bounded memory, what happens when the upload stalls, cancel on Inactive | Upload throttled to half the bitrate: live path unaffected, recording degrades as designed |
+| **C1.24** | On the P4 *(needs Steps 35–37)*: file source, then camera; hardware AES for TLS | **1080p30 live view and 1080p30 recording upload at the same time**, from one encode |
+| **C1.25** | Matter *(needs Steps 48–49)*: Push AV Stream Transport, TLS Client Management, TLS Certificate Management; in the split: the link messages | A controller allocates a transport and the recording arrives |
+| **C1.26** | Motion trigger and zones (Zone Management) | A motion-triggered clip with pre-roll |
+| **C1.27** | Adapter for the KVS port's `media_stream` (v1.0.0-rc1 or later, *can follow C1.24*): an encoded-frame sink (`video_sink.h`) that copies each frame and calls `push_frame`; keyframe requests → `video_capture_request_keyframe()`; holds the capture pipeline for pre-roll through its reference-counted start / stop. Lives outside the recorder; the recorder gains no dependency | A KVS example records to `push_av_server` while a viewer watches; CPU, memory and live frame rate during an upload measured next to our own stack on the same P4 |
+
+### Two lines of work  *(two chats, one plan: this file)*
+
+**Track A** (WebRTC core, Steps 18 →) and **Push AV** (C1.0 →) advance in parallel and meet at fixed points.
+
+| Sync point | Track A delivers | Push AV waits there with |
+|---|---|---|
+| **S1** | Steps 26–27: `src/h264/` — Exp-Golomb, NAL units of an Annex-B buffer, SPS → profile, level, width, height | C1.8 |
+| **S2** | Step 19: mbedTLS in the desktop and ESP builds | C1.19 |
+| **S3** | Steps 30–31: frame type, frame bus, capture time | C1.20 |
+| **S4** | Step 38: Opus frames | C1.13 |
+| **S5** | Steps 35–37: P4 camera | C1.24 |
+| **S6** | Steps 48–49: Matter adapter, Camera AV Stream Management | C1.25 |
+
+Steps 26–27 depend on nothing in Steps 18–25. If Push AV reaches S1 first, Track A takes them next.
+In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (C1.2).
+
+**What Track A builds with Push AV in mind** (so nothing is rewritten later)
+- Steps 26–27: the parser lives in `src/h264/`, knows nothing of RTP, and exposes: iterate the NAL units of a buffer; SPS → profile, constraint flags, level, width, height (cropping applied).
+- Step 30: a frame is bytes + frame type + **capture time**, immutable and reference-counted. Frame type, frame bus and `MediaSource` go into a media library below `wr`, not inside it. A sink never blocks the bus. The encoder runs as long as **any** sink uses the stream — pre-roll needs frames before the first viewer.
+- Steps 31–33: one keyframe request path for all sinks, rate-limited in one place.
+- Step 19: mbedTLS reachable from every library, with X.509 verification and ALPN enabled.
+
+**Rules for both chats**
+1. **Folders.** Track A: `src/{stun,ice,sdp,pc,link,ws,harness,http}` and what follows (DTLS, SRTP, RTP, …), its programs and pages. Push AV: `src/{mp4,hls,dash,http2,pushav}`, its tools (`mp4_dump`, …), its pages (`web/record.html`, players), `tests/test_mp4*.cpp` and the like.
+2. **Shared files** — `CMakeLists.txt`, `esp32/components/*`, `esp32/unit_tests/*`, `src/{platform,core,crypto,h264}`, the media library, `tests/test.h`, CI, the tables of this plan: change them in a commit of their own and tell the user, who tells the other chat.
+3. **Commits** contain only the line's own paths (never "add everything"). Messages: `Step N: …` for Track A, `C1.N: …` for Push AV.
+4. **Logs.** Track A appends to *Log* at the end of this file; Push AV appends to *Log — Push AV* below. The two never edit the same lines.
+5. **Build folders.** `build/` for Track A, `build-pushav/` for Push AV.
+6. A step that needs something the other line owns is **not** built twice: stop at the sync point and tell the user.
+
+### Log — Push AV
+*One entry per C1 step, added with each commit.*
+
+#### Plan review — Push AV as a standalone component (2026-12-01)
+- Push AV becomes a recorder component that any stack can use: frames in, CMAF over HTTP/2 + TLS out, no Matter and no WebRTC inside. Same repository, own library; a separate repository only when the API has settled and a first outside user exists.
+- Learning fMP4, CMAF, HLS and DASH is a goal of its own: read a real one, write ours, play it with our own player, then with a real one.
+- Espressif's `push_av_recording` (esp-webrtc, branch `feat/mpeg_dash_recording`) was read as a reference: correct box layout, but video only, one fragment per segment held twice in memory (2 MB limit, 128 frames), fixed frame durations instead of capture times, a final DASH manifest without the required `SegmentTimeline`, and an uploader that used HTTP/1.1 where the spec requires HTTP/2.
+- The work runs alongside Track A with six sync points; the first is the H.264 parser (Steps 26–27).
 
 ---
 
