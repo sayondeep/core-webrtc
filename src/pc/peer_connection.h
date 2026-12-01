@@ -1,0 +1,126 @@
+// pc/peer_connection.h — the stack's public API, with the browser's names.
+//
+// Everything built so far (SDP, ICE) sits behind ONE object per call, used
+// exactly like RTCPeerConnection in web/call.html (JSEP, RFC 8829 §3-4):
+//
+//   the side that ANSWERS                     the side that OFFERS
+//   -----------------------------------      -----------------------------------
+//   set_remote_description(offer)             offer = create_offer()
+//   answer = create_answer()                  set_local_description(offer)
+//   set_local_description(answer)             ... send offer, receive answer ...
+//   ... send answer ...                       set_remote_description(answer)
+//
+//   both, at any time after the remote description: add_ice_candidate(...)
+//   both, as they are found:                         on_ice_candidate
+//
+//   signaling state:  stable -> have-remote-offer -> stable     (answerer)
+//                     stable -> have-local-offer  -> stable     (offerer)
+//
+// What each call does inside:
+//   create_offer / create_answer   build the SDP (Step 14) with fresh ICE credentials
+//   set_local_description          start the ICE agent: gather candidates (Step 15);
+//                                  offerer = controlling, answerer = controlled
+//   set_remote_description         parse the SDP (Step 13), hand the peer's ICE
+//                                  ufrag/pwd to the agent -> checks can be sent (Step 16)
+//   add_ice_candidate              a remote candidate for the agent
+//
+// A PeerConnection knows nothing about HOW offers and candidates travel
+// (WebSocket, Matter, a wire between two chips). That is the signaling part's
+// job — see pc/parts.h.
+
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "core/loop.h"
+#include "ice/agent.h"
+#include "sdp/negotiate.h"
+#include "sdp/sdp.h"
+
+namespace wr::pc {
+
+enum class SdpType { Offer, Answer };
+
+// RTCSessionDescription
+struct SessionDescription {
+  SdpType type = SdpType::Offer;
+  std::string sdp;
+};
+
+// RTCIceCandidateInit — what a browser's candidate.toJSON() holds.
+struct IceCandidate {
+  std::string candidate;  // "candidate:1 1 udp 2130706431 192.168.0.105 50000 typ host"
+  std::string sdp_mid;    // which media section (with BUNDLE: the first)
+  int sdp_mline_index = 0;
+  std::string username_fragment;  // the ICE session it belongs to
+};
+
+enum class SignalingState { Stable, HaveLocalOffer, HaveRemoteOffer, Closed };
+const char* state_name(SignalingState s);
+
+// RTCConfiguration, plus what this device can send and receive.
+struct Configuration {
+  ice::GatherConfig ice;                     // ICE servers + transport policy of this session
+  std::vector<sdp::MediaCapability> media;   // e.g. one sendonly H.264 video (a camera)
+  // ICE timing; the defaults are the RFC values (tests shorten them).
+  int64_t consent_interval_ms = 5000;
+  int64_t consent_timeout_ms = 30000;
+};
+
+class PeerConnection {
+ public:
+  PeerConnection(EventLoop& loop, Configuration config);
+  ~PeerConnection();
+  PeerConnection(const PeerConnection&) = delete;
+  PeerConnection& operator=(const PeerConnection&) = delete;
+
+  // ---- JSEP. On failure: nullopt / false, and *error says why. ----------------------------
+  std::optional<SessionDescription> create_offer(std::string* error = nullptr);
+  std::optional<SessionDescription> create_answer(std::string* error = nullptr);
+  // Takes the description create_offer()/create_answer() just returned, unchanged.
+  bool set_local_description(const SessionDescription& d, std::string* error = nullptr);
+  bool set_remote_description(const SessionDescription& d, std::string* error = nullptr);
+  // A trickled remote candidate. May arrive before our local description is set:
+  // it is kept until the ICE agent exists.
+  bool add_ice_candidate(const IceCandidate& c, std::string* error = nullptr);
+  void end_of_remote_candidates() {}  // nothing to do yet: checks simply run out
+  void close();
+
+  // ---- events, called from inside the event loop ----------------------------------------------
+  std::function<void(const IceCandidate&)> on_ice_candidate;  // a local candidate: send it to the peer
+  std::function<void()> on_ice_gathering_complete;            // browser: a null candidate
+  std::function<void(ice::State)> on_ice_connection_state;
+  std::function<void(SignalingState)> on_signaling_state;
+  std::function<void(const std::string&)> on_log;             // what happens inside, for learning
+
+  SignalingState signaling_state() const { return signaling_state_; }
+  ice::State ice_connection_state() const { return agent_ ? agent_->state() : ice::State::New; }
+  const ice::Agent* ice_agent() const { return agent_.get(); }  // for tests and logs
+
+ private:
+  void set_signaling_state(SignalingState s);
+  void start_ice(const sdp::Session& local, ice::Role role);
+  void apply_remote_ice(const sdp::Session& remote);
+  void log(const std::string& s) {
+    if (on_log) on_log(s);
+  }
+
+  EventLoop& loop_;
+  Configuration config_;
+  SignalingState signaling_state_ = SignalingState::Stable;
+  sdp::LocalParams local_params_;             // credentials + media of THIS connection
+  std::optional<sdp::Session> created_;       // what create_offer/create_answer built last
+  std::string created_text_;
+  SdpType created_type_ = SdpType::Offer;
+  std::optional<sdp::Session> local_offer_;   // have-local-offer: waiting for the answer
+  std::optional<sdp::Session> remote_offer_;  // have-remote-offer: to be answered
+  std::optional<sdp::Session> remote_;        // the current remote description
+  std::unique_ptr<ice::Agent> agent_;
+  std::vector<ice::Candidate> early_candidates_;  // remote candidates that came before the agent
+};
+
+}  // namespace wr::pc

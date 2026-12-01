@@ -1,0 +1,192 @@
+#include "pc/peer_connection.h"
+
+#include "ice/credentials.h"
+#include "platform/platform.h"
+
+namespace wr::pc {
+
+const char* state_name(SignalingState s) {
+  switch (s) {
+    case SignalingState::Stable: return "stable";
+    case SignalingState::HaveLocalOffer: return "have-local-offer";
+    case SignalingState::HaveRemoteOffer: return "have-remote-offer";
+    case SignalingState::Closed: return "closed";
+  }
+  return "?";
+}
+
+static bool fail(std::string* error, const std::string& why) {
+  if (error) *error = why;
+  return false;
+}
+
+PeerConnection::PeerConnection(EventLoop& loop, Configuration config) : loop_(loop), config_(std::move(config)) {
+  // One PeerConnection = one session = one set of ICE credentials (RFC 8445 §5.3).
+  ice::Credentials cred = ice::random_credentials();
+  local_params_.ice_ufrag = cred.ufrag;
+  local_params_.ice_pwd = cred.pwd;
+  // PLACEHOLDER until the DTLS steps: 32 random bytes instead of the SHA-256 of
+  // a real certificate. A browser only compares it during the DTLS handshake.
+  local_params_.fingerprint.algorithm = "sha-256";
+  local_params_.fingerprint.digest.resize(32);
+  platform::fill_random(local_params_.fingerprint.digest.data(), 32);
+  local_params_.media = config_.media;
+}
+
+PeerConnection::~PeerConnection() = default;
+
+void PeerConnection::set_signaling_state(SignalingState s) {
+  if (signaling_state_ == s) return;
+  signaling_state_ = s;
+  log(std::string("signalingState = ") + state_name(s));
+  if (on_signaling_state) on_signaling_state(s);
+}
+
+void PeerConnection::close() {
+  agent_.reset();  // closes the candidate sockets, stops every timer
+  set_signaling_state(SignalingState::Closed);
+}
+
+// ---------------------------------------------------------------- create
+
+std::optional<SessionDescription> PeerConnection::create_offer(std::string* error) {
+  if (signaling_state_ != SignalingState::Stable) {
+    fail(error, std::string("create_offer in state ") + state_name(signaling_state_));
+    return std::nullopt;
+  }
+  created_ = sdp::create_offer(local_params_);
+  created_text_ = sdp::serialize(*created_);
+  created_type_ = SdpType::Offer;
+  return SessionDescription{SdpType::Offer, created_text_};
+}
+
+std::optional<SessionDescription> PeerConnection::create_answer(std::string* error) {
+  if (signaling_state_ != SignalingState::HaveRemoteOffer || !remote_offer_) {
+    fail(error, "create_answer without a remote offer");
+    return std::nullopt;
+  }
+  std::string why;
+  std::vector<std::string> notes;
+  auto answer = sdp::create_answer(*remote_offer_, local_params_, &why, &notes);
+  if (!answer) {
+    fail(error, "cannot answer: " + why);
+    return std::nullopt;
+  }
+  for (const std::string& n : notes) log(n);
+  created_ = std::move(answer);
+  created_text_ = sdp::serialize(*created_);
+  created_type_ = SdpType::Answer;
+  return SessionDescription{SdpType::Answer, created_text_};
+}
+
+// ---------------------------------------------------------------- set
+
+bool PeerConnection::set_local_description(const SessionDescription& d, std::string* error) {
+  // Browsers let a page edit the SDP between create and set ("SDP munging").
+  // We do not: what we apply is exactly what we built.
+  if (!created_ || d.type != created_type_ || d.sdp != created_text_)
+    return fail(error, "set_local_description needs the description create_offer/create_answer just returned");
+
+  if (d.type == SdpType::Offer) {
+    if (signaling_state_ != SignalingState::Stable) return fail(error, "local offer in the wrong state");
+    local_offer_ = *created_;
+    set_signaling_state(SignalingState::HaveLocalOffer);
+    start_ice(*created_, ice::Role::Controlling);  // the offerer is the controlling agent (RFC 8445 §6.1.1)
+  } else {
+    if (signaling_state_ != SignalingState::HaveRemoteOffer) return fail(error, "local answer in the wrong state");
+    remote_ = std::move(remote_offer_);
+    remote_offer_.reset();
+    set_signaling_state(SignalingState::Stable);
+    start_ice(*created_, ice::Role::Controlled);
+    apply_remote_ice(*remote_);  // we have had the offer all along: checks can start at once
+  }
+  created_.reset();
+  return true;
+}
+
+bool PeerConnection::set_remote_description(const SessionDescription& d, std::string* error) {
+  std::string why;
+  auto session = sdp::parse(d.sdp, &why);  // untrusted input: parse() bounds everything
+  if (!session) return fail(error, "invalid SDP: " + why);
+
+  if (d.type == SdpType::Offer) {
+    // An offer while ours is out ("glare") would need a rollback; not supported.
+    if (signaling_state_ != SignalingState::Stable) return fail(error, "remote offer in the wrong state");
+    remote_offer_ = std::move(session);
+    set_signaling_state(SignalingState::HaveRemoteOffer);
+    return true;
+  }
+
+  if (signaling_state_ != SignalingState::HaveLocalOffer || !local_offer_)
+    return fail(error, "remote answer, but we have no offer out");
+  std::vector<std::string> notes;
+  if (!sdp::check_answer(*local_offer_, *session, &why, &notes)) return fail(error, "answer does not fit our offer: " + why);
+  for (const std::string& n : notes) log(n);
+  remote_ = std::move(session);
+  local_offer_.reset();
+  set_signaling_state(SignalingState::Stable);
+  // The peer's checks may have arrived BEFORE this answer (they need only our
+  // password, which was in our offer) and were answered already. Only now do
+  // we know ITS password and can send our own.
+  apply_remote_ice(*remote_);
+  return true;
+}
+
+// ---------------------------------------------------------------- ICE
+
+void PeerConnection::start_ice(const sdp::Session& local, ice::Role role) {
+  ice::Agent::Config cfg;
+  cfg.local = {local_params_.ice_ufrag, local_params_.ice_pwd};
+  cfg.role = role;
+  cfg.gather = config_.ice;
+  cfg.consent_interval_ms = config_.consent_interval_ms;
+  cfg.consent_timeout_ms = config_.consent_timeout_ms;
+  // With BUNDLE every media section shares one transport, so every candidate
+  // belongs to the first section: sdpMid of media[0], sdpMLineIndex 0.
+  std::string mid = local.media.empty() ? "0" : local.media[0].mid;
+
+  agent_ = std::make_unique<ice::Agent>(loop_, cfg);
+  agent_->on_log = [this](const std::string& s) { log("ice: " + s); };
+  agent_->on_candidate = [this, mid](const ice::Candidate& c) {
+    if (on_ice_candidate) on_ice_candidate(IceCandidate{c.to_sdp(), mid, 0, local_params_.ice_ufrag});
+  };
+  agent_->on_gathering_done = [this] {
+    if (on_ice_gathering_complete) on_ice_gathering_complete();
+  };
+  agent_->on_state = [this](ice::State s) {
+    if (on_ice_connection_state) on_ice_connection_state(s);
+  };
+  agent_->start();
+
+  // Remote candidates that were trickled before we had an agent.
+  for (const ice::Candidate& c : early_candidates_) agent_->add_remote_candidate(c);
+  early_candidates_.clear();
+}
+
+void PeerConnection::apply_remote_ice(const sdp::Session& remote) {
+  if (!agent_) return;
+  // With BUNDLE the ICE parameters are the same in every media section; take
+  // the first section that is in use.
+  for (const sdp::Media& m : remote.media) {
+    if (m.rejected() || m.ice_ufrag.empty()) continue;
+    agent_->set_remote_credentials(m.ice_ufrag, m.ice_pwd);
+    log("ice: remote ufrag " + m.ice_ufrag + ", checks can be sent now");
+    return;
+  }
+  log("ice: the remote description has no usable ICE credentials");
+}
+
+bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error) {
+  if (!remote_ && !remote_offer_) return fail(error, "candidate before the remote description");
+  std::string why;
+  auto cand = ice::parse_candidate(c.candidate, &why);
+  if (!cand) return fail(error, "unreadable candidate: " + why);
+  if (!agent_) {
+    if (early_candidates_.size() < ice::Agent::kMaxRemoteCandidates) early_candidates_.push_back(*cand);
+    return true;
+  }
+  if (!agent_->add_remote_candidate(*cand, &why)) return fail(error, cand->to_string() + " not usable: " + why);
+  return true;
+}
+
+}  // namespace wr::pc

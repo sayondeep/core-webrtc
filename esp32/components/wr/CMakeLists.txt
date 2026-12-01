@@ -25,6 +25,9 @@ idf_component_register(
     ${WR_ROOT}/src/ice/candidate.cpp
     ${WR_ROOT}/src/ice/gatherer.cpp
     ${WR_ROOT}/src/ice/agent.cpp
+    ${WR_ROOT}/src/pc/peer_connection.cpp
+    ${WR_ROOT}/src/pc/local_streamer.cpp
+    ${WR_ROOT}/src/harness/ws_signaling.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   PRIV_REQUIRES

@@ -47,6 +47,10 @@ add_library(wr STATIC
   src/ice/gatherer.cpp
   # Step 16 — connectivity checks
   src/ice/agent.cpp
+  # Step 17a — PeerConnection API, the two parts, the WebSocket signaling part
+  src/pc/peer_connection.cpp
+  src/pc/local_streamer.cpp
+  src/harness/ws_signaling.cpp
 )
 target_include_directories(wr PUBLIC src)
 
@@ -63,6 +67,7 @@ add_executable(tests
   tests/test_negotiate.cpp
   tests/test_ice.cpp
   tests/test_ice_agent.cpp
+  tests/test_pc.cpp
 )
 target_link_libraries(tests wr)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.

@@ -1,0 +1,118 @@
+#include "pc/local_streamer.h"
+
+#include "core/bytes.h"
+#include "platform/platform.h"
+
+namespace wr::pc {
+
+const char* type_name(MessageType t) {
+  switch (t) {
+    case MessageType::Offer: return "offer";
+    case MessageType::Answer: return "answer";
+    case MessageType::Candidate: return "candidate";
+    case MessageType::EndOfCandidates: return "end-of-candidates";
+    case MessageType::RequestOffer: return "request-offer";
+    case MessageType::Bye: return "bye";
+  }
+  return "?";
+}
+
+sdp::MediaCapability camera_video_capability() {
+  sdp::MediaCapability video;
+  video.kind = "video";
+  video.can_send = true;  // a camera: send only
+  video.can_recv = false;
+
+  // The one codec a Matter camera must have, in the flavour every browser
+  // offers: Constrained Baseline (42e0), level 3.1 (1f), fragmentation allowed.
+  sdp::Codec h264;
+  h264.payload_type = 96;  // only used in our own offers; an answer reuses the offer's number
+  h264.name = "H264";
+  h264.clock_rate = 90000;
+  h264.fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+  // rtcp_fb stays empty: "nack pli", "nack", ... are added in the steps that implement them.
+  video.codecs.push_back(h264);
+
+  // Identity of the stream we will send: a random SSRC and a random CNAME.
+  uint8_t r[12];
+  platform::fill_random(r, sizeof r);
+  video.ssrc = uint32_t(r[0]) << 24 | uint32_t(r[1]) << 16 | uint32_t(r[2]) << 8 | r[3];
+  video.cname = to_hex(r + 4, 8);
+  video.msid = "wr-stream wr-video";
+  // Which stream this is and its limits (RFC 8851). Used in our offers.
+  video.rids.push_back({"hi", true, "max-width=1920;max-height=1080;max-fps=30"});
+  return video;
+}
+
+void LocalStreamer::new_peer_connection() {
+  pc_ = std::make_unique<PeerConnection>(loop_, config_);  // one call = one PeerConnection
+  pc_->on_log = [this](const std::string& s) { log(s); };
+  // Trickle ICE: each local candidate becomes a message the moment it is found.
+  pc_->on_ice_candidate = [this](const IceCandidate& c) {
+    Message m;
+    m.type = MessageType::Candidate;
+    m.candidate = c;
+    if (on_message) on_message(m);
+  };
+  pc_->on_ice_gathering_complete = [this] {
+    Message m;
+    m.type = MessageType::EndOfCandidates;
+    if (on_message) on_message(m);
+  };
+  pc_->on_ice_connection_state = [this](ice::State s) {
+    if (on_ice_connection_state) on_ice_connection_state(s);
+  };
+}
+
+void LocalStreamer::send_offer() {
+  new_peer_connection();
+  std::string error;
+  auto offer = pc_->create_offer(&error);
+  if (!offer || !pc_->set_local_description(*offer, &error)) return log("cannot offer: " + error);
+  Message m;
+  m.type = MessageType::Offer;
+  m.sdp = offer->sdp;
+  // The offer goes out BEFORE any candidate: set_local_description started the
+  // gathering, but candidates are reported from the event loop, never from inside it.
+  if (on_message) on_message(m);
+}
+
+void LocalStreamer::handle(const Message& m) {
+  std::string error;
+  switch (m.type) {
+    case MessageType::Offer: {
+      new_peer_connection();  // their offer replaces whatever we had
+      if (!pc_->set_remote_description({SdpType::Offer, m.sdp}, &error)) return log("offer rejected: " + error);
+      auto answer = pc_->create_answer(&error);
+      if (!answer || !pc_->set_local_description(*answer, &error)) return log("cannot answer: " + error);
+      Message out;
+      out.type = MessageType::Answer;
+      out.sdp = answer->sdp;
+      if (on_message) on_message(out);
+      break;
+    }
+    case MessageType::RequestOffer:
+      send_offer();
+      break;
+    case MessageType::Answer:
+      if (!pc_) return log("answer, but there is no session: ignored");
+      if (!pc_->set_remote_description({SdpType::Answer, m.sdp}, &error)) return log("answer rejected: " + error);
+      log("negotiation complete");
+      break;
+    case MessageType::Candidate:
+      if (!pc_) return log("candidate, but there is no session: ignored");
+      // Not an error for the session: e.g. a browser's mDNS candidate, which we
+      // cannot use (its address shows up later as peer-reflexive).
+      if (!pc_->add_ice_candidate(m.candidate, &error)) log("remote candidate skipped: " + error);
+      break;
+    case MessageType::EndOfCandidates:
+      if (pc_) pc_->end_of_remote_candidates();
+      break;
+    case MessageType::Bye:
+      if (pc_) pc_->close();
+      pc_.reset();
+      break;
+  }
+}
+
+}  // namespace wr::pc

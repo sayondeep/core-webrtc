@@ -176,6 +176,7 @@ src/                      generic WebRTC stack — portable C++, no Matter, no E
   platform/               the only OS-specific code (POSIX / ESP-IDF)
   pc/                     Signaling + PeerConnection interfaces, messages, bridge        (Steps 17a–17b)
   link/                   links under the bridge: in-process, local socket               (Step 17b)
+  harness/                WebSocket signaling part for tests (desktop, and the P4 until Step 48)
 apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
 esp32/
   boards/                 board configs (P4 + C6 core board)
@@ -232,7 +233,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **17a** | `Signaling` and `PeerConnection` interfaces + typed messages in `src/pc/`; the ICE/SDP logic moves out of `apps/peer.cpp` into the stack; `peer` becomes pure wiring (WebSocket signaling ↔ peer connection, in-process) | KVS port `app_webrtc_if.h` (for the shape), RFC 8829 §3–4 | Same result as Step 17 on the Mac and the P4, with no ICE or SDP code left in the app |
+| **17a** ✅ | `Signaling` and `PeerConnection` interfaces + typed messages in `src/pc/`; the ICE/SDP logic moves out of `apps/peer.cpp` into the stack; `peer` becomes pure wiring (WebSocket signaling ↔ peer connection, in-process) | KVS port `app_webrtc_if.h` (for the shape), RFC 8829 §3–4 | Same result as Step 17 on the Mac and the P4, with no ICE or SDP code left in the app |
 | **17b** | Bridge implementations of both interfaces + `Link` layer: framing, byte-defined message encoding, ready handshake; links: in-process and local TCP socket; programs `signaling` and `streamer` | KVS port `signaling_serializer.h`, `docs/ice_server_bridge.md` | Two terminals on the Mac: Chrome reaches ICE connected with signaling and streamer in separate processes; "together" still works on the P4 |
 
 Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) is **B7**: it needs firmware on the C6 too.
@@ -594,3 +595,11 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Also possible with this shape: streamer on Linux (Raspberry Pi), signaling on an ESP32 wired to it, each with its own network.
 - New Steps 17a (interfaces, `peer` becomes wiring) and 17b (bridge + link, two processes), before DTLS. B7 keeps the hardware part.
 - The P4 has no hardware H.264 decoder (encode only; software decode is baseline at small sizes), so video **playback** on the P4 stays out of scope.
+
+### Step 17a — PeerConnection API and the two parts
+- **`pc::PeerConnection`** is the stack's public API with the browser's names (JSEP, RFC 8829): answerer `set_remote_description(offer)` → `create_answer` → `set_local_description`; offerer `create_offer` → `set_local_description` → … → `set_remote_description(answer)`; `add_ice_candidate` any time after the remote description. `signalingState`: stable → have-remote-offer / have-local-offer → stable.
+- What the calls do inside: create_* builds the SDP with this connection's ICE credentials · `set_local_description` starts the ICE agent (offerer = controlling) · `set_remote_description` hands the peer's ufrag/pwd to the agent. One PeerConnection = one session = one set of credentials. Candidates that arrive before the agent exists are kept. No SDP munging: `set_local_description` takes exactly what create_* returned.
+- **Two parts** (`pc/parts.h`): `Signaling` (talks to the outside world, a courier that never reads SDP) and `Streamer` (all WebRTC work). They exchange only `Message`s: offer, answer, candidate, end-of-candidates, request-offer, bye. `connect()` wires them in one program — the "together" flavour.
+- `LocalStreamer` maps messages ↔ PeerConnection calls; `harness::WsSignaling` maps the page's JSON ↔ messages and reports a vanished viewer as bye. `apps/peer.cpp` is now wiring only and prints every message that crosses — exactly what a link will carry in Step 17b.
+- STUN must be asked by the **streaming** side: the NAT mapping belongs to the socket that will carry media.
+- Tests: two PeerConnections driven like a web page; two streamers back to back in all three flows; wrong call order refused. 96/96 on the Mac (also `-Werror`, ASan + UBSan) and on the P4; Chrome ↔ P4 ICE connected in both offer directions, as before the restructuring.

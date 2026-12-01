@@ -14,6 +14,7 @@ idf_component_register(
     ${ROOT}/tests/test_negotiate.cpp
     ${ROOT}/tests/test_ice.cpp
     ${ROOT}/tests/test_ice_agent.cpp
+    ${ROOT}/tests/test_pc.cpp
   INCLUDE_DIRS
     ${ROOT}/tests
   PRIV_REQUIRES
