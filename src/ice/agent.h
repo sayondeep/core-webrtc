@@ -50,7 +50,38 @@
 //                the 64-bit random tie-breaker in ICE-CONTROLLING/-CONTROLLED
 //                decides, and the loser gets a 487 "Role Conflict" (§7.3.1.1).
 //
-// Not here yet: nomination (USE-CANDIDATE) and consent freshness — Step 17.
+// ---------------------------------------------------------------------------
+// Step 17 — choosing ONE pair, and keeping it alive
+// ---------------------------------------------------------------------------
+//
+//   NOMINATION   (§8.1.1) Several pairs may work. Media must flow on exactly
+//                one, and both sides must agree which. The CONTROLLING agent
+//                decides: it repeats its check on the pair it likes best, this
+//                time with the USE-CANDIDATE attribute. When that request is
+//                answered, the pair is NOMINATED on both sides -> SELECTED.
+//                  - we controlling: wait a moment for better pairs to finish,
+//                    then nominate the best succeeded pair
+//                  - we controlled: a request with USE-CANDIDATE nominates the
+//                    pair as soon as our own check on it has succeeded too
+//                    (§7.3.1.5). Chrome puts USE-CANDIDATE on its checks from
+//                    the start, and may nominate a better pair later: the
+//                    nominated pair with the highest priority wins.
+//
+//   CONSENT      (RFC 7675) "Connected" is not forever: the viewer may close
+//   FRESHNESS    the lid, change network, or never have wanted our video. An
+//                agent may only send media while it holds CONSENT, and consent
+//                is a recent, authenticated Binding Response from the peer:
+//                  - every ~5 s (randomised 0.8-1.2x) send a Binding Request
+//                    on the selected pair; no retransmissions
+//                  - each valid response extends consent to now + 30 s
+//                  - 30 s without one: consent expired -> stop sending, the
+//                    session is over (state Failed)
+//                Requests arriving FROM the peer do not count: only a signed
+//                answer proves the peer still wants our packets. This is also
+//                what stops a camera from being used to flood a victim's
+//                address with video. The same packets keep the NAT binding open.
+//
+//   STATE        New -> Checking -> Connected -> Failed
 
 #pragma once
 
@@ -71,9 +102,12 @@ namespace wr::ice {
 
 enum class Role { Controlling, Controlled };
 enum class PairState { Waiting, InProgress, Succeeded, Failed };
+// The agent as a whole (the browser's iceConnectionState, simplified).
+enum class State { New, Checking, Connected, Failed };
 
 const char* role_name(Role r);
 const char* state_name(PairState s);
+const char* state_name(State s);
 
 // RFC 8445 §6.1.2.3 — G = priority of the CONTROLLING agent's candidate,
 // D = of the CONTROLLED agent's:
@@ -92,6 +126,10 @@ class Agent {
     Credentials local;  // our ufrag/pwd, the ones in our SDP
     Role role = Role::Controlled;  // offerer: Controlling, answerer: Controlled
     GatherConfig gather;
+    // Step 17. The defaults are the RFC values; tests shorten them.
+    int64_t nomination_delay_ms = 100;    // controlling: let better pairs finish first
+    int64_t consent_interval_ms = 5000;   // RFC 7675 §5.1
+    int64_t consent_timeout_ms = 30000;
   };
 
   struct RemoteCandidate {
@@ -113,6 +151,11 @@ class Agent {
     int64_t first_sent_ms = 0;
     EventLoop::TimerId timer = 0;
     bool trigger_queued = false;
+    // Step 17
+    bool in_flight = false;            // a request of ours is waiting for its answer
+    bool tx_use_candidate = false;     // ... and it carries USE-CANDIDATE
+    bool nominate_on_success = false;  // controlled: they sent USE-CANDIDATE before our check finished
+    bool nominated = false;
   };
 
   Agent(EventLoop& loop, Config config);
@@ -126,6 +169,8 @@ class Agent {
   std::function<void(const std::string&)> on_log;
   std::function<void(const Pair&)> on_pair_succeeded;  // OUR check on this pair got its answer
   std::function<void(const Pair&)> on_first_request;   // THEIR first valid check on this pair was answered
+  std::function<void(State)> on_state;                 // Step 17
+  std::function<void(const Pair&)> on_selected;        // the pair media will use (may change to a better one)
 
   void start();  // open the sockets and gather (Step 15). Call first.
 
@@ -138,6 +183,10 @@ class Agent {
   bool add_remote_candidate(const Candidate& c, std::string* why = nullptr);
 
   Role role() const { return role_; }
+  State state() const { return state_; }
+  const Pair* selected() const { return selected_ < pairs_.size() ? &pairs_[selected_] : nullptr; }
+  int consent_checks_sent() const { return consent_sent_; }
+  int consent_checks_answered() const { return consent_answered_; }
   const std::vector<Pair>& pairs() const { return pairs_; }
   const std::vector<RemoteCandidate>& remote_candidates() const { return remotes_; }
   const Gatherer& gatherer() const { return gatherer_; }
@@ -164,8 +213,16 @@ class Agent {
   void trigger(Pair& p);  // schedule a check on p as soon as pacing allows
   void arm_ticker();      // make sure the pacing timer runs while there is work
   void tick();            // every Ta: one triggered check, else the best Waiting pair
-  void send_check(size_t pair_index, bool retransmit);
+  void send_check(size_t pair_index, bool retransmit, bool use_candidate = false);
+  Bytes build_request(const Pair& p, const stun::TransactionId& txid, Role as, bool use_candidate) const;
   void switch_role(Role r, const char* why);
+  // Step 17
+  void set_state(State s);
+  void update_state();             // Checking <-> Failed, from the pair states
+  void maybe_nominate();           // controlling: schedule the USE-CANDIDATE request
+  void nominate();
+  void select_best_nominated();
+  void consent_tick();
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -183,6 +240,15 @@ class Agent {
   std::vector<size_t> triggered_;  // pair indexes, first in first out
   EventLoop::TimerId ticker_ = 0;
   int other_packets_ = 0;
+  // Step 17
+  State state_ = State::New;
+  size_t selected_ = SIZE_MAX;     // index into pairs_
+  bool nominating_ = false;        // controlling: nomination scheduled or in flight
+  EventLoop::TimerId nominate_timer_ = 0;
+  EventLoop::TimerId consent_timer_ = 0;
+  int64_t consent_expires_ms_ = 0;
+  std::vector<stun::TransactionId> consent_txids_;  // the last few consent requests
+  int consent_sent_ = 0, consent_answered_ = 0;
 };
 
 }  // namespace wr::ice

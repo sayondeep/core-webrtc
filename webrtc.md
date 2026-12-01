@@ -141,18 +141,41 @@ on desktop and ESP32 alike:
 | Interface | Core implementation | Track B plug-ins |
 |---|---|---|
 | `platform::` (socket, time, random, log) | POSIX (macOS), ESP-IDF / lwIP | — |
-| `PeerConnection` API (generic) driven by a signaling adapter | WebSocket harness (desktop), Matter adapter (ESP) | WHIP or other signaling |
+| `Signaling` interface (offer, answer, candidate, ICE servers, request-offer, bye, ready) | WebSocket harness (desktop + P4 tests), Matter adapter (ESP), **bridge** | WHIP or other signaling |
+| `PeerConnection` interface (generic, standard WebRTC names) | the stack itself, **bridge** | — |
+| `Link` under the bridge: framed bytes, nothing more | in-process, local socket | SDIO (P4 ↔ C6), UART / SPI (Linux ↔ ESP32) |
 | `MediaSource` / `MediaSink` | `.h264`/`.opus` files, P4 camera + encoder, mic/speaker | — |
 | `Packetizer` / `Depacketizer` | H.264, Opus | VP8, HEVC, G.711 |
 | Candidate gatherers | host, srflx, relay (UDP) | mDNS, TURN-TCP/TLS, ICE-TCP |
 | RTP sender/receiver add-ons | NACK retransmit buffer, PLI, audio jitter buffer | header ext, TWCC/GCC/REMB, RTX, FEC, video receive |
 | Session add-ons | N viewers, ICE restart | SCTP DataChannel, renegotiation, stats, SRTP-GCM, SFU |
 
+### Together or split  *(decided 2026-12-01)*
+
+Signaling and streaming are two parts that never call each other directly. Each sees only
+"send this message" / "a message arrived". The same code gives both flavours:
+
+```
+  TOGETHER (one program, one chip)             SPLIT (two programs, or two chips)
+
+  ┌ signaling ┐   in-process   ┌ streamer ┐    ┌ signaling ┐          ┌ streamer ┐
+  │ WebSocket │◄──────────────►│ ICE DTLS │    │ + bridge  │◄══ link ═►│ + bridge │
+  │ / Matter  │    messages    │ SRTP RTP │    └───────────┘  framed   └──────────┘
+  └───────────┘                └──────────┘      C6 / ESP32    bytes    P4 / Linux
+```
+
+- **Shape** (as in Espressif's KVS port): a `Signaling` interface and a `PeerConnection` interface; a **bridge** implements each one by forwarding messages, so neither real part knows whether its partner is local or remote.
+- **Link** (our addition): the bridge sits on a separate layer that only moves framed bytes — in-process, a local socket (two terminals on the Mac), SDIO on the P4 + C6, UART/SPI for a Linux board with an ESP32. The link can change without touching the parts, and split mode can be tested without hardware.
+- **Rules:** the message encoding is defined byte by byte (two different machines must agree) · the two ends need not share an IP address · a **ready** handshake (the streamer may be asleep when an offer arrives) · large items such as ICE servers with TURN credentials can be paged.
+- Split is a property of the **generic** stack, not of Matter: Matter, the WebSocket harness and any cloud signaling are just implementations of `Signaling`.
+
 ### Where code lives
 
 ```
 src/                      generic WebRTC stack — portable C++, no Matter, no ESP-IDF
   platform/               the only OS-specific code (POSIX / ESP-IDF)
+  pc/                     Signaling + PeerConnection interfaces, messages, bridge        (Steps 17a–17b)
+  link/                   links under the bridge: in-process, local socket               (Step 17b)
 apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
 esp32/
   boards/                 board configs (P4 + C6 core board)
@@ -203,7 +226,16 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | **14** ✅ | SDP generator: offer **and** answer, BUNDLE, rtcp-mux, `a=setup:actpass/active/passive`, one `m=` line per stream, `a=rid` with `max-width/height/fps/br` | RFC 8829 §5.2–5.3, RFC 8843, RFC 8842, RFC 8851 | Chrome accepts your SDP |
 | **15** ✅ | Candidate gathering: host + srflx (ICE servers + transport policy given per session), trickled via signaling | RFC 8445 §5.1, RFC 8838 | Chrome receives candidates one by one |
 | **16** ✅ | Connectivity checks: USERNAME, PRIORITY, ICE-CONTROLLING/CONTROLLED, role conflict, pacing | RFC 8445 §6–7 | Checks succeed both ways |
-| **17** | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
+| **17** ✅ | Nomination + consent freshness | RFC 8445 §8, RFC 7675 | 🎉 webrtc-internals: **ICE connected** |
+
+## A4b — Together or split  *(before DTLS, while the glue in `apps/peer.cpp` is still small)*
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **17a** | `Signaling` and `PeerConnection` interfaces + typed messages in `src/pc/`; the ICE/SDP logic moves out of `apps/peer.cpp` into the stack; `peer` becomes pure wiring (WebSocket signaling ↔ peer connection, in-process) | KVS port `app_webrtc_if.h` (for the shape), RFC 8829 §3–4 | Same result as Step 17 on the Mac and the P4, with no ICE or SDP code left in the app |
+| **17b** | Bridge implementations of both interfaces + `Link` layer: framing, byte-defined message encoding, ready handshake; links: in-process and local TCP socket; programs `signaling` and `streamer` | KVS port `signaling_serializer.h`, `docs/ice_server_bridge.md` | Two terminals on the Mac: Chrome reaches ICE connected with signaling and streamer in separate processes; "together" still works on the P4 |
+
+Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) is **B7**: it needs firmware on the C6 too.
 
 ## A5 — Security
 
@@ -296,7 +328,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 | **B4 Connectivity** | mDNS `.local` candidate resolution · TURN over TCP/TLS, `stuns:`/`turns:` validated against the Matter CAID root · ICE-TCP | RFC 6762, mdns-ice draft, RFC 6062, RFC 6544 | Works with UDP blocked |
 | **B5 Session** | renegotiation (add/remove tracks, transceivers) · stats (getStats-like) · SRTP AEAD-GCM · DTX/comfort noise | RFC 8829, W3C webrtc-stats, RFC 7714, RFC 3389 | Add audio mid-call; stats match webrtc-internals |
 | **B6 Multi-party** | VP8 · SFU (forwarding, PLI/NACK routing, per-peer SRTP) · simulcast (`rid`) + layer switching · SVC temporal layers · what HEVC and AV1 change compared with H.264 | RFC 7741, RFC 7667, RFC 8853, RFC 8852 | 3-way call through your SFU |
-| **B7 More codecs + Matter split mode** | G.711 · HEVC · AV1 · VVC · AAC-LC · signaling on C6, streaming on P4 | RFC 3551, RFC 7798, AOM AV1 RTP payload spec, RFC 9328 (VVC), esp-matter `split_mode` | Split-mode camera works; optional Matter codecs stream |
+| **B7 More codecs + split mode on hardware** | G.711 · HEVC · AV1 · VVC · AAC-LC · the split of Steps 17a–17b over a real wire: SDIO link (signaling on C6, streamer on P4, P4 woken from deep sleep), UART/SPI link (streamer on Linux, signaling on an ESP32), paged ICE servers | RFC 3551, RFC 7798, AOM AV1 RTP payload spec, RFC 9328 (VVC), esp-matter `split_mode` | Split-mode camera works; optional Matter codecs stream |
 
 ---
 
@@ -335,7 +367,8 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - [x] Chrome uses own STUN server (Step 5)
 - [x] ESP32 prints its public IP (Step 9)
 - [x] Two tabs call through your signaling server (Step 12)
-- [ ] ICE connected: your peer ↔ Chrome (Step 17)
+- [x] ICE connected: your peer ↔ Chrome (Step 17)
+- [ ] ICE connected with signaling and streamer in two processes (Step 17b)
 - [ ] DTLS connected (Step 20)
 - [ ] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [ ] Chrome plays H.264 from your peer (Step 31)
@@ -544,3 +577,20 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - The ESP apps build from a clean checkout: the Wi-Fi credentials file is optional, the SSID is then empty.
 - CI proves "it builds and the logic is right", not "it works on the board": the poll() and PSRAM surprises of Steps 14–15 only showed on hardware. The on-device run stays a manual part of every step.
 - First run: all jobs green — the Linux build (never compiled locally before) and the IDF image tag `release-v6.2` both hold.
+
+### Step 17 — Nomination + consent freshness  (🎉 ICE complete)
+- Several pairs may work; media must use exactly **one**, and both sides must agree. The **controlling** agent decides: it repeats its check on the best succeeded pair with the empty **USE-CANDIDATE** attribute; when that is answered the pair is nominated on both sides → **selected**. We wait 100 ms before nominating so a better pair can finish first (regular nomination).
+- Controlled side: a request with USE-CANDIDATE nominates the pair once our own check on it has succeeded too. Chrome puts USE-CANDIDATE on its checks from the first one; the nominated pair with the highest priority wins.
+- **Consent freshness** (RFC 7675): being connected is not permission forever. Every ~5 s (0.8–1.2×, randomised) one Binding Request on the selected pair, never retransmitted; each signed answer extends consent to now + 30 s; without one for 30 s we must stop sending → state failed. Requests *from* the peer do not count — only an answer proves it still wants our packets (this is what stops a camera being aimed at a victim's address). The same packets keep the NAT binding open.
+- Agent state: new → checking → connected → failed. After selection ordinary checks stop; triggered ones continue.
+- Seen from Chrome (`getStats`, same data as webrtc-internals): when Chrome controls, `nominated=true` at once; when we control, the pair shows `nominated=false` and turns `true` one second later, after our USE-CANDIDATE. Chrome said `connected` in both cases even before nomination.
+- On the P4: 88/88 unit tests; 45-second calls stayed connected in both offer directions (past the 30 s consent window). Consent expiry itself is proven only in unit tests: in the harness a closed tab also closes the WebSocket, which ends the session first.
+- Page: logs the ICE pair and its nominated flag; `?hold=45` keeps a scripted call open.
+
+### Plan review — together or split
+- The generic stack must run in two flavours from the same code: **together** (signaling and streaming in one program) and **split** (two programs or two chips joined by a link). Not a Matter feature: Matter is one implementation of the signaling interface among several.
+- Espressif's KVS port does this with two plug-in slots (signaling, peer connection) and a **bridge** that fills the missing slot on each chip: P4 = bridge signaling + real peer connection, C6 = real signaling + bridge peer connection. We adopt that shape.
+- Our addition is a separate **link** layer under the bridge (in-process, local socket, later SDIO/UART), so the transport can change and split mode runs in two terminals on the Mac. Their messages show what real hardware needs: a ready handshake (the P4 is asleep when the offer comes) and paged ICE servers (TURN credentials can exceed one SDIO message).
+- Also possible with this shape: streamer on Linux (Raspberry Pi), signaling on an ESP32 wired to it, each with its own network.
+- New Steps 17a (interfaces, `peer` becomes wiring) and 17b (bridge + link, two processes), before DTLS. B7 keeps the hardware part.
+- The P4 has no hardware H.264 decoder (encode only; software decode is baseline at small sizes), so video **playback** on the P4 stays out of scope.

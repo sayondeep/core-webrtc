@@ -174,7 +174,10 @@ async function newPeerConnection() {
   pc.onicecandidate = (e) => sendMsg({ type: 'candidate', candidate: e.candidate });
 
   pc.onsignalingstatechange = () => log(`   signalingState     = ${pc.signalingState}`, 'state');
-  pc.oniceconnectionstatechange = () => log(`   iceConnectionState = ${pc.iceConnectionState}`, 'state');
+  pc.oniceconnectionstatechange = () => {
+    log(`   iceConnectionState = ${pc.iceConnectionState}`, 'state');
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') logSelectedPair();
+  };
   pc.onconnectionstatechange = () => { log(`   connectionState    = ${pc.connectionState}`, 'state'); showStatus(); };
 
   pc.ontrack = (e) => {                    // viewer: the remote video track arrived
@@ -216,6 +219,24 @@ function hangUp(tellPeer) {
   if (role === 'viewer') { video.srcObject = null; video.hidden = true; }
   log('call ended');
   showStatus();
+}
+
+// Step 17: which candidate pair did ICE settle on? (webrtc-internals shows the same.)
+// "nominated" is set by the controlling side; with trickle it can lag the
+// "connected" event by a moment, so look again shortly after.
+async function logSelectedPair(retry = true) {
+  if (!pc) return;
+  const stats = await pc.getStats();
+  let found = false;
+  stats.forEach((s) => {
+    if (s.type !== 'candidate-pair' || s.state !== 'succeeded') return;
+    const l = stats.get(s.localCandidateId), r = stats.get(s.remoteCandidateId);
+    if (!l || !r) return;
+    found = found || s.nominated;
+    log(`   ICE pair: local ${l.candidateType} :${l.port} <-> remote ${r.candidateType} ${r.address || '?'}:${r.port}` +
+        `, nominated=${s.nominated}, checks answered by peer=${s.responsesReceived}, answered by us=${s.responsesSent}`, 'state');
+  });
+  if (!found && retry) setTimeout(() => logSelectedPair(false), 1000);
 }
 
 // What actually flows: read the counters the browser keeps (same data as chrome://webrtc-internals).
@@ -261,7 +282,9 @@ async function peerPresent() {
   if (role === 'viewer' && auto === 'offer') await sendOffer();
   if (role === 'viewer' && auto === 'request') sendMsg({ type: 'request-offer' });
   if (role === 'camera' && auto === 'call') await sendOffer();
-  if (role === 'viewer') setTimeout(() => { queue = queue.then(() => hangUp(true)); }, 6000);
+  // ?hold=45 keeps the scripted call up for 45 s (default 6), e.g. to watch consent checks.
+  const hold = Number(params.get('hold') || 6) * 1000;
+  if (role === 'viewer') setTimeout(() => { queue = queue.then(() => hangUp(true)); }, hold);
 }
 </script>
 </body>

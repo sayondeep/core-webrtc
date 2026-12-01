@@ -16,6 +16,16 @@ const char* state_name(PairState s) {
   return "?";
 }
 
+const char* state_name(State s) {
+  switch (s) {
+    case State::New: return "new";
+    case State::Checking: return "checking";
+    case State::Connected: return "connected";
+    case State::Failed: return "failed";
+  }
+  return "?";
+}
+
 Agent::Agent(EventLoop& loop, Config config)
     : loop_(loop), config_(std::move(config)), role_(config_.role), gatherer_(loop) {
   // The tie-breaker: 64 random bits, fixed for the life of the session (§5.2).
@@ -40,6 +50,8 @@ Agent::Agent(EventLoop& loop, Config config)
 
 Agent::~Agent() {
   if (ticker_) loop_.cancel_timer(ticker_);
+  if (nominate_timer_) loop_.cancel_timer(nominate_timer_);
+  if (consent_timer_) loop_.cancel_timer(consent_timer_);
   for (Pair& p : pairs_)
     if (p.timer) loop_.cancel_timer(p.timer);
 }
@@ -100,6 +112,7 @@ size_t Agent::add_remote(const Candidate& c, const SocketAddr& addr) {
     pairs_.push_back(p);
     pairs_.back().priority = priority_of(pairs_.back());
   }
+  if (state_ == State::New && !pairs_.empty()) set_state(State::Checking);
   arm_ticker();
   return index;
 }
@@ -122,6 +135,7 @@ void Agent::switch_role(Role r, const char* why) {
   log(std::string("role conflict (") + why + "): we are now the " + role_name(r) + " agent");
   // G and D swap, so every pair priority changes (§7.3.1.1).
   for (Pair& p : pairs_) p.priority = priority_of(p);
+  if (r == Role::Controlling) maybe_nominate();  // nominating is our job now
 }
 
 // ---------------------------------------------------------------- sending checks
@@ -131,6 +145,7 @@ void Agent::trigger(Pair& p) {
   // way already (the RFC cancels and re-sends it; keeping it is simpler).
   if (p.state == PairState::Succeeded || p.state == PairState::InProgress) return;
   p.state = PairState::Waiting;  // also revives a Failed pair: the path works after all
+  if (state_ == State::Failed && selected_ == SIZE_MAX) set_state(State::Checking);
   if (!p.trigger_queued) {
     p.trigger_queued = true;
     triggered_.push_back(size_t(&p - pairs_.data()));
@@ -140,8 +155,10 @@ void Agent::trigger(Pair& p) {
 
 void Agent::arm_ticker() {
   if (ticker_ || remote_key_.empty()) return;  // running already / cannot sign a request yet
-  bool work = false;
-  for (const Pair& p : pairs_) work |= p.state == PairState::Waiting;
+  // Once a pair is selected, ordinary checks stop (§8.1.2); triggered ones go on.
+  bool work = !triggered_.empty();
+  if (selected_ == SIZE_MAX)
+    for (const Pair& p : pairs_) work |= p.state == PairState::Waiting;
   if (!work) return;
   ticker_ = loop_.add_timer(kPacingMs, [this] { tick(); });
 }
@@ -157,7 +174,7 @@ void Agent::tick() {
     if (pairs_[i].state == PairState::Waiting) pick = i;
   }
   // 2. ... otherwise the Waiting pair with the highest priority.
-  if (pick == pairs_.size()) {
+  if (pick == pairs_.size() && selected_ == SIZE_MAX) {
     for (size_t i = 0; i < pairs_.size(); i++) {
       if (pairs_[i].state != PairState::Waiting) continue;
       if (pick == pairs_.size() || pairs_[i].priority > pairs_[pick].priority) pick = i;
@@ -168,29 +185,40 @@ void Agent::tick() {
   arm_ticker();
 }
 
-void Agent::send_check(size_t index, bool retransmit) {
-  Pair& p = pairs_[index];
-  if (!retransmit) {
-    p.txid = stun::random_txid();
-    p.sends = 0;
-    p.first_sent_ms = platform::now_ms();
-    p.state = PairState::InProgress;
-    p.sent_as = role_;
-    log("check   " + describe(p) + "  ->  Binding Request as " + role_name(role_));
-  }
-
+Bytes Agent::build_request(const Pair& p, const stun::TransactionId& txid, Role as, bool use_candidate) const {
   stun::Message req;
   req.type = stun::kBindingRequest;
-  req.txid = p.txid;  // retransmissions are the SAME request, bit for bit
+  req.txid = txid;
   // USERNAME = "<receiver's ufrag>:<sender's ufrag>" (§7.2.2)
   req.attrs.push_back(stun::make_username(remote_ufrag_ + ":" + config_.local.ufrag));
   // PRIORITY: the priority this address would have as a peer-reflexive candidate,
   // in case the receiver has never heard of it (§7.1.1).
   req.attrs.push_back(stun::make_u32(stun::kAttrPriority, local_priority(p.base, CandidateType::Prflx)));
-  req.attrs.push_back(stun::make_u64(
-      p.sent_as == Role::Controlling ? stun::kAttrIceControlling : stun::kAttrIceControlled, tie_breaker_));
+  req.attrs.push_back(
+      stun::make_u64(as == Role::Controlling ? stun::kAttrIceControlling : stun::kAttrIceControlled, tie_breaker_));
+  // USE-CANDIDATE: no value, its presence is the message (§7.1.2). Controlling only.
+  if (use_candidate) req.attrs.push_back(stun::Attribute{stun::kAttrUseCandidate, {}});
   // Signed with THEIR password, then FINGERPRINT (needed to tell STUN from RTP/DTLS on one port).
-  Bytes wire = stun::serialize(req, stun::Seal{&remote_key_, true});
+  return stun::serialize(req, stun::Seal{&remote_key_, true});
+}
+
+void Agent::send_check(size_t index, bool retransmit, bool use_candidate) {
+  Pair& p = pairs_[index];
+  if (!retransmit) {
+    p.txid = stun::random_txid();
+    p.sends = 0;
+    p.first_sent_ms = platform::now_ms();
+    p.in_flight = true;
+    p.tx_use_candidate = use_candidate;
+    p.sent_as = role_;
+    // A nomination request goes out on a pair that has Succeeded already; it stays Succeeded.
+    if (p.state != PairState::Succeeded) p.state = PairState::InProgress;
+    log(std::string(use_candidate ? "NOMINATE " : "check   ") + describe(p) + "  ->  Binding Request as " +
+        role_name(role_) + (use_candidate ? " with USE-CANDIDATE" : ""));
+  }
+
+  // Retransmissions are the SAME request, bit for bit (same txid, same attributes).
+  Bytes wire = build_request(p, p.txid, p.sent_as, p.tx_use_candidate);
   gatherer_.bases()[p.base]->socket.send_to(wire.data(), wire.size(), remotes_[p.remote].addr);
   p.sends++;
 
@@ -199,10 +227,16 @@ void Agent::send_check(size_t index, bool retransmit) {
   p.timer = loop_.add_timer(wait, [this, index] {
     Pair& q = pairs_[index];
     q.timer = 0;
-    if (q.state != PairState::InProgress) return;
+    if (!q.in_flight) return;
     if (q.sends >= kMaxSends) {
+      q.in_flight = false;
       q.state = PairState::Failed;
       log("FAILED  " + describe(q) + "  (no answer to " + std::to_string(kMaxSends) + " requests)");
+      if (q.tx_use_candidate) {  // our nomination died with it: pick another pair
+        nominating_ = false;
+        maybe_nominate();
+      }
+      update_state();
       return;
     }
     send_check(index, true);
@@ -312,30 +346,58 @@ void Agent::handle_request(size_t base, const stun::Message& m, const uint8_t* d
   if (!p) return;
   if (++p->requests_received == 1) {
     log("request " + describe(*p) + "  answered" + (learned ? "; sender was unknown: new peer-reflexive candidate" : "") +
-        (m.find(stun::kAttrUseCandidate) ? "; carries USE-CANDIDATE (nomination, Step 17)" : ""));
+        (m.find(stun::kAttrUseCandidate) ? "; carries USE-CANDIDATE" : ""));
     if (on_first_request) on_first_request(*p);
+  }
+  // ---- 6. Step 17: USE-CANDIDATE = "the controlling agent nominates this pair" (§7.3.1.5) -----
+  if (m.find(stun::kAttrUseCandidate) && role_ == Role::Controlled && !p->nominated) {
+    if (p->state == PairState::Succeeded) {
+      p->nominated = true;
+      log("nominated by the peer: " + describe(*p));
+      select_best_nominated();
+    } else {
+      p->nominate_on_success = true;  // our own check on it must succeed first
+    }
   }
   trigger(*p);
 }
 
-// The answer to one of our checks: RFC 8445 §7.2.5.
+// The answer to one of our requests: RFC 8445 §7.2.5 (checks), RFC 7675 (consent).
 void Agent::handle_response(size_t base, const stun::Message& m, const uint8_t* data, size_t len,
                             const SocketAddr& from) {
+  // ---- a consent check on the selected pair? ---------------------------------------------------
+  if (selected_ != SIZE_MAX) {
+    const Pair& sel = pairs_[selected_];
+    for (const stun::TransactionId& id : consent_txids_) {
+      if (id != m.txid) continue;
+      // Consent needs: the right sender, a SUCCESS, and their signature (RFC 7675 §5.1).
+      if (base == sel.base && from == remotes_[sel.remote].addr && m.type == stun::kBindingSuccess &&
+          stun::check_integrity(data, len, remote_key_) == stun::Integrity::Valid) {
+        consent_expires_ms_ = platform::now_ms() + config_.consent_timeout_ms;
+        if (++consent_answered_ == 1) log("consent: first check answered; repeating every ~" +
+                                          std::to_string(config_.consent_interval_ms) + " ms");
+      }
+      return;
+    }
+  }
+
   Pair* p = nullptr;
   for (Pair& q : pairs_)
-    if (q.state == PairState::InProgress && q.base == base && q.txid == m.txid) p = &q;
+    if (q.in_flight && q.base == base && q.txid == m.txid) p = &q;
   if (!p) return;  // late duplicate, or not ours
 
-  auto stop_timer = [&] {
+  auto finish = [&] {
     if (p->timer) loop_.cancel_timer(p->timer);
     p->timer = 0;
+    p->in_flight = false;
   };
 
   // The answer must come from where the request went (§7.2.5.2.1) ...
   if (remotes_[p->remote].addr != from) {
-    stop_timer();
+    finish();
     p->state = PairState::Failed;
     log("FAILED  " + describe(*p) + "  (answer came from another address: " + from.to_string() + ")");
+    update_state();
     return;
   }
   // ... and be signed with THEIR password: only the real peer can do that.
@@ -348,22 +410,40 @@ void Agent::handle_response(size_t base, const stun::Message& m, const uint8_t* 
     std::string reason;
     int code = 0;
     if (const stun::Attribute* e = m.find(stun::kAttrErrorCode)) code = stun::decode_error_code(*e, &reason).value_or(0);
-    stop_timer();
+    finish();
+    bool was_nomination = p->tx_use_candidate;
+    if (was_nomination) nominating_ = false;
     if (code == stun::kErrRoleConflict) {
       // §7.2.5.1: switch (unless a request of theirs made us switch already) and try again.
       if (role_ == p->sent_as)
         switch_role(role_ == Role::Controlling ? Role::Controlled : Role::Controlling, "487 from the peer");
-      p->state = PairState::Waiting;
-      trigger(*p);
+      if (p->state != PairState::Succeeded) {
+        p->state = PairState::Waiting;
+        trigger(*p);
+      }
       return;
     }
     p->state = PairState::Failed;
     log("FAILED  " + describe(*p) + "  (error " + std::to_string(code) + " " + reason + ")");
+    if (was_nomination) maybe_nominate();
+    update_state();
     return;
   }
 
-  stop_timer();
+  finish();
+  bool first_success = p->state != PairState::Succeeded;
   p->state = PairState::Succeeded;
+
+  if (p->tx_use_candidate) {
+    // Our USE-CANDIDATE request was answered: the pair is nominated on both sides.
+    nominating_ = false;
+    p->nominated = true;
+    log("nomination answered: " + describe(*p));
+    select_best_nominated();
+    return;
+  }
+  if (!first_success) return;
+
   p->rtt_ms = platform::now_ms() - p->first_sent_ms;
   std::string note;
   // XOR-MAPPED-ADDRESS: how the PEER saw our request arrive. If that is none of
@@ -378,6 +458,97 @@ void Agent::handle_response(size_t base, const stun::Message& m, const uint8_t* 
   }
   log("SUCCESS " + describe(*p) + "  rtt " + std::to_string(p->rtt_ms) + " ms" + note);
   if (on_pair_succeeded) on_pair_succeeded(*p);
+
+  // Step 17: who nominates?
+  if (role_ == Role::Controlled && p->nominate_on_success) {
+    p->nominated = true;  // they asked earlier; now both directions work
+    log("nominated by the peer: " + describe(*p));
+    select_best_nominated();
+  } else {
+    maybe_nominate();
+  }
+}
+
+// ---------------------------------------------------------------- Step 17: state, nomination, consent
+
+void Agent::set_state(State s) {
+  if (state_ == s) return;
+  state_ = s;
+  log(std::string("state -> ") + state_name(s));
+  if (on_state) on_state(s);
+}
+
+void Agent::update_state() {
+  if (selected_ != SIZE_MAX || pairs_.empty()) return;  // with a selected pair, only consent decides
+  for (const Pair& p : pairs_)
+    if (p.state != PairState::Failed) return;
+  set_state(State::Failed);  // every pair failed (a later triggered check can revive it)
+}
+
+void Agent::maybe_nominate() {
+  if (role_ != Role::Controlling || nominating_ || selected_ != SIZE_MAX || succeeded_pairs() == 0) return;
+  nominating_ = true;
+  // Regular nomination (§8.1.1): do not grab the first pair that works; give
+  // checks on better pairs a moment to finish.
+  nominate_timer_ = loop_.add_timer(config_.nomination_delay_ms, [this] {
+    nominate_timer_ = 0;
+    nominate();
+  });
+}
+
+void Agent::nominate() {
+  size_t best = pairs_.size();
+  for (size_t i = 0; i < pairs_.size(); i++) {
+    if (pairs_[i].state != PairState::Succeeded || pairs_[i].in_flight) continue;
+    if (best == pairs_.size() || pairs_[i].priority > pairs_[best].priority) best = i;
+  }
+  if (role_ != Role::Controlling || best == pairs_.size()) {
+    nominating_ = false;
+    return;
+  }
+  send_check(best, false, /*use_candidate=*/true);
+}
+
+void Agent::select_best_nominated() {
+  size_t best = SIZE_MAX;
+  for (size_t i = 0; i < pairs_.size(); i++) {
+    if (!pairs_[i].nominated || pairs_[i].state != PairState::Succeeded) continue;
+    if (best == SIZE_MAX || pairs_[i].priority > pairs_[best].priority) best = i;
+  }
+  if (best == SIZE_MAX || best == selected_) return;
+  selected_ = best;
+  log("SELECTED " + describe(pairs_[best]) + "  <- media will use this pair");
+  set_state(State::Connected);
+  if (on_selected) on_selected(pairs_[best]);
+  // Consent starts with the answer we just got (RFC 7675 §5.1), then must be renewed.
+  consent_expires_ms_ = platform::now_ms() + config_.consent_timeout_ms;
+  if (!consent_timer_)
+    consent_timer_ = loop_.add_timer(config_.consent_interval_ms, [this] { consent_tick(); });
+}
+
+void Agent::consent_tick() {
+  consent_timer_ = 0;
+  if (selected_ == SIZE_MAX || state_ != State::Connected) return;
+  if (platform::now_ms() >= consent_expires_ms_) {
+    log("consent EXPIRED: no signed answer for " + std::to_string(config_.consent_timeout_ms) +
+        " ms -> we must stop sending to " + remotes_[pairs_[selected_].remote].addr.to_string());
+    set_state(State::Failed);
+    return;
+  }
+  // One fresh request, never retransmitted: the next tick sends a new one anyway.
+  const Pair& p = pairs_[selected_];
+  stun::TransactionId txid = stun::random_txid();
+  consent_txids_.push_back(txid);
+  if (consent_txids_.size() > 8) consent_txids_.erase(consent_txids_.begin());
+  Bytes wire = build_request(p, txid, role_, false);
+  gatherer_.bases()[p.base]->socket.send_to(wire.data(), wire.size(), remotes_[p.remote].addr);
+  consent_sent_++;
+
+  // Randomise 0.8 .. 1.2 x the interval, so many sessions do not tick in step (RFC 7675 §5.1).
+  uint8_t r;
+  platform::fill_random(&r, 1);
+  int64_t next = config_.consent_interval_ms * (800 + int64_t(r) * 400 / 255) / 1000;
+  consent_timer_ = loop_.add_timer(next < 1 ? 1 : next, [this] { consent_tick(); });
 }
 
 }  // namespace wr::ice

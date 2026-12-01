@@ -1,7 +1,10 @@
 // ICE connectivity-check tests (Step 16): two of OUR agents in one process, on
 // 127.0.0.1, wired together the way signaling would wire them.
 
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "core/loop.h"
 #include "core/socket.h"
@@ -14,6 +17,7 @@ using ice::Agent;
 using ice::CandidateType;
 using ice::PairState;
 using ice::Role;
+using ice::State;
 
 // ---- STUN attributes added for ICE ----------------------------------------------------
 
@@ -53,6 +57,8 @@ struct TwoAgents {
   ice::Credentials cred_a = ice::random_credentials(), cred_b = ice::random_credentials();
   std::unique_ptr<Agent> a, b;
   std::vector<std::string> log;
+  int64_t consent_interval_ms = 5000, consent_timeout_ms = 30000;  // RFC values unless a test shortens them
+  std::function<void()> after_ms_300;  // something to do in the middle of the run
 
   // tell_b: does B learn A's candidates through "signaling"? (false = like Chrome's
   // mDNS candidate, which we cannot use.)   b_knows_pwd: B has A's real password?
@@ -64,6 +70,8 @@ struct TwoAgents {
     cb.local = cred_b;
     cb.role = role_b;
     cb.gather.loopback_only = true;
+    ca.consent_interval_ms = cb.consent_interval_ms = consent_interval_ms;
+    ca.consent_timeout_ms = cb.consent_timeout_ms = consent_timeout_ms;
     a = std::make_unique<Agent>(loop, ca);
     b = std::make_unique<Agent>(loop, cb);
     a->on_log = [&](const std::string& s) { log.push_back("A " + s); };
@@ -76,6 +84,7 @@ struct TwoAgents {
     b->start();
     a->set_remote_credentials(cred_b.ufrag, cred_b.pwd);
     b->set_remote_credentials(cred_a.ufrag, b_knows_pwd ? cred_a.pwd : std::string("wrongwrongwrongwrongwrong"));
+    if (after_ms_300) loop.add_timer(300, [&] { after_ms_300(); });
     loop.add_timer(ms, [&] { loop.stop(); });
     loop.run();
   }
@@ -211,4 +220,142 @@ TEST(ice_remote_candidate_filter) {
     agent.add_remote_candidate(c);
   }
   CHECK_EQ(agent.remote_candidates().size(), Agent::kMaxRemoteCandidates);
+}
+
+// ---- Step 17: nomination ----------------------------------------------------------------------
+
+TEST(ice_controlling_nominates_and_both_select_the_same_pair) {
+  TwoAgents t;
+  t.run(Role::Controlling, Role::Controlled);
+  CHECK(t.a->state() == State::Connected);
+  CHECK(t.b->state() == State::Connected);
+  CHECK(t.a->selected() != nullptr && t.b->selected() != nullptr);
+  if (!t.a->selected() || !t.b->selected()) return;
+  CHECK(t.a->selected()->nominated && t.b->selected()->nominated);
+  // The same path, seen from both ends: A's local socket is B's remote address.
+  CHECK(t.a->gatherer().bases()[t.a->selected()->base]->local ==
+        t.b->remote_candidates()[t.b->selected()->remote].addr);
+  CHECK(t.logged("A NOMINATE"));   // only the controlling side sends USE-CANDIDATE
+  CHECK(!t.logged("B NOMINATE"));
+  CHECK(t.logged("B nominated by the peer"));
+}
+
+TEST(ice_nomination_survives_a_role_conflict) {
+  TwoAgents t;
+  t.run(Role::Controlling, Role::Controlling);
+  CHECK(t.a->role() != t.b->role());
+  CHECK(t.a->state() == State::Connected);
+  CHECK(t.b->state() == State::Connected);
+}
+
+TEST(ice_no_pair_no_connection) {
+  // A knows a remote candidate where nobody listens: checking, never connected.
+  EventLoop loop;
+  Agent::Config cfg;
+  cfg.local = ice::random_credentials();
+  cfg.role = Role::Controlling;
+  cfg.gather.loopback_only = true;
+  Agent agent(loop, cfg);
+  CHECK(agent.state() == State::New);
+  agent.start();
+  agent.set_remote_credentials("abcd", "0123456789012345678901");
+  agent.add_remote_candidate(*ice::parse_candidate("candidate:1 1 udp 2130706431 127.0.0.1 9 typ host"));
+  loop.add_timer(300, [&] { loop.stop(); });
+  loop.run();
+  CHECK(agent.state() == State::Checking);
+  CHECK(agent.selected() == nullptr);
+}
+
+// ---- Step 17: consent freshness (RFC 7675) ------------------------------------------------------
+
+TEST(ice_consent_checks_keep_the_connection) {
+  TwoAgents t;
+  t.consent_interval_ms = 40;
+  t.consent_timeout_ms = 200;
+  t.run(Role::Controlling, Role::Controlled, true, true, /*ms=*/900);  // > 4 timeouts
+  CHECK(t.a->state() == State::Connected);
+  CHECK(t.b->state() == State::Connected);
+  // Roughly one check per 40 ms for ~700 ms, each answered (loopback loses nothing).
+  CHECK(t.a->consent_checks_sent() >= 8);
+  CHECK(t.a->consent_checks_answered() >= t.a->consent_checks_sent() - 1);
+  CHECK(t.b->consent_checks_answered() >= 8);
+}
+
+TEST(ice_consent_expires_when_the_peer_goes_away) {
+  TwoAgents t;
+  t.consent_interval_ms = 40;
+  t.consent_timeout_ms = 200;
+  bool was_connected = false;
+  t.after_ms_300 = [&] {
+    was_connected = t.a->state() == State::Connected;
+    t.b.reset();  // the viewer vanishes without a word: sockets closed, no "bye"
+  };
+  t.run(Role::Controlling, Role::Controlled, true, true, 900);
+  CHECK(was_connected);
+  CHECK(t.a->state() == State::Failed);
+  CHECK(t.logged("A consent EXPIRED"));
+}
+
+TEST(ice_requests_from_the_peer_do_not_renew_consent) {
+  // RFC 7675: only a signed ANSWER proves the peer still wants our packets.
+  // The peer here is a raw socket. Phase 1: it answers A's requests like a real
+  // peer, so A connects. Phase 2: it keeps SENDING valid requests but answers
+  // nothing. A must lose consent all the same.
+  EventLoop loop;
+  Agent::Config cfg;
+  cfg.local = ice::random_credentials();
+  cfg.role = Role::Controlling;
+  cfg.gather.loopback_only = true;
+  cfg.consent_interval_ms = 40;
+  cfg.consent_timeout_ms = 200;
+  Agent agent(loop, cfg);
+  agent.start();
+  ice::Credentials peer = ice::random_credentials();
+  agent.set_remote_credentials(peer.ufrag, peer.pwd);
+  SocketAddr target = agent.gatherer().bases()[0]->local;
+
+  UdpSocket sock;
+  CHECK(sock.bind(0, "127.0.0.1"));
+  Bytes our_key(cfg.local.pwd.begin(), cfg.local.pwd.end()), peer_key(peer.pwd.begin(), peer.pwd.end());
+  bool answering = true;  // phase 1: behave like a real peer, so that A connects
+  loop.watch_readable(sock.fd(), [&] {
+    uint8_t buf[1500];
+    SocketAddr from;
+    long n;
+    while ((n = sock.recv_from(buf, sizeof buf, from)) >= 0) {
+      auto m = stun::parse(buf, size_t(n));
+      if (!answering || !m || m->type != stun::kBindingRequest) continue;
+      stun::Message resp;
+      resp.type = stun::kBindingSuccess;
+      resp.txid = m->txid;
+      resp.attrs.push_back(stun::make_xor_address(stun::Address{4, from.ip(), from.port()}, m->txid));
+      Bytes out = stun::serialize(resp, stun::Seal{&peer_key, true});
+      sock.send_to(out.data(), out.size(), from);
+    }
+  });
+  int requests_sent = 0;
+  std::function<void()> send_request = [&] {
+    stun::Message m;
+    m.type = stun::kBindingRequest;
+    m.txid = stun::random_txid();
+    m.attrs.push_back(stun::make_username(cfg.local.ufrag + ":" + peer.ufrag));
+    m.attrs.push_back(stun::make_u32(stun::kAttrPriority, ice::priority(CandidateType::Prflx, 65535)));
+    m.attrs.push_back(stun::make_u64(stun::kAttrIceControlled, 1));
+    Bytes out = stun::serialize(m, stun::Seal{&our_key, true});
+    sock.send_to(out.data(), out.size(), target);
+    requests_sent++;
+    loop.add_timer(30, send_request);
+  };
+  send_request();
+  bool was_connected = false;
+  loop.add_timer(300, [&] {
+    was_connected = agent.state() == State::Connected;
+    answering = false;  // phase 2: keep asking, stop answering
+  });
+  loop.add_timer(900, [&] { loop.stop(); });
+  loop.run();
+  loop.unwatch(sock.fd());
+  CHECK(was_connected);
+  CHECK(requests_sent > 20);                   // requests kept arriving the whole time ...
+  CHECK(agent.state() == State::Failed);       // ... and consent expired all the same
 }

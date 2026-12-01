@@ -1,6 +1,7 @@
 // peer — Step 14: OUR C++ code takes the place of one browser.
 //          Step 15: it gathers ICE candidates and trickles them to the viewer.
 //          Step 16: it answers the viewer's ICE checks and sends its own.
+//          Step 17: one pair is nominated and kept alive by consent checks.
 //
 //   ./build/peer [port] [web root] [--call] [--stun host:port]... [--no-stun] [--relay]
 //                                                  (port 8080, serves ./web,
@@ -30,11 +31,14 @@
 //     and sends its own, signed with Chrome's ice-pwd. Chrome's address is
 //     learned from its first check (peer-reflexive): its candidate is an mDNS
 //     name. Watch for "request ... answered" and "SUCCESS ...".
+//   - Step 17: the controlling side (the offerer) nominates one pair with
+//     USE-CANDIDATE; both sides then use it ("SELECTED ..."). A consent check
+//     every ~5 s keeps it; 30 s without an answer ends the session.
+//     ICE is complete: chrome://webrtc-internals shows the pair as nominated.
 // What does not work yet, and what you will see because of it:
-//   - no nomination when WE are controlling, no consent checks (Step 17)
-//   - when Chrome is controlling it may already show iceConnectionState
-//     "connected", then start DTLS ("first byte 22 = DTLS") which nobody
-//     answers: the DTLS fingerprint is a random placeholder (certificate: A5)
+//   - Chrome starts DTLS on the selected pair ("first byte 22 = DTLS") and
+//     nobody answers: connectionState stays "connecting", then "failed".
+//     The DTLS fingerprint in our SDP is a random placeholder (certificate: A5)
 
 #include <cstdio>
 #include <cstdlib>
@@ -204,6 +208,15 @@ int peer_main(int argc, char** argv) {
     agent->on_pair_succeeded = [&](const ice::Agent::Pair& p) {
       std::printf("ICE: pair %s works in both directions: %d request(s) from them answered, our check answered in %lld ms\n",
                   agent->describe(p).c_str(), p.requests_received, static_cast<long long>(p.rtt_ms));
+    };
+    // Step 17
+    agent->on_selected = [&](const ice::Agent::Pair& p) {
+      std::printf("ICE CONNECTED: selected pair %s, we are %s\n", agent->describe(p).c_str(),
+                  ice::role_name(agent->role()));
+    };
+    agent->on_state = [&](ice::State st) {
+      if (st == ice::State::Failed)
+        std::printf("ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n");
     };
     agent->start();
   };
