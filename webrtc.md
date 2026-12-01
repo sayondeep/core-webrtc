@@ -169,6 +169,104 @@ Signaling and streaming are two parts that never call each other directly. Each 
 - **Rules:** the message encoding is defined byte by byte (two different machines must agree) · the two ends need not share an IP address · a **ready** handshake (the streamer may be asleep when an offer arrives) · large items such as ICE servers with TURN credentials can be paged.
 - Split is a property of the **generic** stack, not of Matter: Matter, the WebSocket harness and any cloud signaling are just implementations of `Signaling`.
 
+### Product direction: a Matter companion chip  *(discussed 2026-12-01; nothing here is built yet)*
+
+**Idea:** a small always-on chip (first choice **ESP32-C5**) runs the whole Matter camera stack and the
+signaling part. Any camera with a WebRTC stack — ours or someone else's — becomes a Matter camera by wiring
+to that chip and implementing the link messages. Our streamer is then one implementation among many, and
+**the link protocol is the product**: public, versioned, stack-neutral, never assuming the other end is our code.
+
+```
+  Matter controller ◄── Matter (CASE, TCP for large messages) ──► companion chip        camera processor
+                                                                  Matter clusters   link  any WebRTC stack
+  viewer ◄────────────── ICE / DTLS / SRTP (UDP), direct ─────────────────────────────►  encoder, sensor
+```
+
+**Who does what.** Matter only produces decisions; the camera carries them out. Everything that touches
+frames stays on the camera; nothing Matter-named crosses the link.
+
+| Matter says | The link carries (generic) |
+|---|---|
+| ProvideOffer / SolicitOffer / ICE candidates / EndSession | offer, request-offer, candidate, bye (Step 17a messages) |
+| ICEServers, ICETransportPolicy of a session | ice-servers (Step 17b) |
+| Allocate a video stream: codec, resolution, fps, bitrate range, keyframe interval | stream configuration |
+| Read the camera's limits (attributes) | capabilities, sent by the camera when it becomes ready; **cached** on the chip, because Matter may ask while the camera sleeps |
+| Session ended / failed | session state, camera → chip (also a session list after a link reconnect) |
+| CaptureSnapshot | snapshot request with a **size limit**, image back |
+| Push AV: allocate / trigger transport, TLS endpoint | upload settings, certificates, trigger; events back |
+
+The messages mirror the standard WebRTC API on purpose: a vendor's adapter maps them one to one onto its
+own stack (ours is `pc/local_streamer.cpp`, ~130 lines).
+
+**How the camera is attached** — one protocol, three links:
+
+| | A. Add-on chip | B. Chip replaces the Wi-Fi module | C. No hardware change |
+|---|---|---|---|
+| Link | **UART** (TX, RX, RTS, CTS + wake pin + reset pin) | SDIO via esp-hosted (as P4 + C6/C5 today) | LAN: TCP + TLS |
+| Camera's network | its own | through our chip; one shared IP | its own |
+| Video passes through our chip | no | yes | no |
+| Camera-side change | small board change + firmware | redesign: board, Linux Wi-Fi driver, networking, radio approvals | firmware only |
+| Wake a sleeping camera | yes (pin) | yes | no |
+
+Decision: **wired by default, UART first** (any manufacturer can evaluate it), SDIO for new designs, the
+TCP link for development and retrofits. A wire needs no pairing, no discovery and no encryption, and only
+a pin can wake a sleeping processor.
+
+**On top of any wire: a chunking layer** (between bridge and raw link; the TCP link does not need it):
+pieces of 1–4 kB tagged with message id, offset, total · CRC-32 per piece and resend (UART/SPI have no
+error detection) · two priorities, control before bulk, so a call can start while an image is in transit ·
+receiver-granted pacing so a small chip is never flooded.
+
+**Snapshots — decided: fast path over the LAN, keyed by the wire.**
+1. Chip → camera over UART: "snapshot #n, at most N bytes, send it to `<chip ip:port>`, one-time key K".
+2. Camera connects to that address and sends the JPEG encrypted and authenticated with K.
+3. Chip verifies, confirms over UART, hands the image to Matter.
+The key never touches the network and is used once; the address is stated in every request, so no pairing
+and no discovery are needed (the same idea as the fingerprint in SDP: the trusted channel authenticates the
+fast one). If the connection does not come up within ~1 s (guest network, other subnet, Wi-Fi down): the
+same image goes over UART in chunks. UART alone: ~2 s for 200 kB at 921600 baud, ~17 s at 115200.
+
+**Push AV in the split** — UART is enough; no bulk data crosses the link.
+- The **camera** records and uploads: encoder, pre-roll ring, CMAF packaging, HTTP/2 + TLS (track C1).
+  The chip passes the URL, root certificate, segment settings, triggers and the time of day; the camera
+  reports began / ended / failed and motion-in-zone.
+- The upload's private key is created **on the camera**: Matter's `TLSClientCSR` is answered with a signing
+  request made there and `ProvisionClientCertificate` is passed through. A private key never crosses the link.
+- **Sleep conflict:** pre-roll and motion detection from the picture need the camera running. Either the
+  camera stays on (full Push AV, no power saving), or a low-power sensor on the chip triggers it (big
+  saving, the first second or two is lost). A product decision; same messages either way.
+
+**Wireless link (option C), when it is used:** join the same LAN → the chip advertises a name (mDNS), the
+camera looks it up → pair once with a code (shared secret, like Matter's own commissioning) → the camera
+connects out, TCP + TLS authenticated with that secret → version, ready, capabilities, ICE servers →
+heartbeat every few seconds, reconnect and re-discover on silence. Keep it open all the time (the camera
+must be reachable anyway). Costs that are not traffic: the camera must stay on Wi-Fi, and it cannot be
+woken from deep sleep this way. Of these stages only connect / retry / ready exist (Step 17b).
+
+**Chip choice.** ESP32-C5: PSRAM (snapshots and Matter headroom), Wi-Fi 6 power saving for always-on,
+5 GHz when it is also the camera's radio, SDIO slave, Bluetooth for commissioning. ESP32-C6: proven here,
+no PSRAM (snapshot size is the limit). ESP32-S3: only when the camera has its own network (no SDIO slave,
+Wi-Fi 4). To measure before choosing: free RAM with the full camera cluster set after commissioning.
+
+**Requirements Matter puts on the camera's stack:** H.264 and **Opus** (many IP cameras send G.711/AAC),
+ICE servers per session, offers in both directions, stream settings on request, snapshots; CMAF upload
+if Push AV is wanted.
+
+**Related findings**
+- A plain RTSP camera could be served by adding a streamer that takes RTSP as its video source: RTSP's
+  H.264 RTP payload is the same as WebRTC's, so no re-encoding — rewrite headers, encrypt as SRTP. Audio
+  needs converting to Opus; keyframes on request only via ONVIF. Whether that streamer fits on a C5
+  together with Matter is unmeasured.
+- An SFU only fits Matter as a **controller** (an ecosystem hub, or any third-party Camera Controller the
+  user adds). Then the camera carries one session per ecosystem, not per viewer. No neutral SFU can sit
+  between ecosystems, so the camera still needs a few sessions of its own (Step 45).
+- The P4 has no hardware H.264 decoder: video playback on the P4 is out of scope.
+
+**Open questions (not answered by reading code):** how much a pre-certified chip shortens Matter
+certification for a camera maker (ESP ZeroCode is the precedent to study) · privacy modes: the chip can only
+ask the camera to stop · the largest snapshot Matter carries and how long it waits · which clusters are
+mandatory for the camera device type · whether a camera may be presented through a separate box (bridging).
+
 ### Where code lives
 
 ```
@@ -329,7 +427,7 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 | **B4 Connectivity** | mDNS `.local` candidate resolution · TURN over TCP/TLS, `stuns:`/`turns:` validated against the Matter CAID root · ICE-TCP | RFC 6762, mdns-ice draft, RFC 6062, RFC 6544 | Works with UDP blocked |
 | **B5 Session** | renegotiation (add/remove tracks, transceivers) · stats (getStats-like) · SRTP AEAD-GCM · DTX/comfort noise | RFC 8829, W3C webrtc-stats, RFC 7714, RFC 3389 | Add audio mid-call; stats match webrtc-internals |
 | **B6 Multi-party** | VP8 · SFU (forwarding, PLI/NACK routing, per-peer SRTP) · simulcast (`rid`) + layer switching · SVC temporal layers · what HEVC and AV1 change compared with H.264 | RFC 7741, RFC 7667, RFC 8853, RFC 8852 | 3-way call through your SFU |
-| **B7 More codecs + split mode on hardware** | G.711 · HEVC · AV1 · VVC · AAC-LC · the split of Steps 17a–17b over a real wire: SDIO link (signaling on C6, streamer on P4, P4 woken from deep sleep), UART/SPI link (streamer on Linux, signaling on an ESP32), paged ICE servers | RFC 3551, RFC 7798, AOM AV1 RTP payload spec, RFC 9328 (VVC), esp-matter `split_mode` | Split-mode camera works; optional Matter codecs stream |
+| **B7 More codecs + split mode on hardware** | G.711 · HEVC · AV1 · VVC · AAC-LC · the split of Steps 17a–17b over a real wire — see *Product direction: a Matter companion chip*: chunking layer (pieces, CRC, priorities, pacing), **UART link** + wake pin (first), SDIO link through esp-hosted (signaling on C6/C5, streamer on P4, woken from deep sleep), media-control messages (capabilities, stream configuration, session state), snapshots with the LAN fast path, heartbeat + session resync, TLS + pairing for the TCP link | RFC 3551, RFC 7798, AOM AV1 RTP payload spec, RFC 9328 (VVC), esp-matter `split_mode` | Split-mode camera works; optional Matter codecs stream |
 
 ---
 
@@ -620,3 +718,10 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Board files are now selected per build (`-DWR_BOARD=…`, own build folder and `sdkconfig.<board>`). SDIO pins differ per board; wrong ones show as `sdmmc_init_ocr … 0x107`. This board: CMD51 CLK50 D0–D3 49,48,53,52, reset 54 (the Function-EV map fails).
 - Verified on it: 105 unit tests, ICE connected with Chrome in both offer directions, and the split (signaling on the Mac). Lesson of the day: "the board is unreachable" was the Mac having moved to another network — compare the two IP addresses first.
 - Seen: ping times between 9 and 690 ms on this board; Wi-Fi power saving on the C5 is the suspect (Step 41).
+
+### Plan review — Matter companion chip
+- Product idea: sell the Matter + signaling side as a chip (ESP32-C5); any WebRTC camera becomes a Matter camera by implementing the link messages. The link protocol becomes a public interface; our streamer is the reference implementation, and `./build/signaling` / `./build/streamer` double as a conformance harness and a reference device.
+- Decisions: wired by default with **UART** first (SDIO = replacing the camera's Wi-Fi module, a redesign; TCP + TLS = firmware-only retrofit and development) · a chunking layer on top of any wire · **snapshots over the LAN with a one-time key handed over the wire**, UART as fallback · Push AV needs only UART: the camera uploads, creates the upload key itself, and pre-roll conflicts with sleep.
+- TCP alone is neither encrypted nor authenticated; a wireless link needs TLS, pairing, discovery and a heartbeat. It must stay open and recover by itself; a lost "bye" is caught by ICE consent, a lost session end by a session list after reconnect.
+- SDIO is 10–100× faster than UART (4 data lines, a clock up to 50 MHz, blocks with CRC) and is required when video passes through the link; UART is enough for signaling and Push AV control.
+- Details and open questions: section *Product direction: a Matter companion chip* under Structure.
