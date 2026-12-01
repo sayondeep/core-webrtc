@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>record — a fragmented MP4 made by Chrome</title>
+<!--
+  C1.1 — where our reference file comes from.
+
+  Chrome's MediaRecorder cannot know in advance how long a recording will be,
+  so it cannot write the classic MP4 layout (one index for the whole file).
+  It writes a FRAGMENTED MP4 instead: a description of the tracks first, then
+  the media in self-contained pieces. That is the layout a camera needs for
+  Push AV, so this file is the "real thing" we compare our own output with.
+
+    open web/record.html        record, then "save" the file
+    ./build/mp4_dump ~/Downloads/chrome.mp4
+
+  Options (query string):  ?seconds=2  &w=160  &h=120  &kbps=100
+                           &auto        start recording at once
+                           &post=<url>  also POST the file there (scripted runs)
+-->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2em; max-width: 46em; }
+  canvas { border: 1px solid #888; display: block; margin: 1em 0; }
+  button { font: inherit; padding: .4em 1em; }
+  #log { white-space: pre-wrap; font: 12px ui-monospace, monospace; }
+</style>
+
+<h3>Record a fragmented MP4 with Chrome</h3>
+<canvas id="c"></canvas>
+<button id="go">record</button> <a id="save" hidden>save chrome.mp4</a>
+<div id="log"></div>
+
+<script>
+const q = new URLSearchParams(location.search);
+const seconds = Number(q.get('seconds') || 2);
+const kbps = Number(q.get('kbps') || 100);
+const canvas = document.getElementById('c');
+canvas.width = Number(q.get('w') || 160);
+canvas.height = Number(q.get('h') || 120);
+const log = (s) => { document.getElementById('log').textContent += s + '\n'; };
+
+// Something that moves, so the encoder has real work: a bar sweeping over a gradient.
+const g = canvas.getContext('2d');
+let frame = 0;
+function draw() {
+  const w = canvas.width, h = canvas.height;
+  const grad = g.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#204060'); grad.addColorStop(1, '#c08040');
+  g.fillStyle = grad; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#fff'; g.fillRect((frame * 3) % w, 0, 8, h);
+  g.fillText('frame ' + frame, 6, 14);
+  frame++;
+  requestAnimationFrame(draw);
+}
+draw();
+
+// H.264 Constrained Baseline, the profile the P4's hardware encoder produces.
+const mime = ['video/mp4;codecs=avc1.42E01E', 'video/mp4'].find((m) => MediaRecorder.isTypeSupported(m));
+
+function record() {
+  if (!mime) { log('this browser cannot record MP4 (Chrome 126 or newer can)'); return; }
+  const stream = canvas.captureStream(30);                    // 30 frames per second
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: kbps * 1000 });
+  const parts = [];
+  rec.ondataavailable = (e) => parts.push(e.data);
+  rec.onstop = async () => {
+    const blob = new Blob(parts, { type: 'video/mp4' });
+    log(`recorded ${blob.size} bytes as ${rec.mimeType}`);
+    const a = document.getElementById('save');
+    a.href = URL.createObjectURL(blob); a.download = 'chrome.mp4'; a.hidden = false;
+    if (q.has('post')) {                                      // scripted run: hand the file to the server
+      const r = await fetch(q.get('post'), { method: 'POST', body: blob });
+      log(`posted to ${q.get('post')}: ${r.status}`);
+    }
+  };
+  rec.start(500);                                             // hand over data every 500 ms
+  log(`recording ${seconds} s of ${canvas.width}x${canvas.height} at ${kbps} kbit/s ...`);
+  setTimeout(() => rec.stop(), seconds * 1000);
+}
+document.getElementById('go').onclick = record;
+if (q.has('auto')) record();
+</script>

@@ -478,7 +478,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **C1.0** ✅ | Build split: `wr_base` (platform, core, crypto) out of `wr`, on the desktop and as an ESP-IDF component; Push AV targets in `cmake/pushav.cmake`, defined before `wr` exists; `-DWR_PUSHAV_ONLY=ON` builds the Push AV line alone in `build-pushav/` (also a CI job) | — | All existing tests still pass on the Mac and the P4; the Push AV-only build contains no WebRTC code (the library itself gets its first file in C1.1) |
-| **C1.1** | **MP4 box reader** + `mp4_dump`: size / type headers, 64-bit and to-end-of-file sizes, version + flags, which boxes contain boxes, `ftyp` brands | ISO/IEC 14496-12 §4 | Box trees of a plain MP4 and of a fragmented MP4 recorded by Chrome (`web/record.html`), side by side |
+| **C1.1** ✅ | **MP4 box reader** + `mp4_dump`: size / type headers, 64-bit and to-end-of-file sizes, version + flags, which boxes contain boxes, `ftyp` brands | ISO/IEC 14496-12 §4 | Box trees of a plain MP4 and of a fragmented MP4 recorded by Chrome (`web/record.html`), side by side |
 | **C1.2** | **Sample tables** of a plain MP4: `stsd` → `avc1` + `avcC`, `stts`, `stsc`, `stsz`, `stco`, `stss`, `ctts`; `mp4_extract` writes the video track as an Annex-B `.h264` file | 14496-12 §8.5–8.7, 14496-15 §5 | Per-sample table (offset, size, time, keyframe); the extracted file is our test clip (also for Steps 27 and 30). Why this layout cannot be written live |
 | **C1.3** | **Fragments**: `mvex` / `trex`, `mfhd`, `tfhd`, `tfdt`, `trun`; defaults and per-sample flags | 14496-12 §8.8 | Per-fragment timeline of the Chrome file: decode time, sample sizes, keyframes |
 | **C1.4** | **Media Source by hand**: a page that appends an init part and fragments to a `SourceBuffer`; the codec string `avc1.PPCCLL` | W3C Media Source Extensions, RFC 6381 | The page plays a real fragmented file piece by piece; appending out of order or without the init part fails as predicted |
@@ -566,6 +566,16 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - A static library is only an archive of object files: building it proves nothing about missing symbols. The proof that `wr_base` stands alone came from the symbol tables — the undefined symbols of `libwr_base.a` against the defined ones of `libwr.a` have nothing in common. From C1.1 a real program links against it.
 - Same split on the ESP32: component `wr_base`, and `wr` with `REQUIRES wr_base` (public, so apps that ask for `wr` still see every header).
 - No source file changed: 105 tests pass as before on the Mac (also `-Werror`, ASan + UBSan) and on the P4. The other three ESP apps are covered by CI only.
+
+#### C1.1 — MP4 box reader
+- An MP4 file is a row of **boxes**: size (4 bytes, big-endian, includes the 8-byte header) · four-letter type · contents. The size of one box is where the next one starts; the boxes of a file add up to its exact length.
+- Some boxes contain boxes (`moov` → `trak` → `mdia` → `minf` → `stbl` → `stsd` → `avc1` → `avcC`), but **the header never says so**: a reader must know each type. Unknown types are skipped whole — that is what lets old players survive new boxes (seen: QuickTime's `©nam`, `©ART` tags). Sample entries such as `avc1` hide 78 bytes of fixed fields before their child boxes.
+- Size special cases: `1` = a 64-bit size follows (boxes over 4 GB) · `0` = runs to the end of the file (a writer that does not know the length yet; top level only) · type `uuid` = 16-byte private type follows. Full boxes start with version (1 byte) + flags (3 bytes).
+- Every size is untrusted: shorter than its own header, larger than what remains, larger than its parent, 64-bit values beyond the buffer (must not wrap on the 32-bit P4), nesting 40 deep — each rejected with the offset. A cut file shows as "mdat says 11019 but only 3672 remain".
+- **Classic vs fragmented**, from the box list alone. Big Buck Bunny (10 s): `moov` 3.9 kB with full tables — 300 frame sizes, 2 keyframes, one frame duration for all, 194 display-order offsets (B-frames), one chunk — then one 987 kB `mdat`; those tables exist only after the last frame, so a camera cannot write this. Chrome's recording (`web/record.html`): empty tables + `mvex` ("fragments follow"), then `moof` + `mdat` describing 60 frames, then `mfra`, an optional index.
+- Overhead of the boxes: 0.4 % (classic, 10 s) vs 11.4 % (Chrome, 2 s at 100 kbit/s) — a fixed cost per piece, small only when pieces are large.
+- What ships: the camera never reads MP4. The reader stays for tests, `mp4_dump` and debugging uploads; the knowledge goes into the writer (C1.8–C1.10). Espressif's own `esp_muxer` writes classic MP4 only and no Opus in MP4 — checked, not a shortcut.
+- 14 tests (hand-made bytes + the real Chrome file); 119 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4, the Chrome file embedded in flash.
 
 ---
 
