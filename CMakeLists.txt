@@ -15,31 +15,62 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 # break on the ESP32 breaks HERE first.
 add_compile_options(-fno-exceptions -fno-rtti)
 
-# The stack: one static library that grows step by step.
-add_library(wr STATIC
+# Step C1.0 — two lines of work share one base.
+#
+#   wr_base     platform layer, sockets, event loop, byte helpers, hashes:
+#               everything that is not WebRTC
+#   wr          the WebRTC stack                      (Track A)  -> needs wr_base
+#   wr_pushav   the Push AV recorder (cmake/pushav.cmake, C1) -> needs wr_base ONLY
+#
+# The arrows are the rule: the recorder never links WebRTC code, so any other
+# stack can use it. The linker enforces it — see WR_PUSHAV_ONLY below.
+add_library(wr_base STATIC
   # Step 8 — platform layer (POSIX here, ESP-IDF on device)
   src/platform/platform.cpp
   # Step 1 — UDP + event loop
   src/core/socket.cpp
   src/core/loop.cpp
-  # Step 3 — STUN message parsing
-  src/stun/message.cpp
-  # Step 6 — FINGERPRINT
+  # Step 6 — CRC-32
   src/crypto/crc32.cpp
-  # Step 7 — MESSAGE-INTEGRITY
+  # Step 7 — SHA-1, HMAC-SHA1
   src/crypto/sha1.cpp
   src/crypto/hmac.cpp
-  # Step 10 — TCP + HTTP
+  # Step 10 — TCP
   src/core/tcp.cpp
+  # Step 11 — base64
+  src/core/base64.cpp
+  # Step 14 — JSON reader
+  src/core/json.cpp
+)
+target_include_directories(wr_base PUBLIC src)
+
+# The Push AV line's own targets (library, tools, tests). They are defined
+# before `wr` exists, so they cannot link it by accident.
+include(cmake/pushav.cmake)
+
+# Build the Push AV line alone, in its own folder, with no WebRTC code at all:
+#
+#   cmake -B build-pushav -DWR_PUSHAV_ONLY=ON && cmake --build build-pushav -j
+#
+# Two uses: proof that the recorder stands alone (CI runs this), and a build
+# that does not break while Track A's sources are in the middle of an edit.
+option(WR_PUSHAV_ONLY "Build only wr_base and the Push AV targets" OFF)
+if(WR_PUSHAV_ONLY)
+  return()
+endif()
+
+# The WebRTC stack: one static library that grows step by step.
+add_library(wr STATIC
+  # Step 3 — STUN message parsing
+  src/stun/message.cpp
+  # Step 10 — HTTP
   src/http/http.cpp
   # Step 11 — WebSocket
-  src/core/base64.cpp
   src/ws/websocket.cpp
   src/ws/server.cpp
   # Step 13 — SDP parser
   src/sdp/sdp.cpp
-  # Step 14 — JSON reader, SDP answer, ICE credentials
-  src/core/json.cpp
+  # Step 14 — SDP answer, ICE credentials
   src/sdp/negotiate.cpp
   src/ice/credentials.cpp
   # Step 15 — ICE candidates and gathering
@@ -57,7 +88,8 @@ add_library(wr STATIC
   src/link/link.cpp
   src/link/tcp_link.cpp
 )
-target_include_directories(wr PUBLIC src)
+# PUBLIC: whoever links wr also gets wr_base and its include path (src/).
+target_link_libraries(wr PUBLIC wr_base)
 
 # Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
 add_executable(tests

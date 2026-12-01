@@ -477,7 +477,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **C1.0** | Build split: `wr_base` (platform, core, crypto) out of `wr`, on the desktop and as an ESP-IDF component; Push AV targets in `cmake/pushav.cmake`, defined before `wr` exists; `-DWR_PUSHAV_ONLY=ON` builds the Push AV line alone in `build-pushav/` (also a CI job) | — | All existing tests still pass on the Mac and the P4; the Push AV-only build contains no WebRTC code (the library itself gets its first file in C1.1) |
+| **C1.0** ✅ | Build split: `wr_base` (platform, core, crypto) out of `wr`, on the desktop and as an ESP-IDF component; Push AV targets in `cmake/pushav.cmake`, defined before `wr` exists; `-DWR_PUSHAV_ONLY=ON` builds the Push AV line alone in `build-pushav/` (also a CI job) | — | All existing tests still pass on the Mac and the P4; the Push AV-only build contains no WebRTC code (the library itself gets its first file in C1.1) |
 | **C1.1** | **MP4 box reader** + `mp4_dump`: size / type headers, 64-bit and to-end-of-file sizes, version + flags, which boxes contain boxes, `ftyp` brands | ISO/IEC 14496-12 §4 | Box trees of a plain MP4 and of a fragmented MP4 recorded by Chrome (`web/record.html`), side by side |
 | **C1.2** | **Sample tables** of a plain MP4: `stsd` → `avc1` + `avcC`, `stts`, `stsc`, `stsz`, `stco`, `stss`, `ctts`; `mp4_extract` writes the video track as an Annex-B `.h264` file | 14496-12 §8.5–8.7, 14496-15 §5 | Per-sample table (offset, size, time, keyframe); the extracted file is our test clip (also for Steps 27 and 30). Why this layout cannot be written live |
 | **C1.3** | **Fragments**: `mvex` / `trex`, `mfhd`, `tfhd`, `tfdt`, `trun`; defaults and per-sample flags | 14496-12 §8.8 | Per-fragment timeline of the Chrome file: decode time, sample sizes, keyframes |
@@ -559,6 +559,13 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - Learning fMP4, CMAF, HLS and DASH is a goal of its own: read a real one, write ours, play it with our own player, then with a real one.
 - Espressif's `push_av_recording` (esp-webrtc, branch `feat/mpeg_dash_recording`) was read as a reference: correct box layout, but video only, one fragment per segment held twice in memory (2 MB limit, 128 frames), fixed frame durations instead of capture times, a final DASH manifest without the required `SegmentTimeline`, and an uploader that used HTTP/1.1 where the spec requires HTTP/2.
 - The work runs alongside Track A with six sync points; the first is the H.264 parser (Steps 26–27).
+
+#### C1.0 — Build split: a shared base, and Push AV on its own
+- "Standalone" is a property of what a library **links**, not of where its files live. The one library `wr` became two: `wr_base` (platform layer, sockets, event loop, byte helpers, hashes — nothing about WebRTC) and `wr` (the WebRTC stack), which links `wr_base`. The recorder will link `wr_base` only.
+- The rule is enforced by order, not by discipline: `cmake/pushav.cmake` is included **before** the target `wr` is defined, so a Push AV target cannot name it. `-DWR_PUSHAV_ONLY=ON` stops there and builds the Push AV line alone (`build-pushav/`); CI does this on every push.
+- A static library is only an archive of object files: building it proves nothing about missing symbols. The proof that `wr_base` stands alone came from the symbol tables — the undefined symbols of `libwr_base.a` against the defined ones of `libwr.a` have nothing in common. From C1.1 a real program links against it.
+- Same split on the ESP32: component `wr_base`, and `wr` with `REQUIRES wr_base` (public, so apps that ask for `wr` still see every header).
+- No source file changed: 105 tests pass as before on the Mac (also `-Werror`, ASan + UBSan) and on the P4. The other three ESP apps are covered by CI only.
 
 ---
 

@@ -46,6 +46,18 @@ jobs:
       - name: Unit tests
         run: ./build/tests
 
+  # The Push AV recorder must stand alone: this build contains wr_base and the
+  # Push AV targets and no WebRTC code, so a stray dependency fails to link.
+  pushav-alone:
+    name: Push AV without the WebRTC stack
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build-pushav -DCMAKE_BUILD_TYPE=Debug -DWR_PUSHAV_ONLY=ON -DCMAKE_CXX_FLAGS=-Werror
+      - name: Build
+        run: cmake --build build-pushav -j 4
+
   sanitizers:
     name: unit tests with ASan + UBSan
     runs-on: macos-latest

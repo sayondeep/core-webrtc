@@ -10,7 +10,8 @@ The WebRTC stack in `../src` builds unchanged as an ESP-IDF component (`componen
 | [`streamer/`](streamer) | `apps/streamer.cpp`: the streaming part alone; the signaling program runs on the Mac (`./build/signaling --link-bind 0.0.0.0`), linked over TCP. Build with `idf.py -DWR_LINK_HOST=<Mac IP> build` | Chrome on the Mac reaches ICE connected at `http://localhost:8080/call.html?role=viewer` |
 | [`stun_probe/`](stun_probe) | `apps/stun_probe.cpp` (Step 9) | Prints the public IP |
 
-Shared pieces: [`components/wr`](components/wr) (the stack from `../src`),
+Shared pieces: [`components/wr_base`](components/wr_base) (platform layer, sockets, event loop, hashes — shared with the Push AV recorder),
+[`components/wr`](components/wr) (the WebRTC stack from `../src`, requires `wr_base`),
 [`components/wr_board`](components/wr_board) (NVS + Wi-Fi via the C6),
 [`common.cmake`](common.cmake) (sdkconfig defaults order, component path).
 

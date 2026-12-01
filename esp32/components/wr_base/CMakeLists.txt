@@ -1,0 +1,28 @@
+# wr_base as an ESP-IDF component — the shared base of both lines of work:
+# platform layer, sockets, event loop, byte helpers, hashes. The SAME sources
+# the desktop CMakeLists.txt puts into its wr_base library.
+#
+#   wr         (WebRTC stack, Track A)   REQUIRES wr_base
+#   wr_pushav  (Push AV recorder, C1)    REQUIRES wr_base, and never wr
+
+set(WR_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
+
+idf_component_register(
+  SRCS
+    ${WR_ROOT}/src/platform/platform.cpp
+    ${WR_ROOT}/src/core/socket.cpp
+    ${WR_ROOT}/src/core/loop.cpp
+    ${WR_ROOT}/src/crypto/crc32.cpp
+    ${WR_ROOT}/src/crypto/sha1.cpp
+    ${WR_ROOT}/src/crypto/hmac.cpp
+    ${WR_ROOT}/src/core/tcp.cpp
+    ${WR_ROOT}/src/core/base64.cpp
+    ${WR_ROOT}/src/core/json.cpp
+  INCLUDE_DIRS
+    ${WR_ROOT}/src
+  PRIV_REQUIRES
+    esp_timer   # platform::now_ms()
+    esp_hw_support  # platform::fill_random() -> esp_fill_random()
+    lwip        # BSD sockets
+    esp_netif   # platform::local_ipv4_addresses()
+)
