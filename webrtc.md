@@ -543,4 +543,4 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 - Three jobs on every push and pull request: desktop build + unit tests (macOS with `-Werror`, Ubuntu 24.04) · the unit tests under AddressSanitizer + UndefinedBehaviorSanitizer (the stack parses untrusted network input, so a memory error must fail the build) · a build of each ESP32-P4 app in Espressif's IDF image.
 - The ESP apps build from a clean checkout: the Wi-Fi credentials file is optional, the SSID is then empty.
 - CI proves "it builds and the logic is right", not "it works on the board": the poll() and PSRAM surprises of Steps 14–15 only showed on hardware. The on-device run stays a manual part of every step.
-- Open until the first run: the Linux build was never compiled locally, and the IDF image tag `release-v6.2` is assumed.
+- First run: all jobs green — the Linux build (never compiled locally before) and the IDF image tag `release-v6.2` both hold.
