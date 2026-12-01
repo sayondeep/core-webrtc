@@ -1,0 +1,12 @@
+# The unit test app's flash layout: ESP-IDF's single-app table
+# (components/partition_table/partitions_singleapp.csv) with a 4 MB app
+# instead of 1 MB. All tests and their tests/data files are one binary;
+# at 1 MB it reached 97 % (C1.3). The flash is 16 MB; flashing writes only
+# the binary, so the larger partition costs no flashing time.
+#
+# nvs and phy_init keep their place: the Wi-Fi settings stored in nvs survive.
+#
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     ,        0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        4M,
