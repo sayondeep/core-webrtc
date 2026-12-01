@@ -15,12 +15,15 @@ set(WR_PUSHAV_SOURCES
   # C1.2 — H.264 in MP4 (avcC, length prefixes) and the classic sample tables
   src/mp4/avc.cpp
   src/mp4/sample_table.cpp
+  # C1.3 — fragments (moof, traf, tfhd, tfdt, trun)
+  src/mp4/fragment.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
 set(WR_PUSHAV_TEST_SOURCES
   tests/test_mp4.cpp
   tests/test_mp4_tables.cpp
+  tests/test_mp4_fragments.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

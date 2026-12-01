@@ -1,12 +1,13 @@
-// mp4_extract — Step C1.2: read a classic MP4's sample tables, print one row
-// per frame, and write the video as a raw H.264 file (Annex B).
+// mp4_extract — Steps C1.2–C1.3: read an MP4's index — classic sample tables
+// or fragments — print one row per frame, and write the video as a raw H.264
+// file (Annex B).
 //
 //   ./build/mp4_extract tests/data/classic_small.mp4                 table only
 //   ./build/mp4_extract tests/data/classic_small.mp4 out.h264        and the .h264
 //
-// Read the table next to the boxes mp4_dump printed: every number in it comes
-// from stsz, stco, stsc, stts, ctts or stss — nothing is stored per frame
-// except its size.
+// Read the table next to the boxes mp4_dump printed. In a classic file every
+// number comes from stsz, stco, stsc, stts, ctts or stss; in a fragmented file
+// from each moof's tfhd, tfdt and trun (and the defaults in moov/mvex/trex).
 
 #include <cinttypes>
 #include <cstdio>
@@ -58,9 +59,11 @@ int main(int argc, char** argv) {
 
   const mp4::Track* video = nullptr;
   for (const mp4::Track& t : *tracks) {
-    std::printf("track %" PRIu32 "  %s  codec %s  timescale %" PRIu32 " ticks/s  duration %.3f s  %zu samples\n", t.id,
+    std::printf("track %" PRIu32 "  %s  codec %s  timescale %" PRIu32 " ticks/s  duration %.3f s  %zu samples", t.id,
                 mp4::fourcc_text(t.handler).c_str(), mp4::fourcc_text(t.codec).c_str(), t.timescale,
                 double(t.duration) / double(t.timescale), t.samples.size());
+    if (!t.fragments.empty()) std::printf(" in %zu fragment(s)", t.fragments.size());
+    std::printf("\n");
     if (t.handler == mp4::fourcc("vide")) std::printf("          picture %ux%u\n", t.width, t.height);
     if (t.avc) {
       std::printf("          %s  profile %u  level %u.%u  %u-byte NAL lengths  SPS %zu byte(s)  PPS %zu byte(s)\n",
@@ -70,7 +73,7 @@ int main(int argc, char** argv) {
     }
   }
   if (!video) {
-    std::printf("\nno H.264 track with samples (a fragmented file keeps its samples in moof boxes: Step C1.3)\n");
+    std::printf("\nno H.264 track with samples\n");
     return 0;
   }
 
@@ -78,7 +81,8 @@ int main(int argc, char** argv) {
   const mp4::Track& t = *video;
   auto ms = [&](int64_t ticks) { return double(ticks) * 1000.0 / double(t.timescale); };
   bool b_frames = false;
-  std::printf("\n%5s %6s %9s %7s %10s %10s %9s  %s\n", "#", "chunk", "offset", "size", "decode ms", "display ms", "", "NAL units");
+  const bool fragmented = !t.fragments.empty();
+  std::printf("\n%5s %6s %9s %7s %10s %10s %9s  %s\n", "#", fragmented ? "frag" : "chunk", "offset", "size", "decode ms", "display ms", "", "NAL units");
 
   Bytes h264;
   uint64_t bytes = 0;
@@ -94,7 +98,7 @@ int main(int argc, char** argv) {
     if (s.display_offset != 0) b_frames = true;
     if (s.keyframe) keyframes++;
     bytes += s.size;
-    std::printf("%5zu %6" PRIu32 " %9" PRIu64 " %7" PRIu32 " %10.1f %10.1f %9s  %s\n", i + 1, s.chunk, s.offset, s.size,
+    std::printf("%5zu %6" PRIu32 " %9" PRIu64 " %7" PRIu32 " %10.1f %10.1f %9s  %s\n", i + 1, fragmented ? s.fragment : s.chunk, s.offset, s.size,
                 ms(int64_t(s.decode_time)), ms(int64_t(s.decode_time) + s.display_offset),
                 s.keyframe ? "KEYFRAME" : "", nal_names(types).c_str());
   }
@@ -103,6 +107,28 @@ int main(int argc, char** argv) {
   std::printf("\n%zu frames in %.3f s = %.2f fps · %zu keyframe(s) · %.0f kbit/s · %s\n", t.samples.size(), seconds,
               double(t.samples.size()) / seconds, keyframes, double(bytes) * 8 / seconds / 1000,
               b_frames ? "display order differs from decode order: B-frames" : "display order = decode order: no B-frames");
+
+  // The timeline, one fragment per row: where it sits (tfdt), whether it
+  // continues where the previous one ended, and whether a player could start
+  // there (first frame a keyframe) — the questions every segment must answer.
+  if (fragmented) {
+    std::printf("\n%5s %9s %12s %9s %7s %8s  %s\n", "frag", "moof at", "start (tfdt)", "duration", "frames", "bytes",
+                "starts with / continues");
+    for (const mp4::Fragment& f : t.fragments) {
+      uint64_t duration = 0, size = 0;
+      for (size_t i = f.first_sample; i < f.first_sample + f.sample_count; i++) {
+        duration += t.samples[i].duration;
+        size += t.samples[i].size;
+      }
+      bool key = f.sample_count > 0 && t.samples[f.first_sample].keyframe;
+      std::string joins = !f.has_tfdt                       ? "no tfdt: carried on"
+                          : f.decode_time == f.expected_time ? "continues"
+                          : "GAP of " + std::to_string(int64_t(f.decode_time - f.expected_time)) + " ticks";
+      std::printf("%5" PRIu32 " %9" PRIu64 " %9.1f ms %6.1f ms %7zu %8" PRIu64 "  %s, %s\n", f.sequence, f.moof_offset,
+                  ms(int64_t(f.decode_time)), ms(int64_t(duration)), f.sample_count, size,
+                  key ? "keyframe" : "NOT a keyframe", joins.c_str());
+    }
+  }
 
   if (argc == 3) {
     std::FILE* out = std::fopen(argv[2], "wb");

@@ -244,6 +244,7 @@ std::optional<std::vector<Track>> read_tracks(const uint8_t* file, size_t size, 
     tracks[i].id = uint32_t(i + 1);  // until tkhd says otherwise
     if (!decode(raws[i], size, tracks[i], error)) return std::nullopt;
   }
+  if (!read_fragments(file, size, tracks, error)) return std::nullopt;  // C1.3
   return tracks;
 }
 

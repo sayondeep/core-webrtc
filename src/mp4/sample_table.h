@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "mp4/avc.h"
+#include "mp4/fragment.h"
 
 namespace wr::mp4 {
 
@@ -45,8 +46,9 @@ struct Sample {
   uint64_t decode_time = 0; // DTS, in timescale ticks: when the decoder needs it
   int64_t display_offset = 0; // CTS - DTS (ctts): when it is shown, relative to that
   uint32_t duration = 0;    // ticks until the next sample's decode time
-  uint32_t chunk = 0;       // 1-based, as the tables count
-  bool keyframe = false;    // decoding can start here (stss)
+  uint32_t chunk = 0;       // 1-based, as the tables count (0 for a frame from a fragment)
+  uint32_t fragment = 0;    // mfhd sequence number (0 for a frame from moov's tables)
+  bool keyframe = false;    // decoding can start here (stss, or the sample flags)
 };
 
 struct Track {
@@ -57,12 +59,13 @@ struct Track {
   uint32_t codec = 0;         // type of the sample entry: 'avc1', 'mp4a', ...
   uint16_t width = 0, height = 0;  // video sample entry
   std::optional<AvcConfig> avc;    // avcC, for H.264 tracks
-  std::vector<Sample> samples;     // empty in a fragmented file's moov
+  std::vector<Sample> samples;     // moov's tables first, then every fragment's frames
+  std::vector<Fragment> fragments; // one per traf of this track (C1.3); empty in a classic file
 };
 
-// Every track of a classic (or fragmented: tables empty) MP4. Checks that the
-// tables agree with each other and that every sample lies inside the file;
-// returns nullopt and a reason if not.
+// Every track of a classic or fragmented MP4: moov's tables, then the frames
+// of every moof (fragment.h). Checks that the tables agree with each other and
+// that every sample lies inside the file; returns nullopt and a reason if not.
 std::optional<std::vector<Track>> read_tracks(const uint8_t* file, size_t size, std::string* error = nullptr);
 
 }  // namespace wr::mp4

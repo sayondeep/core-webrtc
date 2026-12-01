@@ -287,7 +287,7 @@ TEST(mp4_classic_file_tables_locate_every_frame) {
   if (first.size() == 4) CHECK_EQ(int(first[3]), 5);
 }
 
-TEST(mp4_fragmented_file_moov_has_the_codec_but_no_samples) {
+TEST(mp4_fragmented_file_moov_has_the_codec_but_no_table_rows) {
   std::string file = test_data("chrome_fragmented.mp4");
   auto tracks = mp4::read_tracks(reinterpret_cast<const uint8_t*>(file.data()), file.size());
   CHECK(tracks && tracks->size() == 1);
@@ -297,5 +297,9 @@ TEST(mp4_fragmented_file_moov_has_the_codec_but_no_samples) {
   CHECK_EQ(t.height, 120);
   CHECK_EQ(t.timescale, 30000u);
   CHECK(t.avc && mp4::codec_string(*t.avc) == "avc1.42C00C");  // Constrained Baseline, level 1.2
-  CHECK(t.samples.empty());  // the 60 frames are described in the moof (Step C1.3)
+  // moov's tables are empty: every frame comes from the moof (test_mp4_fragments.cpp).
+  bool all_from_fragments = !t.samples.empty();
+  for (const mp4::Sample& s : t.samples)
+    if (s.fragment == 0) all_from_fragments = false;
+  CHECK(all_from_fragments);
 }
