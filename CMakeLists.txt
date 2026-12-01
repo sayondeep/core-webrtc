@@ -106,7 +106,7 @@ add_executable(tests
   tests/test_ice_agent.cpp
   tests/test_pc.cpp
   tests/test_split.cpp
-  # the Push AV line's tests (the list lives in cmake/pushav.cmake)
+  # the Push AV line's tests (the list lives in cmake/pushav_sources.cmake)
   ${WR_PUSHAV_TEST_SOURCES}
 )
 target_link_libraries(tests wr wr_pushav)
