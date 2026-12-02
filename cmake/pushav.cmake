@@ -32,3 +32,5 @@ add_executable(mp4_split apps/mp4_split.cpp)      # C1.4
 target_link_libraries(mp4_split wr_pushav)
 add_executable(cmaf_check apps/cmaf_check.cpp)    # C1.5
 target_link_libraries(cmaf_check wr_pushav)
+add_executable(hls_dump apps/hls_dump.cpp)        # C1.6
+target_link_libraries(hls_dump wr_pushav)

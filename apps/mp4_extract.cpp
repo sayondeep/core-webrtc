@@ -103,7 +103,9 @@ int main(int argc, char** argv) {
                 s.keyframe ? "KEYFRAME" : "", nal_names(types).c_str());
   }
 
-  double seconds = double(t.samples.back().decode_time + t.samples.back().duration) / double(t.timescale);
+  // From the first frame's time to the end of the last: a stream need not start at 0.
+  double seconds = double(t.samples.back().decode_time + t.samples.back().duration - t.samples.front().decode_time) /
+                   double(t.timescale);
   std::printf("\n%zu frames in %.3f s = %.2f fps · %zu keyframe(s) · %.0f kbit/s · %s\n", t.samples.size(), seconds,
               double(t.samples.size()) / seconds, keyframes, double(bytes) * 8 / seconds / 1000,
               b_frames ? "display order differs from decode order: B-frames" : "display order = decode order: no B-frames");
@@ -122,6 +124,7 @@ int main(int argc, char** argv) {
       }
       bool key = f.sample_count > 0 && t.samples[f.first_sample].keyframe;
       std::string joins = !f.has_tfdt                       ? "no tfdt: carried on"
+                          : &f == &t.fragments[0]            ? "first"
                           : f.decode_time == f.expected_time ? "continues"
                           : "GAP of " + std::to_string(int64_t(f.decode_time - f.expected_time)) + " ticks";
       std::printf("%5" PRIu32 " %9" PRIu64 " %9.1f ms %6.1f ms %7zu %8" PRIu64 "  %s, %s\n", f.sequence, f.moof_offset,
