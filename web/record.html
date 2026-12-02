@@ -14,6 +14,8 @@
     ./build/mp4_dump ~/Downloads/chrome.mp4
 
   Options (query string):  ?seconds=2  &w=160  &h=120  &kbps=100
+                           &key=1000    a keyframe every 1000 ms (C1.4: Chrome
+                                        starts a new fragment at each keyframe)
                            &auto        start recording at once
                            &post=<url>  also POST the file there (scripted runs)
 -->
@@ -59,7 +61,9 @@ const mime = ['video/mp4;codecs=avc1.42E01E', 'video/mp4'].find((m) => MediaReco
 function record() {
   if (!mime) { log('this browser cannot record MP4 (Chrome 126 or newer can)'); return; }
   const stream = canvas.captureStream(30);                    // 30 frames per second
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: kbps * 1000 });
+  const options = { mimeType: mime, videoBitsPerSecond: kbps * 1000 };
+  if (q.has('key')) options.videoKeyFrameIntervalDuration = Number(q.get('key'));
+  const rec = new MediaRecorder(stream, options);
   const parts = [];
   rec.ondataavailable = (e) => parts.push(e.data);
   rec.onstop = async () => {

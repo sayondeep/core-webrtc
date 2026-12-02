@@ -30,4 +30,5 @@ set(WR_PUSHAV_TEST_SOURCES
 set(WR_PUSHAV_TEST_DATA
   chrome_fragmented.mp4
   classic_small.mp4
+  chrome_6_fragments.mp4
 )

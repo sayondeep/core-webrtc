@@ -333,3 +333,33 @@ TEST(mp4_chrome_fragment_holds_60_frames_with_capture_times) {
   CHECK(all);
   CHECK(!first.empty() && first.back() == 5);
 }
+
+// tests/data/chrome_6_fragments.mp4: web/record.html?seconds=6&w=320&h=240&kbps=300&key=1000
+// — a keyframe every second, and Chrome starts a new fragment at each one.
+TEST(mp4_chrome_starts_a_fragment_at_every_keyframe) {
+  std::string file = test_data("chrome_6_fragments.mp4");
+  std::string error;
+  auto tracks = read_tracks(reinterpret_cast<const uint8_t*>(file.data()), file.size(), &error);
+  CHECK_EQ(error, "");
+  if (!tracks || tracks->size() != 1) return;
+  const Track& t = (*tracks)[0];
+  CHECK_EQ(t.samples.size(), size_t(180));  // 6 s at 30 fps
+  CHECK_EQ(t.fragments.size(), size_t(6));
+  if (t.fragments.size() != 6) return;
+
+  for (size_t i = 0; i < 6; i++) {
+    const Fragment& f = t.fragments[i];
+    CHECK_EQ(f.sequence, uint32_t(i + 1));
+    CHECK(f.has_tfdt);
+    CHECK(t.samples[f.first_sample].keyframe);  // every piece can be played on its own
+    for (size_t k = f.first_sample + 1; k < f.first_sample + f.sample_count; k++)
+      CHECK(!t.samples[k].keyframe);            // ... and holds exactly one keyframe
+    // Chrome's tfdt lands a few ticks AFTER the previous fragment's last frame
+    // ends (0.2–0.5 ms at 30000/s). Players close such gaps (web/mse.html shows
+    // one buffered range); a CMAF check reports them (C1.5).
+    if (i > 0) {
+      CHECK(f.decode_time >= f.expected_time);
+      CHECK(f.decode_time - f.expected_time < 30);  // under 1 ms
+    }
+  }
+}

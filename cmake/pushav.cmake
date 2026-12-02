@@ -28,3 +28,5 @@ add_executable(mp4_dump apps/mp4_dump.cpp)        # C1.1
 target_link_libraries(mp4_dump wr_pushav)
 add_executable(mp4_extract apps/mp4_extract.cpp)  # C1.2
 target_link_libraries(mp4_extract wr_pushav)
+add_executable(mp4_split apps/mp4_split.cpp)      # C1.4
+target_link_libraries(mp4_split wr_pushav)

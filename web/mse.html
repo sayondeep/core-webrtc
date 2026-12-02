@@ -1,0 +1,230 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mse — playing fragments by hand</title>
+<!--
+  C1.4 — Media Source Extensions, by hand.
+
+  A <video> normally gets a URL and fetches the file itself. With Media Source
+  Extensions (MSE) the page fetches the bytes and hands them over piece by
+  piece — which is exactly what hls.js, dash.js and Safari's own HLS player do
+  with fMP4 segments. Every web player of HLS or DASH is this loop, plus a list
+  of URLs:
+
+      MediaSource  ->  addSourceBuffer('video/mp4; codecs="avc1.42C015"')
+                   ->  appendBuffer(init.mp4)        codec, size, clock
+                   ->  appendBuffer(seg_1.m4s)       frames, placed by their tfdt
+                   ->  appendBuffer(seg_2.m4s) ...
+
+  Prepare the pieces, serve the repository root, open the page:
+
+      ./build-pushav/mp4_split tests/data/chrome_6_fragments.mp4 build-pushav/pieces
+      python3 -m http.server 8000
+      open "http://localhost:8000/web/mse.html?dir=/build-pushav/pieces/"
+
+  Each experiment prints its PREDICTION first, then what the browser did.
+  Options: ?dir=<folder with pieces.json>  &post=<url> (scripted runs: POST the log)
+-->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2em; max-width: 52em; }
+  #log { white-space: pre-wrap; font: 12px ui-monospace, monospace; }
+  video { width: 320px; border: 1px solid #888; display: block; margin: 1em 0; }
+  .seen { color: #06c; } .ok { color: #080; } .bad { color: #c00; }
+</style>
+<h3>Media Source by hand: init segment + media segments</h3>
+<div id="player"></div>
+<div id="log"></div>
+
+<script>
+const q = new URLSearchParams(location.search);
+const dir = q.get('dir') || '/build-pushav/pieces/';
+const out = document.getElementById('log');
+const log = (s, cls) => { const span = document.createElement('span'); span.textContent = s + '\n'; if (cls) span.className = cls; out.append(span); };
+const predict = (s) => log('  predict: ' + s);
+const seen = (s) => log('  saw:     ' + s, 'seen');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const fetchBytes = async (name) => new Uint8Array(await (await fetch(dir + name)).arrayBuffer());
+
+// buffered ranges, as "[0.000, 2.066) [3.066, 5.999)"
+const ranges = (tr) => {
+  let s = '';
+  for (let i = 0; i < tr.length; i++) s += `[${tr.start(i).toFixed(3)}, ${tr.end(i).toFixed(3)}) `;
+  return s || '(nothing)';
+};
+
+// A fresh <video> + MediaSource + SourceBuffer for every experiment.
+async function open(mime) {
+  const box = document.getElementById('player');
+  box.textContent = '';
+  const video = document.createElement('video');
+  video.muted = true; video.controls = true;
+  box.append(video);
+  const ms = new MediaSource();
+  video.src = URL.createObjectURL(ms);
+  await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+  const sb = ms.addSourceBuffer(mime);
+  return { video, ms, sb };
+}
+
+// appendBuffer is asynchronous: done at 'updateend', failed at 'error'.
+function append(sb, bytes) {
+  return new Promise((resolve, reject) => {
+    const done = () => { sb.removeEventListener('error', fail); resolve(); };
+    const fail = () => { sb.removeEventListener('updateend', done); reject(new Error('append error')); };
+    sb.addEventListener('updateend', done, { once: true });
+    sb.addEventListener('error', fail, { once: true });
+    try { sb.appendBuffer(bytes); } catch (e) { reject(e); }
+  });
+}
+
+// Play (asking for 4x; a headless browser may be slower) until 'ended', or until
+// the position has not moved for a second: a stall. At most `ms` milliseconds.
+async function play(video, ms) {
+  video.playbackRate = 4;
+  let ended = false;
+  video.addEventListener('ended', () => { ended = true; }, { once: true });
+  await video.play().catch((e) => log('  play() refused: ' + e.message, 'bad'));
+  let last = -1, still = 0;
+  for (let t = 0; t < ms && !ended; t += 100) {
+    await sleep(100);
+    still = video.currentTime === last ? still + 100 : 0;
+    last = video.currentTime;
+    if (still >= 1000) return { how: 'stalled', at: video.currentTime };
+  }
+  return { how: ended ? 'ended' : 'still running', at: video.currentTime };
+}
+
+const READY = ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTURE_DATA', 'HAVE_ENOUGH_DATA'];
+
+(async () => {
+  const pieces = await (await fetch(dir + 'pieces.json')).json();
+  const init = await fetchBytes(pieces.init);
+  const segs = [];
+  for (const s of pieces.segments) segs.push(Object.assign({ bytes: await fetchBytes(s.file) }, s));
+  log(`pieces from ${dir}: init ${init.length} bytes, ${segs.length} segments, mime ${pieces.mime}`);
+
+  // ------------------------------------------------------------------ 1
+  log('\n1. in order: init, then every segment');
+  predict('nothing buffered after init, but the picture size is known (HAVE_METADATA, 320x240);');
+  predict('each segment extends the buffer by ~1 s; it plays to the end');
+  {
+    const { video, ms, sb } = await open(pieces.mime);
+    const meta = new Promise((r) => video.addEventListener('loadedmetadata', () => r('loadedmetadata'), { once: true }));
+    await append(sb, init);
+    seen(`at updateend of init: buffered ${ranges(sb.buffered)} · ${READY[video.readyState]} · ${video.videoWidth}x${video.videoHeight}`);
+    const event = await Promise.race([meta, sleep(1000).then(() => 'no event within 1 s')]);
+    seen(`then ${event}: ${READY[video.readyState]} · ${video.videoWidth}x${video.videoHeight}`);
+    for (const s of segs) {
+      await append(sb, s.bytes);
+      seen(`after ${s.file} (tfdt ${s.start.toFixed(3)} s): buffered ${ranges(sb.buffered)}`);
+    }
+    ms.endOfStream();
+    seen(`endOfStream: duration ${video.duration.toFixed(3)} s`);
+    const r = await play(video, 10000);
+    seen(`playback: ${r.how} at ${r.at.toFixed(3)} s`);
+  }
+
+  // ------------------------------------------------------------------ 2
+  log('\n2. a media segment without the init segment');
+  predict('append error: the frames cannot be read without moov (which track? which codec? which clock?)');
+  {
+    const { video, ms, sb } = await open(pieces.mime);
+    try {
+      await append(sb, segs[0].bytes);
+      seen(`accepted?! buffered ${ranges(sb.buffered)}`);
+    } catch (e) {
+      await sleep(100);
+      seen(`${e.message} · MediaSource ${ms.readyState} · video.error ${video.error && video.error.code}: ${video.error && video.error.message}`);
+    }
+  }
+
+  // ------------------------------------------------------------------ 3
+  log('\n3. init, then the segments in REVERSE order (mode "segments", the default)');
+  predict('no error; each segment lands at its own tfdt, the hole in front closes, one range at the end');
+  {
+    const { video, ms, sb } = await open(pieces.mime);
+    await append(sb, init);
+    for (const s of [...segs].reverse()) {
+      await append(sb, s.bytes);
+      seen(`after ${s.file}: buffered ${ranges(sb.buffered)}`);
+    }
+    ms.endOfStream();
+    const r = await play(video, 10000);
+    seen(`playback: ${r.how} at ${r.at.toFixed(3)} s`);
+  }
+
+  // ------------------------------------------------------------------ 4
+  const gone = segs[2];
+  log(`\n4. one segment never arrives (${gone.file}, ${gone.start.toFixed(3)}–${(gone.start + gone.duration).toFixed(3)} s)`);
+  predict(`two buffered ranges; playback stalls at ~${gone.start.toFixed(3)} s and does not jump the hole`);
+  {
+    const { video, ms, sb } = await open(pieces.mime);
+    await append(sb, init);
+    for (const s of segs) if (s !== gone) await append(sb, s.bytes);
+    ms.endOfStream();
+    seen(`buffered ${ranges(sb.buffered)}`);
+    const r = await play(video, 10000);
+    seen(`playback: ${r.how} at ${r.at.toFixed(3)} s`);
+  }
+
+  // ------------------------------------------------------------------ 5
+  log('\n5. mode "sequence": tfdt ignored, segments placed one after the other as they come');
+  predict(`${segs[3].file} then ${segs[0].file}: seg 4 at 0 (setting mode "sequence" sets the group start`);
+  predict(`to where appended media ends: 0), seg 1 right after it at ${segs[3].duration.toFixed(3)} s`);
+  {
+    const { sb } = await open(pieces.mime);
+    sb.mode = 'sequence';
+    await append(sb, init);
+    for (const s of [segs[3], segs[0]]) {
+      await append(sb, s.bytes);
+      seen(`after ${s.file}: buffered ${ranges(sb.buffered)} · timestampOffset ${sb.timestampOffset.toFixed(3)}`);
+    }
+  }
+
+  // ------------------------------------------------------------------ 6
+  log('\n6. joining in the middle: init, then only the last three segments');
+  predict('buffered starts at seg 4\'s tfdt, not at 0; a player that seeks there plays — how a live viewer joins;');
+  predict('no endOfStream (live): at the last frame it stalls, waiting for the next segment');
+  {
+    const { video, sb } = await open(pieces.mime);
+    await append(sb, init);
+    for (const s of segs.slice(3)) await append(sb, s.bytes);
+    seen(`buffered ${ranges(sb.buffered)}`);
+    video.currentTime = segs[3].start;
+    const r = await play(video, 10000);
+    seen(`playback from ${segs[3].start.toFixed(3)} s: ${r.how} at ${r.at.toFixed(3)} s`);
+  }
+
+  // ------------------------------------------------------------------ 7
+  log('\n7. a codec string that does not match the file (High profile declared, file is Baseline)');
+  predict('it still plays: the string is the "can you play this?" question asked BEFORE fetching;');
+  predict('the decoder is then configured from avcC in init.mp4');
+  {
+    const { video, sb } = await open('video/mp4; codecs="avc1.640028"');
+    await append(sb, init);
+    for (const s of segs.slice(0, 2)) await append(sb, s.bytes);
+    const r = await play(video, 600);
+    seen(`buffered ${ranges(sb.buffered)} · playback at ${r.at.toFixed(3)} s · error ${video.error ? video.error.message : 'none'}`);
+  }
+
+  // ------------------------------------------------------------------ 8
+  log('\n8. codec strings (RFC 6381) — MediaSource.isTypeSupported');
+  predict('avc1.PPCCLL: profile, constraint flags, level in hex; a bare "avc1" or an unknown profile is refused');
+  for (const [type, what] of [
+    [pieces.mime, 'this recording: Constrained Baseline (42 C0), level 2.1 (15)'],
+    ['video/mp4; codecs="avc1.42E01E"', 'Constrained Baseline, level 3.0 — what record.html asks for'],
+    ['video/mp4; codecs="avc1.4D401F"', 'Main, level 3.1'],
+    ['video/mp4; codecs="avc1.640028"', 'High, level 4.0 — 1080p30'],
+    ['video/mp4; codecs="avc1"', 'no profile / level'],
+    ['video/mp4; codecs="avc1.FF0000"', 'profile 255: does not exist'],
+    ['video/mp4; codecs="hvc1.1.6.L93.B0"', 'H.265 Main, level 3.1'],
+    ['video/mp4; codecs="avc1.42C015, opus"', 'video + Opus audio in one MP4'],
+    ['video/mp4; codecs="avc1.42C015, mp4a.40.2"', 'video + AAC-LC audio'],
+  ]) seen(`${MediaSource.isTypeSupported(type) ? 'yes' : 'no '}  ${type.padEnd(48)} ${what}`);
+
+  log('\ndone', 'ok');
+})().catch((e) => log('EXCEPTION ' + e.stack, 'bad'))
+  .finally(async () => {
+    if (q.has('post')) await fetch(q.get('post'), { method: 'POST', body: out.textContent });
+  });
+</script>
