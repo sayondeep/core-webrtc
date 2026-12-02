@@ -1,0 +1,58 @@
+// init_segment.h — Step C1.8: write the CMAF header (the init segment).
+//
+// The same tree every fragmented MP4 starts with (C1.1, C1.3), about 700 bytes:
+//
+//   ftyp                      brands: iso6 + cmfc ("I follow the CMAF rules")
+//   moov
+//     mvhd                    movie header: timescale, next track id
+//     trak
+//       tkhd                  track id, picture size
+//       mdia
+//         mdhd                THE TRACK'S CLOCK: ticks per second for every tfdt and duration
+//         hdlr                "vide"
+//         minf
+//           vmhd, dinf/dref   fixed: "video", "the media is in this file"
+//           stbl
+//             stsd/avc1/avcC  THE CODEC: picture size; SPS and PPS
+//             stts stsc stsz stco    the classic tables, EMPTY: the frames come in fragments
+//     mvex
+//       trex                  "fragments follow", and their defaults
+//
+// Only three things in it are decisions: the clock (mdhd), the codec setup
+// (avc1 + avcC) and the defaults (trex). The rest is fixed structure.
+//
+// It is written ONCE per recording and never changes — unless the encoder's
+// SPS or PPS change (another resolution), which needs a new init segment.
+//
+// Where the values come from: SPS and PPS are the encoder's own NAL units,
+// copied as they are. Profile, constraint flags and level are bytes 1–3 of the
+// SPS. Width and height are INSIDE the SPS too, but packed in Exp-Golomb
+// codes; until the SPS parser exists (Track A, sync point S1) the caller
+// passes them.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "core/bytes.h"
+
+namespace wr::mp4 {
+
+struct VideoTrackConfig {
+  uint32_t track_id = 1;
+  // Ticks per second. 90000 is RTP's video clock: capture timestamps from the
+  // frame bus can be used as they are, and 30 fps (3000) and 25 fps (3600) are whole numbers.
+  uint32_t timescale = 90000;
+  uint16_t width = 0, height = 0;  // displayed picture, in pixels
+  Bytes sps, pps;                  // one NAL unit each, WITHOUT start code or length prefix
+};
+
+// The payload of an avcC box (AVCDecoderConfigurationRecord) for one SPS and
+// one PPS, with 4-byte NAL lengths. False for anything but real parameter sets.
+bool write_avc_config(const Bytes& sps, const Bytes& pps, Bytes& out, std::string* error = nullptr);
+
+// Appends ftyp + moov to `out`.
+bool write_init_segment(const VideoTrackConfig& config, Bytes& out, std::string* error = nullptr);
+
+}  // namespace wr::mp4

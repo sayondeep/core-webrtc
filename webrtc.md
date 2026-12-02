@@ -490,7 +490,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **C1.8** | Box writer + **init segment**: `ftyp` + `moov` (empty sample tables, `mvex`), width / height / profile taken from the SPS | 23000-19 §7.3 | `mp4_dump` of ours next to Chrome's; `cmaf_check` passes |
+| **C1.8** ✅ | Box writer + **init segment**: `ftyp` + `moov` (empty sample tables, `mvex`), width / height / profile taken from the SPS | 23000-19 §7.3 | `mp4_dump` of ours next to Chrome's; `cmaf_check` passes |
 | **C1.9** | **Media segment**: `styp` + `moof` + `mdat`; start codes → length prefixes; durations from capture times; keyframe flags; `tfdt` | 14496-12 §8.8, 14496-15 §5.3 | Init + segments in one file play in Chrome and QuickTime; a wrong data offset or missing `tfdt` breaks as predicted |
 | **C1.10** | **Segmenter and chunks**: cut at keyframes every `SegmentDuration`; `ChunkDuration` → several `moof` + `mdat` per segment; bytes handed out as they are produced, no whole-segment buffer | 23000-19 §7.3.3 | Own Media Source page plays segments one by one; chunk overhead measured against the spec's 144 bytes; memory per track stays flat |
 | **C1.11** | **HLS, writing**: media playlist for finished segments, then growing (`EVENT`) and closed (`ENDLIST`); multivariant playlist with `CODECS`, `RESOLUTION`, `BANDWIDTH` | RFC 8216 §4.3–4.4, §6.2 | Safari and the own player play our stream from `http_server`, while growing and after it is closed |
@@ -635,6 +635,15 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - Not done: no third-party player (dash.js, Safari) has been run against these streams yet — to do with the writer's output (C1.11, C1.12, C1.14). Not read: live manifests, `SegmentList`, `SegmentBase`.
 - 10 tests (XML, durations, templates, the fixed form in the public stream's shape, timelines with repeats, gaps, offsets and open ends, rejected manifests); 155 in the full suite on the Mac (`-Werror`, ASan + UBSan; manifests cut at 561 lengths without a crash) and on the P4.
 - **The reading phase (C1.1–C1.7) is complete.** Next: the writer, starting with the init segment (C1.8, needs S1 for the SPS).
+
+#### C1.8 — Box writer and init segment
+- The first product code of the line: `write_init_segment()` turns the encoder's SPS and PPS, the picture size and the clock into `ftyp` + `moov` — what the camera uploads first (`track.init`).
+- A box's size comes before its contents, so a writer leaves a placeholder and patches it when the box closes (`BoxWriter`; C++ scopes close the boxes, so the code is indented like the tree).
+- Of the 647 bytes for Chrome's 320×240 recording about 40 carry information: the clock (`mdhd` timescale, 4 bytes), width and height (`tkhd` as 16.16 fixed point, `avc1` as 16-bit), SPS and PPS copied into `avcC` with profile, constraint flags and level taken from SPS bytes 1–3. The rest is fixed structure: identity matrix, language `und`, `vmhd`, `dref`, the four empty tables, `trex`.
+- Brands `iso6` + `cmfc`: the first header we have seen that passes `cmaf_check`'s brand rule. Chrome's own header is 751 bytes: version-1 boxes (64-bit times) and three optional boxes (`pasp`, `btrt`, `colr`); the `avcC` is the same 40 bytes.
+- Proof, each stricter: our reader returns what went in · `cmaf_check` 0 failures · our header in front of **Chrome's fragments** reads back the same 180 frames (offsets moved by the 104 bytes the headers differ) · Chrome plays those segments against our init segment (`web/mse.html`, in order and reversed). Tool: `mp4_init`.
+- Decided against waiting for S1: width and height are parameters until Track A's SPS parser exists; High profile is refused with a message (its `avcC` needs chroma format and bit depths from inside the SPS). Baseline (the P4 encoder) and Main work. Default timescale 90000, to use capture timestamps as they are.
+- 5 tests; 160 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
 
 ---
 

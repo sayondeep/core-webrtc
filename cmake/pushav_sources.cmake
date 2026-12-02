@@ -24,6 +24,8 @@ set(WR_PUSHAV_SOURCES
   # C1.7 — DASH manifests (and the little XML they need)
   src/dash/xml.cpp
   src/dash/mpd.cpp
+  # C1.8 — writing: the init segment (box_writer.h is header-only)
+  src/mp4/init_segment.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -34,6 +36,7 @@ set(WR_PUSHAV_TEST_SOURCES
   tests/test_mp4_cmaf.cpp
   tests/test_hls.cpp
   tests/test_dash.cpp
+  tests/test_mp4_writer.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).
