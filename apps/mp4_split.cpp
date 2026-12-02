@@ -6,6 +6,8 @@
 //   init.mp4        everything before the first moof (ftyp + moov): the INIT SEGMENT
 //   seg_<n>.m4s     one moof + mdat each (n = the mfhd sequence number): MEDIA SEGMENTS
 //   pieces.json     codec string, and per segment its time, duration and first frame
+//   pieces.m3u8     the same list as an HLS media playlist            (C1.6)
+//   pieces.mpd      the same list as a DASH manifest, SegmentTimeline (C1.7)
 //
 // Nothing is rewritten: every piece is a byte range of the original file. That
 // is the point — a fragmented MP4 is ALREADY a row of independent pieces; HLS
@@ -16,6 +18,9 @@
 // that receives pieces one by one never sees a "whole file".
 //
 // pieces.json is a tiny made-up manifest for web/mse.html, not a standard.
+// The playlist and the manifest are the real formats, written here in the
+// simplest way that is correct for these pieces — a first look at what the
+// recorder writes (C1.11, C1.12). All three say the same thing.
 
 #include <cinttypes>
 #include <cstdio>
@@ -102,6 +107,10 @@ int main(int argc, char** argv) {
   std::printf("init.mp4      %6" PRIu64 " bytes  ftyp + moov: codec %s, %ux%u, timescale %" PRIu32 "\n", init_end,
               codec.c_str(), t.width, t.height, t.timescale);
 
+  // HLS: durations only. DASH: start (t) and duration (d) in the track's own ticks.
+  std::string m3u8, timeline;
+  double longest = 0, total_seconds = 0;
+  uint64_t total_bytes = 0, first_number = 0;
   std::string json = "{\n  \"mime\": \"video/mp4; codecs=\\\"" + codec + "\\\"\",\n  \"init\": \"init.mp4\",\n  \"segments\": [\n";
   for (size_t i = 0; i < segments.size(); i++) {
     // The video track's fragment that lives in this moof: its time and first frame.
@@ -125,6 +134,19 @@ int main(int argc, char** argv) {
     }
     std::printf("%-13s %6" PRIu64 " bytes  %3zu frames  %7.3f s + %.3f s  %s\n", name.c_str(), size, f->sample_count,
                 start, length, key ? "starts with a keyframe" : "starts with a P frame");
+    if (i == 0) first_number = f->sequence;
+    else if (f->sequence != first_number + i) {
+      std::fprintf(stderr, "sequence numbers are not consecutive: the $Number$ template would not fit\n");
+      return 1;
+    }
+    char line[200];
+    std::snprintf(line, sizeof line, "#EXTINF:%.6f,\n%s\n", length, name.c_str());
+    m3u8 += line;
+    std::snprintf(line, sizeof line, "      <S t=\"%" PRIu64 "\" d=\"%" PRIu64 "\"/>\n", f->decode_time, duration);
+    timeline += line;
+    if (length > longest) longest = length;
+    total_seconds = start + length - double(t.fragments[0].decode_time) / t.timescale;
+    total_bytes += size;
     char row[200];
     std::snprintf(row, sizeof row, "    {\"file\": \"%s\", \"start\": %.6f, \"duration\": %.6f, \"keyframe\": %s}%s\n",
                   name.c_str(), start, length, key ? "true" : "false", i + 1 < segments.size() ? "," : "");
@@ -136,5 +158,34 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::printf("pieces.json   the list web/mse.html reads (mime type with codec string, segment times)\n");
+
+  // The HLS media playlist: target duration = the longest segment, rounded up.
+  std::string playlist = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:" + std::to_string(uint64_t(longest + 0.999999)) +
+                         "\n#EXT-X-MEDIA-SEQUENCE:" + std::to_string(first_number) +
+                         "\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n" + m3u8 +
+                         "#EXT-X-ENDLIST\n";
+  // The DASH manifest: one Period, one AdaptationSet, one Representation, real times.
+  char head[700];
+  std::snprintf(head, sizeof head,
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\""
+                " mediaPresentationDuration=\"PT%.3fS\" minBufferTime=\"PT1S\">\n"
+                " <Period>\n"
+                "  <AdaptationSet mimeType=\"video/mp4\" contentType=\"video\" segmentAlignment=\"true\" startWithSAP=\"1\">\n"
+                "   <Representation id=\"video\" codecs=\"%s\" width=\"%u\" height=\"%u\" bandwidth=\"%.0f\">\n"
+                "    <SegmentTemplate timescale=\"%" PRIu32 "\" initialization=\"init.mp4\" media=\"seg_$Number$.m4s\""
+                " startNumber=\"%" PRIu64 "\" presentationTimeOffset=\"%" PRIu64 "\">\n"
+                "     <SegmentTimeline>\n",
+                total_seconds, codec.c_str(), t.width, t.height, double(total_bytes) * 8 / total_seconds, t.timescale,
+                first_number, t.fragments[0].decode_time);
+  std::string mpd = std::string(head) + timeline +
+                    "     </SegmentTimeline>\n    </SegmentTemplate>\n   </Representation>\n  </AdaptationSet>\n </Period>\n</MPD>\n";
+  if (!write_file(dir + "/pieces.m3u8", reinterpret_cast<const uint8_t*>(playlist.data()), playlist.size()) ||
+      !write_file(dir + "/pieces.mpd", reinterpret_cast<const uint8_t*>(mpd.data()), mpd.size())) {
+    std::fprintf(stderr, "cannot write the playlist or the manifest in %s\n", dir.c_str());
+    return 1;
+  }
+  std::printf("pieces.m3u8   the same list as an HLS media playlist\n");
+  std::printf("pieces.mpd    the same list as a DASH manifest with a SegmentTimeline\n");
   return 0;
 }

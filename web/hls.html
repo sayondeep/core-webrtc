@@ -20,6 +20,8 @@
       open "http://localhost:8000/web/hls.html"
 
   Options: ?url=<master or media playlist>   default: Apple's public fMP4 example
+                    our own pieces (mp4_split): ?url=/build-pushav/pieces/pieces.m3u8&codecs=avc1.42C015
+           &codecs=<s>    codec string for a media playlist opened directly (it has no CODECS)
            &max=<n>       stop after n segments per track
            &ahead=<s>     how many seconds to keep buffered ahead (default 12)
            &post=<url>    scripted runs: POST the log there when done
@@ -37,8 +39,8 @@
 
 <script>
 const q = new URLSearchParams(location.search);
-const masterUrl = q.get('url') ||
-  'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8';
+const masterUrl = new URL(q.get('url') ||
+  'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8', location.href).href;
 const maxSegments = Number(q.get('max') || Infinity);
 const ahead = Number(q.get('ahead') || 12);
 const video = document.getElementById('v');

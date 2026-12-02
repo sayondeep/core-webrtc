@@ -1,0 +1,204 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dash — a minimal DASH player</title>
+<!--
+  C1.7 — a DASH player in ~200 lines: manifest in, Media Source out.
+
+  The same job as web/hls.html, with one difference: the manifest does not
+  list the segments. It gives a RULE (SegmentTemplate), and the player
+  computes every URL and every time:
+
+    1. fetch the MPD (XML)             -> Period > AdaptationSet > Representation
+    2. per AdaptationSet (video, audio) pick a Representation the browser can decode
+    3. expand the template             -> init URL; segment URLs, start times, durations
+                                          (fixed duration, or the SegmentTimeline)
+    4. append init, then segments      -> the loop of web/mse.html (C1.4)
+
+  Open it over http, e.g. from the repository root:
+
+      python3 -m http.server 8000
+      open "http://localhost:8000/web/dash.html"                                     a public stream
+      open "http://localhost:8000/web/dash.html?url=/build-pushav/pieces/pieces.mpd"  our pieces (mp4_split)
+
+  Options: ?url=<manifest.mpd>   default: Akamai's public Big Buck Bunny stream
+           &max=<n>       stop after n segments per track
+           &ahead=<s>     how many seconds to keep buffered ahead (default 12)
+           &post=<url>    scripted runs: POST the log there when done
+-->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2em; max-width: 60em; }
+  video { width: 480px; background: #000; display: block; margin: 1em 0; }
+  #log { white-space: pre-wrap; font: 12px ui-monospace, monospace; }
+</style>
+<h3>A minimal DASH player: manifest → computed segments → Media Source</h3>
+<video id="v" controls muted></video>
+<div id="log"></div>
+
+<script>
+const q = new URLSearchParams(location.search);
+const mpdUrl = new URL(q.get('url') || 'https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd', location.href).href;
+const maxSegments = Number(q.get('max') || Infinity);
+const ahead = Number(q.get('ahead') || 12);
+const video = document.getElementById('v');
+const out = document.getElementById('log');
+const log = (s) => { out.textContent += s + '\n'; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------- the manifest
+// "PT634.566S", "PT1H2M3S" -> seconds
+function duration(text) {
+  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(text || '');
+  return m ? (m[1] || 0) * 86400 + (m[2] || 0) * 3600 + (m[3] || 0) * 60 + Number(m[4] || 0) : 0;
+}
+
+// SegmentTemplate may sit on Period, AdaptationSet or Representation; inner attributes win.
+function template(...levels) {
+  const t = {};
+  for (const level of levels) {
+    const e = [...level.children].find((c) => c.tagName === 'SegmentTemplate');
+    if (!e) continue;
+    for (const a of e.attributes) t[a.name] = a.value;
+    const timeline = [...e.children].find((c) => c.tagName === 'SegmentTimeline');
+    if (timeline) t.timeline = [...timeline.children].filter((c) => c.tagName === 'S')
+      .map((s) => ({ t: s.getAttribute('t'), d: Number(s.getAttribute('d')), r: Number(s.getAttribute('r') || 0) }));
+  }
+  return t;
+}
+
+// $RepresentationID$, $Number$, $Time$, $Bandwidth$, with an optional %05d width; $$ = $
+function expand(pattern, rep, number, time) {
+  return pattern.replace(/\$(\w*)(?:%0(\d+)d)?\$/g, (_, id, width) => {
+    const value = { '': '$', RepresentationID: rep.id, Number: number, Time: time, Bandwidth: rep.bandwidth }[id];
+    return String(value).padStart(Number(width || 0), '0');
+  });
+}
+
+// Every segment of a Representation: { url, start, duration } in seconds from the Period's start.
+function segments(rep, periodDuration) {
+  const t = rep.template, timescale = Number(t.timescale || 1), first = Number(t.startNumber || 1);
+  const pto = Number(t.presentationTimeOffset || 0), list = [];
+  const add = (number, time, ticks) =>
+    list.push({ url: expand(t.media, rep, number, time), start: (time - pto) / timescale, duration: ticks / timescale });
+  if (t.timeline) {                                  // the real durations
+    let time = 0, number = first;
+    t.timeline.forEach((s, k) => {
+      if (s.t !== null) time = Number(s.t);
+      let repeats = s.r;
+      if (repeats < 0) {                             // -1: up to the next entry, or the Period's end
+        const next = t.timeline[k + 1];
+        const until = next && next.t !== null ? Number(next.t) : periodDuration * timescale + pto;
+        repeats = Math.ceil((until - time) / s.d) - 1;
+      }
+      for (let n = 0; n <= repeats; n++) { add(number++, time, s.d); time += s.d; }
+    });
+  } else {                                           // one fixed duration: count from the Period's length
+    const d = Number(t.duration), count = Math.ceil(periodDuration * timescale / d - 1e-9);
+    for (let n = 0; n < count; n++) add(first + n, pto + n * d, d);
+  }
+  return list;
+}
+
+function parseMpd(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.querySelector('parsererror')) throw new Error('the manifest is not well-formed XML');
+  const mpd = doc.documentElement, period = mpd.querySelector('Period');
+  const total = duration(period.getAttribute('duration')) || duration(mpd.getAttribute('mediaPresentationDuration'));
+  const base = mpd.querySelector('BaseURL');
+  const sets = [...period.children].filter((c) => c.tagName === 'AdaptationSet').map((set) => ({
+    kind: set.getAttribute('contentType') || (set.getAttribute('mimeType') || '').split('/')[0],
+    representations: [...set.children].filter((c) => c.tagName === 'Representation').map((r) => ({
+      id: r.getAttribute('id'),
+      bandwidth: Number(r.getAttribute('bandwidth')),
+      size: r.getAttribute('width') ? `${r.getAttribute('width')}x${r.getAttribute('height')}` : '',
+      // mimeType + codecs = exactly the string addSourceBuffer wants
+      mime: `${r.getAttribute('mimeType') || set.getAttribute('mimeType')}; codecs="${r.getAttribute('codecs') || set.getAttribute('codecs')}"`,
+      template: template(period, set, r),
+    })),
+  }));
+  return { live: mpd.getAttribute('type') === 'dynamic', total, base: base ? base.textContent.trim() : '', sets };
+}
+
+// ---------------------------------------------------------------- fetching, Media Source
+async function bytes(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+function append(sb, data) {
+  return new Promise((resolve, reject) => {
+    sb.addEventListener('updateend', resolve, { once: true });
+    sb.addEventListener('error', () => reject(new Error('append error')), { once: true });
+    sb.appendBuffer(data);
+  });
+}
+const bufferedEnd = (sb) => (sb.buffered.length ? sb.buffered.end(sb.buffered.length - 1) : 0);
+
+async function main() {
+  // 1. the manifest
+  log(`manifest         ${mpdUrl}`);
+  const response = await fetch(mpdUrl);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const mpd = parseMpd(await response.text());
+  const base = new URL(mpd.base, mpdUrl).href;      // <BaseURL>, relative to the manifest
+  log(`                 ${mpd.live ? 'dynamic (LIVE)' : 'static (finished)'} · ${mpd.total.toFixed(3)} s · ${mpd.sets.length} AdaptationSets`);
+  if (mpd.live) throw new Error('a live manifest: this player reads finished ones only');
+
+  // 2. one Representation per AdaptationSet: the lowest bitrate the browser can decode
+  const tracks = [];
+  for (const set of mpd.sets) {
+    const playable = set.representations.filter((r) => MediaSource.isTypeSupported(r.mime)).sort((a, b) => a.bandwidth - b.bandwidth);
+    log(`${set.kind.padEnd(16)} ${set.representations.length} Representations, ${playable.length} playable here`);
+    if (!playable.length || !['video', 'audio'].includes(set.kind) || tracks.some((t) => t.kind === set.kind)) continue;
+    const rep = playable[0];
+    // 3. the template -> the segment list
+    const list = segments(rep, mpd.total);
+    const t = rep.template;
+    log(`  picked         ${rep.id} ${rep.size} · ${rep.bandwidth} bit/s · ${rep.mime}`);
+    log(`  template       ${t.media}`);
+    log(`  times          ${t.timeline ? `SegmentTimeline, ${t.timeline.length} <S> entries` : `fixed ${t.duration}/${t.timescale || 1} = ${(t.duration / (t.timescale || 1)).toFixed(4)} s`} -> ${list.length} segments computed`);
+    tracks.push({ kind: set.kind, rep, list, next: 0 });
+  }
+  if (!tracks.length) throw new Error('nothing this browser can play');
+
+  const ms = new MediaSource();
+  video.src = URL.createObjectURL(ms);
+  await new Promise((r) => ms.addEventListener('sourceopen', r, { once: true }));
+  for (const t of tracks) t.sb = ms.addSourceBuffer(t.rep.mime);          // all buffers before any append
+  for (const t of tracks) {
+    // The Period's time 0 is the media time presentationTimeOffset: shift by it.
+    const tpl = t.rep.template;
+    t.sb.timestampOffset = -Number(tpl.presentationTimeOffset || 0) / Number(tpl.timescale || 1);
+    const url = new URL(expand(tpl.initialization, t.rep, 0, 0), base).href;
+    const init = await bytes(url);
+    await append(t.sb, init);
+    log(`${t.kind} init       ${init.length} bytes  ${url}`);
+  }
+
+  // 4. segments, for the track that has less buffered; a few seconds ahead of the playback position
+  let started = false;
+  const count = (t) => Math.min(t.list.length, maxSegments);
+  for (;;) {
+    const open = tracks.filter((t) => t.next < count(t));
+    if (!open.length) break;
+    const t = open.sort((a, b) => bufferedEnd(a.sb) - bufferedEnd(b.sb))[0];
+    if (bufferedEnd(t.sb) - video.currentTime > ahead) { await sleep(250); continue; }
+    const s = t.list[t.next++];
+    const data = await bytes(new URL(s.url, base).href);
+    await append(t.sb, data);
+    log(`${t.kind} #${String(t.next).padEnd(3)}       ${String(data.length).padStart(7)} bytes · computed ${s.start.toFixed(3)}–${(s.start + s.duration).toFixed(3)} s · buffered to ${bufferedEnd(t.sb).toFixed(3)} s · ${s.url}`);
+    if (!started && tracks.every((x) => x.next > 0)) {
+      started = true;
+      video.play().catch((e) => log('press play: ' + e.message));
+    }
+  }
+  ms.endOfStream();
+  log(`all appended     duration ${video.duration.toFixed(3)} s · picture ${video.videoWidth}x${video.videoHeight}`);
+
+  if (q.has('post')) {
+    await sleep(4000);
+    log(`after 4 s        position ${video.currentTime.toFixed(2)} s · paused ${video.paused} · ended ${video.ended} · error ${video.error ? video.error.message : 'none'}`);
+  }
+}
+main().catch((e) => log('ERROR ' + e.message))
+  .finally(async () => { if (q.has('post')) await fetch(q.get('post'), { method: 'POST', body: out.textContent }); });
+</script>

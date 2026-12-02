@@ -21,6 +21,9 @@ set(WR_PUSHAV_SOURCES
   src/mp4/cmaf.cpp
   # C1.6 — HLS playlists
   src/hls/playlist.cpp
+  # C1.7 — DASH manifests (and the little XML they need)
+  src/dash/xml.cpp
+  src/dash/mpd.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -30,6 +33,7 @@ set(WR_PUSHAV_TEST_SOURCES
   tests/test_mp4_fragments.cpp
   tests/test_mp4_cmaf.cpp
   tests/test_hls.cpp
+  tests/test_dash.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

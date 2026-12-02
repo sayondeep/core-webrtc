@@ -34,3 +34,5 @@ add_executable(cmaf_check apps/cmaf_check.cpp)    # C1.5
 target_link_libraries(cmaf_check wr_pushav)
 add_executable(hls_dump apps/hls_dump.cpp)        # C1.6
 target_link_libraries(hls_dump wr_pushav)
+add_executable(dash_dump apps/dash_dump.cpp)      # C1.7
+target_link_libraries(dash_dump wr_pushav)

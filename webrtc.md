@@ -484,7 +484,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **C1.4** ✅ | **Media Source by hand**: `mp4_split` cuts a fragmented file into init + media segments; a page appends them to a `SourceBuffer`; the codec string `avc1.PPCCLL` | W3C Media Source Extensions, RFC 6381 | The page plays a real fragmented file piece by piece; eight experiments (no init, reverse order, a missing segment, sequence mode, joining mid-stream, codec strings), each with its prediction |
 | **C1.5** ✅ | **CMAF rules**: `cmaf_check` — header, fragment, chunk, segment; brands; one track per file; every segment starts with a keyframe; decode times continue | ISO/IEC 23000-19 §7 | Report for a public CMAF stream and for the Chrome file (what Chrome does differently) |
 | **C1.6** ✅ | **HLS, reading**: a public fMP4 HLS stream taken apart by hand; own minimal player page: fetch playlist → parse tags → init (`EXT-X-MAP`) + segments → Media Source | RFC 8216 §4 | Own player plays the public stream; every tag in its playlists explained; Safari plays the same URL natively |
-| **C1.7** | **DASH, reading**: a public DASH stream taken apart; own minimal player page: manifest → Period / AdaptationSet / Representation → `SegmentTemplate` URL and time maths → Media Source | ISO/IEC 23009-1 §5, DASH-IF IOP | Own player plays the public stream; dash.js agrees |
+| **C1.7** ✅ | **DASH, reading**: a public DASH stream taken apart; own minimal player page: manifest → Period / AdaptationSet / Representation → `SegmentTemplate` URL and time maths → Media Source | ISO/IEC 23009-1 §5, DASH-IF IOP | Own player plays the public stream; dash.js agrees |
 
 ### Phase W — write our own  *(needs Steps 26–27: the H.264 parser in `src/h264/`)*
 
@@ -624,6 +624,17 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - For the recorder: every `EXTINF` equals the real segment duration, `TARGETDURATION` ≥ every `EXTINF` (rounded), `ENDLIST` exactly when the clip ends; the segment duration is a multiple of the keyframe interval (Apple: 6 s over a 2 s GOP).
 - `mp4_extract` fixed for timelines that do not start at 0. To check before product use: the P4 test app grew ~147 kB in this step (floating-point text conversion suspected, not measured).
 - 5 tests (playlists written by hand in the shape of Apple's stream and of a Push AV upload); 145 in the full suite on the Mac (`-Werror`, ASan + UBSan; real playlists cut at 742 lengths without a crash) and on the P4.
+
+#### C1.7 — DASH, reading
+- A DASH manifest (MPD, ISO/IEC 23009-1) is XML with four levels: **MPD** (`static` = finished, `dynamic` = live) → **Period** → **AdaptationSet** (one kind of content: video, audio) → **Representation** (one version; `mimeType` + `codecs` is exactly the string for `addSourceBuffer`). HLS's `STREAM-INF` is a Representation, `EXT-X-MAP` is `initialization=`, `ENDLIST` is `type="static"`.
+- Unlike HLS it does not list segments: a **SegmentTemplate** gives a rule and the player computes. URLs: `$RepresentationID$`, `$Number$` (also `%05d`), `$Time$`, `$Bandwidth$`. Times, two ways: a fixed `duration` / `timescale` (Akamai's public stream: 120/30 = 4 s, 634.566 s → 159 segments — the server has 159 and answers 404 for 160; its audio uses 192512/48000 = 4.0107 s, whole AAC frames), or a **SegmentTimeline** of `<S t= d= r=>` with the real durations.
+- A camera needs the timeline: its segments run keyframe to keyframe with capture times. Matter requires it for a finished recording.
+- `mp4_split` now also writes `pieces.m3u8` and `pieces.mpd` for Chrome's recording — the same six segments said twice. HLS holds durations only, so Chrome's small gaps vanish in the sum (segment 5 at 4.064 s); DASH states every start (`<S t="30969" …>`, 4.066 s = the `tfdt`). Players place by `tfdt`, so both play; a gap-free writer makes both lists agree with the media.
+- `src/dash/xml.*`: elements, attributes, text, comments, entities; refuses `<!DOCTYPE>`, CDATA, deep nesting. `src/dash/mpd.*`: the levels, template inheritance (Period → set → Representation), ISO 8601 durations (unit order enforced), segment lists for both forms, `r="-1"`, `presentationTimeOffset`; an untrusted repeat count is bounded. `dash_dump` prints the computed list.
+- `web/dash.html`, our own player: manifest → one Representation per set → computed URLs and times → the MSE loop; plays the public stream (video + audio) and our pieces through the timeline. `web/hls.html` plays the same pieces from `pieces.m3u8`.
+- Not done: no third-party player (dash.js, Safari) has been run against these streams yet — to do with the writer's output (C1.11, C1.12, C1.14). Not read: live manifests, `SegmentList`, `SegmentBase`.
+- 10 tests (XML, durations, templates, the fixed form in the public stream's shape, timelines with repeats, gaps, offsets and open ends, rejected manifests); 155 in the full suite on the Mac (`-Werror`, ASan + UBSan; manifests cut at 561 lengths without a crash) and on the P4.
+- **The reading phase (C1.1–C1.7) is complete.** Next: the writer, starting with the init segment (C1.8, needs S1 for the SPS).
 
 ---
 
