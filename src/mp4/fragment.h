@@ -94,6 +94,13 @@ struct Fragment {
   uint64_t expected_time = 0; // where the previous fragment of this track ended
   size_t first_sample = 0;    // index into Track::samples
   size_t sample_count = 0;
+
+  // How the fragment is built — what the CMAF check looks at (C1.5).
+  uint64_t moof_size = 0;
+  uint32_t tracks_in_moof = 0;      // traf boxes in this moof
+  uint32_t tfhd_flags = 0;
+  uint32_t runs = 0;                // trun boxes in this traf
+  bool data_offset_in_every_run = true;
 };
 
 // Adds the frames of every moof in the file to `tracks` (already read from moov,

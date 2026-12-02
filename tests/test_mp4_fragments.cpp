@@ -8,89 +8,12 @@
 #include "mp4/box.h"
 #include "mp4/fragment.h"
 #include "mp4/sample_table.h"
+#include "mp4_build.h"
 #include "test.h"
 #include "test_data.h"
 
 using namespace wr;
 using namespace wr::mp4;
-
-// ---------------------------------------------------------------------------
-// Building boxes by hand.
-// ---------------------------------------------------------------------------
-static Bytes box(const char (&type)[5], const Bytes& payload) {
-  ByteWriter w;
-  w.u32(uint32_t(8 + payload.size()));
-  w.u32(fourcc(type));
-  w.bytes(payload.data(), payload.size());
-  return w.buffer();
-}
-static Bytes full_box(const char (&type)[5], uint8_t version, uint32_t flags, const Bytes& payload) {
-  ByteWriter w;
-  w.u32(uint32_t(version) << 24 | flags);
-  w.bytes(payload.data(), payload.size());
-  return box(type, w.buffer());
-}
-static Bytes cat(std::initializer_list<Bytes> parts) {
-  Bytes out;
-  for (const Bytes& p : parts) out.insert(out.end(), p.begin(), p.end());
-  return out;
-}
-static Bytes u32s(std::initializer_list<uint32_t> values) {
-  ByteWriter w;
-  for (uint32_t v : values) w.u32(v);
-  return w.buffer();
-}
-
-constexpr uint32_t kPFrame = 0x01010000;  // depends on others, not a keyframe
-constexpr uint32_t kIFrame = 0x02000000;  // depends on nothing, a keyframe
-
-// The init part: one video track (id 1, 1000 ticks/s) with EMPTY tables, and
-// trex defaults "40 ticks, size 0, a P frame" — which fragments may override.
-static Bytes init(bool with_trex = true) {
-  Bytes tkhd = full_box("tkhd", 0, 0, u32s({0, 0, 1, 0, 0}));
-  Bytes mdhd = full_box("mdhd", 0, 0, u32s({0, 0, 1000, 0, 0}));
-  Bytes hdlr = full_box("hdlr", 0, 0, cat({u32s({0, fourcc("vide"), 0, 0, 0}), Bytes{0}}));
-  Bytes stbl = box("stbl", full_box("stsz", 0, 0, u32s({0, 0})));
-  Bytes trak = box("trak", cat({tkhd, box("mdia", cat({mdhd, hdlr, box("minf", stbl)}))}));
-  //                                          track  description  duration  size  flags
-  Bytes mvex = box("mvex", full_box("trex", 0, 0, u32s({1, 1, 40, 0, kPFrame})));
-  return box("moov", with_trex ? cat({trak, mvex}) : trak);
-}
-
-// One moof + mdat. The trun's data offset is filled in to point at the first
-// byte of the mdat payload (counted from the moof, as default-base-is-moof says).
-struct Frag {
-  uint32_t sequence = 1;
-  uint32_t track = 1;
-  uint32_t tfhd_flags = kTfhdDefaultBaseIsMoof;
-  Bytes tfhd_fields;               // the optional fields after the track id
-  bool tfdt = true;
-  uint64_t start = 0;              // tfdt value
-  uint8_t trun_version = 0;
-  uint32_t trun_flags = kTrunDataOffset;
-  uint32_t count = 0;
-  Bytes first_flags;               // with kTrunFirstSampleFlags
-  Bytes rows;
-  Bytes media;                     // mdat payload
-  int32_t shift = 0;               // added to the data offset, to break it
-
-  Bytes moof(uint32_t data_offset) const {
-    Bytes trun = u32s({count});
-    if (trun_flags & kTrunDataOffset) trun = cat({trun, u32s({data_offset})});
-    trun = cat({trun, first_flags, rows});
-    ByteWriter t;
-    t.u32(uint32_t(start >> 32));
-    t.u32(uint32_t(start));
-    Bytes traf = box("traf", cat({full_box("tfhd", 0, tfhd_flags, cat({u32s({track}), tfhd_fields})),
-                                  tfdt ? full_box("tfdt", 1, 0, t.buffer()) : Bytes{},
-                                  full_box("trun", trun_version, trun_flags, trun)}));
-    return box("moof", cat({full_box("mfhd", 0, 0, u32s({sequence})), traf}));
-  }
-  Bytes build() const {
-    size_t moof_size = moof(0).size();
-    return cat({moof(uint32_t(int64_t(moof_size) + 8 + shift)), box("mdat", media)});
-  }
-};
 
 static std::optional<std::vector<Track>> read(const Bytes& file, std::string* error = nullptr) {
   return read_tracks(file.data(), file.size(), error);

@@ -51,6 +51,7 @@ struct RawTraf {
 };
 struct RawMoof {
   uint64_t offset = 0;
+  uint64_t size = 0;
   Ref mfhd;
   std::vector<RawTraf> trafs;
 };
@@ -88,6 +89,7 @@ bool read_fragments(const uint8_t* file, size_t size, std::vector<Track>& tracks
           if (b.type == fourcc("moof")) {
             moofs.emplace_back();
             moofs.back().offset = b.offset;
+            moofs.back().size = b.size;
           } else if (b.type == fourcc("mdat")) {
             uint64_t begin = uint64_t(b.payload - file);
             mdats.push_back({begin, begin + b.payload_size});
@@ -183,6 +185,10 @@ bool read_fragments(const uint8_t* file, size_t size, std::vector<Track>& tracks
       frag.moof_offset = moof.offset;
       frag.first_sample = t.samples.size();
       frag.expected_time = next_time[k];
+      frag.moof_size = moof.size;
+      frag.tracks_in_moof = uint32_t(moof.trafs.size());
+      frag.tfhd_flags = f;
+      frag.runs = uint32_t(traf.truns.size());
 
       // ---------------------------------------------------------------- tfdt
       // v0: u32, v1: u64 decode time. Without it the fragment continues the timeline.
@@ -205,6 +211,8 @@ bool read_fragments(const uint8_t* file, size_t size, std::vector<Track>& tracks
           int64_t at = int64_t(base) + int32_t(r.u32());  // signed: data may lie before the base
           if (at < 0) return fail(error, where + "trun data offset points before the file");
           data = uint64_t(at);
+        } else {
+          frag.data_offset_in_every_run = false;
         }
         bool has_first = (tf & kTrunFirstSampleFlags) != 0;
         uint32_t first_flags = has_first ? r.u32() : 0;
@@ -214,7 +222,7 @@ bool read_fragments(const uint8_t* file, size_t size, std::vector<Track>& tracks
           return fail(error, where + "trun rows do not match its count of " + std::to_string(count));
         // Rows bound the count — unless there are no rows: then every frame has the
         // default size, and they must all fit in the file before we make room for them.
-        if (row == 0 && (d.size == 0 || uint64_t(count) * d.size > size))
+        if (row == 0 && count > 0 && (d.size == 0 || uint64_t(count) * d.size > size))
           return fail(error, where + "trun: " + std::to_string(count) + " frames of the default size do not fit in the file");
 
         for (uint32_t i = 0; i < count; i++) {

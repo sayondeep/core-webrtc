@@ -17,6 +17,8 @@ set(WR_PUSHAV_SOURCES
   src/mp4/sample_table.cpp
   # C1.3 — fragments (moof, traf, tfhd, tfdt, trun)
   src/mp4/fragment.cpp
+  # C1.5 — the CMAF rules
+  src/mp4/cmaf.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -24,6 +26,7 @@ set(WR_PUSHAV_TEST_SOURCES
   tests/test_mp4.cpp
   tests/test_mp4_tables.cpp
   tests/test_mp4_fragments.cpp
+  tests/test_mp4_cmaf.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).
@@ -31,4 +34,6 @@ set(WR_PUSHAV_TEST_DATA
   chrome_fragmented.mp4
   classic_small.mp4
   chrome_6_fragments.mp4
+  dash_bbb_init.mp4
+  dash_bbb_seg_1.m4s
 )
