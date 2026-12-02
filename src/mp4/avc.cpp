@@ -83,4 +83,52 @@ bool append_annex_b(const AvcConfig& c, const uint8_t* sample, size_t size, bool
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Annex B -> length-prefixed (Step C1.9)
+// ---------------------------------------------------------------------------
+std::vector<Nal> split_annex_b(const uint8_t* data, size_t size) {
+  std::vector<Nal> out;
+  size_t i = 0;
+  size_t start = size;  // first byte of the unit being read; `size` = none yet
+  auto close = [&](size_t end) {
+    if (start >= end) return;
+    // A NAL unit never ends in a zero byte (its last byte holds the stop bit),
+    // so zeros here are padding or the extra zero of a 4-byte start code.
+    while (end > start && data[end - 1] == 0) end--;
+    if (end > start) out.push_back({data + start, end - start});
+  };
+  while (i + 3 <= size) {
+    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+      close(i);
+      start = i + 3;
+      i += 3;
+    } else {
+      i++;
+    }
+  }
+  close(size);
+  return out;
+}
+
+bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found) {
+  std::vector<Nal> nals = split_annex_b(data, size);
+  if (nals.empty()) return false;
+  for (const Nal& n : nals) {
+    uint8_t type = n.type();
+    if (found) {
+      if (type == 5) found->keyframe = true;
+      if (type == 1 || type == 5) found->picture = true;
+      if (type == 7) found->sps.assign(n.data, n.data + n.size);
+      if (type == 8) found->pps.assign(n.data, n.data + n.size);
+    }
+    if (type == 7 || type == 8) continue;  // parameter sets: avcC only
+    sample.push_back(uint8_t(n.size >> 24));
+    sample.push_back(uint8_t(n.size >> 16));
+    sample.push_back(uint8_t(n.size >> 8));
+    sample.push_back(uint8_t(n.size));
+    sample.insert(sample.end(), n.data, n.data + n.size);
+  }
+  return true;
+}
+
 }  // namespace wr::mp4

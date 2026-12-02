@@ -202,3 +202,231 @@ TEST(mp4_our_init_segment_fits_chromes_fragments) {
   CHECK(report->find("brand")->verdict == Verdict::pass);
   CHECK(report->find("continuous")->verdict == Verdict::fail);
 }
+
+// ---------------------------------------------------------------------------
+// Step C1.9 — from the encoder's frames to moof + mdat
+// ---------------------------------------------------------------------------
+#include "mp4/fragment_writer.h"
+
+TEST(mp4_annex_b_is_cut_at_start_codes) {
+  // junk, then: 4-byte start code + SPS, 3-byte start code + PPS, 4-byte + IDR, padding zeros
+  Bytes stream = from_hex("ff 00000001 6742c01e  000001 68ce3c80  00000001 65b80004 0000");
+  auto nals = split_annex_b(stream.data(), stream.size());
+  CHECK_EQ(nals.size(), size_t(3));
+  if (nals.size() != 3) return;
+  CHECK_EQ(int(nals[0].type()), 7);
+  CHECK_EQ(to_hex(nals[0].data, nals[0].size), "6742c01e");
+  CHECK_EQ(to_hex(nals[1].data, nals[1].size), "68ce3c80");  // the 00 before the next 00 00 01 is not its last byte
+  CHECK_EQ(to_hex(nals[2].data, nals[2].size), "65b80004");  // trailing zeros are padding
+  CHECK(split_annex_b(stream.data(), 3).empty());            // no start code yet
+  CHECK(split_annex_b(nullptr, 0).empty());
+}
+
+TEST(mp4_frame_from_the_encoder_becomes_a_sample) {
+  // A keyframe as an encoder sends it: SPS, PPS, SEI, IDR — with start codes.
+  Bytes frame = from_hex("00000001 6742c01e d9  00000001 68ce3c80  00000001 0605ff  00000001 65b80004");
+  Bytes sample;
+  FrameNals found;
+  CHECK(annex_b_to_sample(frame.data(), frame.size(), sample, &found));
+  CHECK_EQ(to_hex(sample.data(), sample.size()),
+           "00000003" "0605ff"       // SEI behind its length
+           "00000004" "65b80004");   // IDR behind its length — and no SPS, no PPS
+  CHECK(found.keyframe && found.picture);
+  CHECK_EQ(to_hex(found.sps.data(), found.sps.size()), "6742c01ed9");  // handed back for the init segment
+  CHECK_EQ(to_hex(found.pps.data(), found.pps.size()), "68ce3c80");
+
+  // There and back: with avcC built from what was found, mp4_extract's direction gives the frame again.
+  Bytes avcc, annex_b;
+  CHECK(write_avc_config(found.sps, found.pps, avcc));
+  auto config = read_avc_config(avcc.data(), avcc.size());
+  CHECK(config && append_annex_b(*config, sample.data(), sample.size(), true, annex_b));
+  CHECK(annex_b == frame);
+
+  Bytes p = from_hex("00000001 41e10204"), out;
+  FrameNals plain;
+  CHECK(annex_b_to_sample(p.data(), p.size(), out, &plain));
+  CHECK(!plain.keyframe && plain.picture && plain.sps.empty());
+  CHECK(!annex_b_to_sample(p.data(), 2, out));  // nothing in it
+}
+
+// What the reader says about a file made of our init segment and `media`.
+static std::optional<Track> read_ours(const Bytes& media, Bytes* file = nullptr) {
+  Bytes all;
+  if (!write_init_segment(test_config(), all)) return std::nullopt;
+  all.insert(all.end(), media.begin(), media.end());
+  if (file) *file = all;
+  std::string error;
+  auto tracks = read_tracks(all.data(), all.size(), &error);
+  if (!tracks || tracks->size() != 1) {
+    std::printf("      read_tracks: %s\n", error.c_str());
+    return std::nullopt;
+  }
+  return (*tracks)[0];
+}
+// The flags of the first trun in `media`.
+static uint32_t trun_flags(const Bytes& media) {
+  uint32_t flags = 0xffffffff;
+  walk(media.data(), media.size(), [&](const Box& b) {
+    if (b.type == fourcc("trun") && flags == 0xffffffff) flags = b.flags;
+  });
+  return flags;
+}
+
+TEST(mp4_fragment_writer_writes_what_chrome_writes) {
+  // A keyframe and three P frames with capture times that are not evenly spaced.
+  FragmentWriter w(1);
+  const Bytes frames[] = {from_hex("00000002 65aa"), from_hex("00000001 41"), from_hex("00000003 41bbcc"), from_hex("00000001 41")};
+  const uint64_t times[] = {9000, 12010, 14990, 18000};
+  for (size_t i = 0; i < 4; i++) CHECK(w.add(frames[i].data(), frames[i].size(), times[i], i == 0));
+  CHECK_EQ(w.frames(), size_t(4));
+  Bytes media;
+  std::string error;
+  CHECK(w.finish(7, 21000, media, &error));  // the next fragment's first frame is at 21000
+  CHECK_EQ(error, "");
+  CHECK(w.empty());  // ready for the next fragment
+
+  Bytes file;
+  auto t = read_ours(media, &file);
+  CHECK(t.has_value());
+  if (!t) return;
+  CHECK_EQ(t->fragments.size(), size_t(1));
+  CHECK_EQ(t->samples.size(), size_t(4));
+  if (t->fragments.size() != 1 || t->samples.size() != 4) return;
+  const Fragment& f = t->fragments[0];
+  CHECK_EQ(f.sequence, 7u);
+  CHECK(f.has_tfdt);
+  CHECK_EQ(f.decode_time, uint64_t(9000));  // tfdt = the first frame's time
+  // The same choices as Chrome's fragment (C1.3): tfhd 0x020020, trun 0x305.
+  CHECK_EQ(f.tfhd_flags, kTfhdDefaultBaseIsMoof | kTfhdDefaultFlags);
+  CHECK_EQ(trun_flags(media), kTrunDataOffset | kTrunFirstSampleFlags | kTrunDuration | kTrunSize);
+
+  const uint32_t durations[] = {3010, 2980, 3010, 3000};  // each frame lasts until the next; the last until 21000
+  std::string keys;
+  for (size_t i = 0; i < 4; i++) {
+    const Sample& s = t->samples[i];
+    CHECK_EQ(s.decode_time, times[i]);
+    CHECK_EQ(s.duration, durations[i]);
+    CHECK_EQ(s.size, uint32_t(frames[i].size()));
+    CHECK(Bytes(file.begin() + long(s.offset), file.begin() + long(s.offset + s.size)) == frames[i]);  // the data offset is right
+    keys += s.keyframe ? "K" : ".";
+  }
+  CHECK_EQ(keys, "K...");
+}
+
+TEST(mp4_fragment_writer_uses_defaults_where_frames_agree) {
+  const Bytes frame = from_hex("00000001 41");
+  auto build = [&](std::initializer_list<bool> keyframes, uint64_t step, Bytes& media) {
+    FragmentWriter w(1);
+    uint64_t time = 0;
+    for (bool key : keyframes) {
+      w.add(frame.data(), frame.size(), time, key);
+      time += step;
+    }
+    return w.finish(1, time, media);
+  };
+
+  // All frames last 3000 ticks: the duration becomes ONE default in tfhd, the column disappears.
+  Bytes even;
+  CHECK(build({true, false, false, false}, 3000, even));
+  auto t = read_ours(even);
+  CHECK(t && t->fragments[0].tfhd_flags == (kTfhdDefaultBaseIsMoof | kTfhdDefaultDuration | kTfhdDefaultFlags));
+  CHECK_EQ(trun_flags(even), kTrunDataOffset | kTrunFirstSampleFlags | kTrunSize);
+  if (t) CHECK(t->samples.size() == 4 && t->samples[3].duration == 3000 && t->samples[3].decode_time == 9000);
+
+  // No keyframe at all — a later chunk of a fragment: every frame takes the default "P frame".
+  Bytes chunk;
+  CHECK(build({false, false, false}, 3000, chunk));
+  CHECK_EQ(trun_flags(chunk), kTrunDataOffset | kTrunSize);
+  t = read_ours(chunk);
+  if (t) CHECK(!t->samples[0].keyframe && !t->samples[2].keyframe);
+
+  // A keyframe in the middle: a default cannot say that, so the flags get their own column.
+  Bytes mixed;
+  CHECK(build({true, false, true, false}, 3000, mixed));
+  CHECK_EQ(trun_flags(mixed), kTrunDataOffset | kTrunSize | kTrunFlags);
+  t = read_ours(mixed);
+  std::string keys;
+  if (t)
+    for (const Sample& s : t->samples) keys += s.keyframe ? "K" : ".";
+  CHECK_EQ(keys, "K.K.");
+  CHECK(even.size() < mixed.size());  // 4 bytes per frame saved by the default
+}
+
+TEST(mp4_fragment_writer_rejects_times_that_do_not_advance) {
+  const Bytes frame = from_hex("00000001 41");
+  FragmentWriter w(1);
+  Bytes out;
+  std::string error;
+  CHECK(!w.finish(1, 100, out, &error));
+  CHECK_EQ(error, "a fragment needs at least one frame");
+  CHECK(w.add(frame.data(), frame.size(), 3000, true));
+  CHECK(!w.add(frame.data(), frame.size(), 3000, false, &error));  // the same time twice
+  CHECK(error.find("does not come after 3000") != std::string::npos);
+  CHECK(!w.add(frame.data(), 0, 6000, false, &error));
+  CHECK(!w.finish(1, 3000, out, &error));  // the fragment would end where its last frame starts
+  CHECK(error.find("end time 3000") != std::string::npos);
+  CHECK(out.empty());
+  CHECK(w.finish(1, 6000, out));
+}
+
+// Chrome's frames and Chrome's capture times, with every box written by us.
+// Chrome's own file breaks the CMAF timeline rule at all 5 joins (C1.5); ours cannot.
+TEST(mp4_chromes_recording_rewritten_by_us_is_a_cmaf_track) {
+  std::string file = test_data("chrome_6_fragments.mp4");
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(file.data());
+  auto original = read_tracks(data, file.size());
+  CHECK(original && original->size() == 1);
+  if (!original || original->size() != 1) return;
+  const Track& o = (*original)[0];
+
+  VideoTrackConfig c;
+  c.timescale = o.timescale;
+  c.width = o.width;
+  c.height = o.height;
+  c.sps = o.avc->sps[0];
+  c.pps = o.avc->pps[0];
+  Bytes ours;
+  std::string error;
+  CHECK(write_init_segment(c, ours, &error));
+
+  FragmentWriter w(c.track_id);
+  uint32_t sequence = 0;
+  for (size_t i = 0; i < o.samples.size(); i++) {
+    const Sample& s = o.samples[i];
+    // Through the encoder's format and back, as the recorder will get it: Annex B in, sample out.
+    Bytes annex_b, sample;
+    FrameNals found;
+    CHECK(append_annex_b(*o.avc, data + s.offset, s.size, s.keyframe, annex_b));
+    CHECK(annex_b_to_sample(annex_b.data(), annex_b.size(), sample, &found));
+    if (found.keyframe != s.keyframe) CHECK(false);
+    if (found.keyframe && !w.empty()) CHECK(w.finish(++sequence, s.decode_time, ours, &error));  // a keyframe starts a fragment
+    CHECK(w.add(sample.data(), sample.size(), s.decode_time, found.keyframe, &error));
+  }
+  CHECK(w.finish(++sequence, o.samples.back().decode_time + o.samples.back().duration, ours, &error));
+  CHECK_EQ(error, "");
+  CHECK_EQ(sequence, 6u);
+
+  auto tracks = read_tracks(ours.data(), ours.size(), &error);
+  CHECK_EQ(error, "");
+  CHECK(tracks && tracks->size() == 1 && (*tracks)[0].samples.size() == o.samples.size());
+  if (!tracks || tracks->size() != 1 || (*tracks)[0].samples.size() != o.samples.size()) return;
+  const Track& t = (*tracks)[0];
+  bool same = true;
+  for (size_t i = 0; i < t.samples.size(); i++) {
+    const Sample& a = t.samples[i];
+    const Sample& b = o.samples[i];
+    // The same frame bytes, at the same capture time, with the same keyframe mark.
+    if (a.size != b.size || a.decode_time != b.decode_time || a.keyframe != b.keyframe ||
+        !std::equal(ours.begin() + long(a.offset), ours.begin() + long(a.offset + a.size), data + b.offset))
+      same = false;
+  }
+  CHECK(same);
+
+  auto report = check_cmaf(ours.data(), ours.size(), &error);
+  CHECK(report.has_value());
+  if (!report) return;
+  CHECK_EQ(report->failures(), size_t(0));  // Chrome's file: 2
+  CHECK_EQ(report->fragments, size_t(6));
+  CHECK(report->find("continuous")->detail == "all 5");
+  CHECK(ours.size() < file.size());  // and it is smaller
+}

@@ -26,6 +26,8 @@ set(WR_PUSHAV_SOURCES
   src/dash/mpd.cpp
   # C1.8 — writing: the init segment (box_writer.h is header-only)
   src/mp4/init_segment.cpp
+  # C1.9 — writing: moof + mdat
+  src/mp4/fragment_writer.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).

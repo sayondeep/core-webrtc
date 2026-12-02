@@ -69,4 +69,34 @@ std::string codec_string(const AvcConfig& config);
 bool append_annex_b(const AvcConfig& config, const uint8_t* sample, size_t size, bool parameter_sets, Bytes& out,
                     std::vector<uint8_t>* nal_types = nullptr);
 
+// ---------------------------------------------------------------------------
+// The other direction (Step C1.9): from the encoder to an mdat.
+// ---------------------------------------------------------------------------
+
+// One NAL unit inside an Annex-B buffer (no start code; points into the buffer).
+struct Nal {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  uint8_t type() const { return data[0] & 0x1f; }
+};
+
+// Cut an Annex-B buffer at its start codes (00 00 01, or 00 00 00 01).
+// Finding the boundaries needs no knowledge of what is inside the units — that
+// is Track A's Step 27. Zero bytes after a unit belong to the next start code.
+std::vector<Nal> split_annex_b(const uint8_t* data, size_t size);
+
+// What one frame from the encoder contained.
+struct FrameNals {
+  bool keyframe = false;  // an IDR slice (type 5) is in it
+  bool picture = false;   // a slice (type 1 or 5) is in it: without one it is not a frame
+  Bytes sps, pps;         // filled when the frame carries them (encoders send them with keyframes)
+};
+
+// One frame from the encoder (Annex B) -> one MP4 sample: a 4-byte length
+// before every NAL unit. SPS and PPS are NOT copied into the sample — in an
+// 'avc1' track they live in avcC only — but handed back in `found`, which is
+// how the recorder learns them for the init segment.
+// Returns false if the buffer holds no NAL unit at all.
+bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found = nullptr);
+
 }  // namespace wr::mp4

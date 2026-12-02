@@ -105,7 +105,7 @@ const READY = ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTUR
 
   // ------------------------------------------------------------------ 1
   log('\n1. in order: init, then every segment');
-  predict('nothing buffered after init, but the picture size is known (HAVE_METADATA, 320x240);');
+  predict('nothing buffered after init, but the picture size is known (HAVE_METADATA);');
   predict('each segment extends the buffer by ~1 s; it plays to the end');
   {
     const { video, ms, sb } = await open(pieces.mime);
