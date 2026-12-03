@@ -26,6 +26,7 @@ idf_component_register(
     ${WR_ROOT}/src/pc/bridge.cpp
     ${WR_ROOT}/src/link/link.cpp
     ${WR_ROOT}/src/link/tcp_link.cpp
+    ${WR_ROOT}/src/ice/demux.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   # REQUIRES (public): whoever requires wr also sees wr_base's headers.

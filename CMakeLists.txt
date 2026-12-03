@@ -88,6 +88,8 @@ add_library(wr STATIC
   src/pc/bridge.cpp
   src/link/link.cpp
   src/link/tcp_link.cpp
+  # Step 18 — which packet is which on the one port
+  src/ice/demux.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/).
 target_link_libraries(wr PUBLIC wr_base)
@@ -107,6 +109,7 @@ add_executable(tests
   tests/test_ice_agent.cpp
   tests/test_pc.cpp
   tests/test_split.cpp
+  tests/test_demux.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
