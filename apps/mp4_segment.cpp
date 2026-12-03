@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
   config.width = uint16_t(width);
   config.height = uint16_t(height);
   sc.timescale = config.timescale;
+  sc.first_segment = 1001;  // this tool writes a Matter Push AV session: segment_1001.m4s first
   const auto time_of = [&](size_t i) { return uint64_t(double(i) * config.timescale / fps + 0.5); };
 
   // session_dir/video/ holds the track; the playlist's URIs are relative to it.
@@ -195,6 +196,7 @@ int main(int argc, char** argv) {
   pc.timescale = config.timescale;
   pc.target_duration = (sc.segment_ms + 999) / 1000;  // SegmentDuration, rounded up to whole seconds
   pc.media_sequence = sc.first_segment;
+  pc.type = pc.final_type = hls::PlaylistType::event;  // what the current Matter spec asks for
   FileSink sink(track_dir, config.timescale, pc);
   if (live) sink.live_playlist = track_dir + "/index.m3u8";
   mp4::Segmenter segmenter(sc, sink);

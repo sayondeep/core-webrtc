@@ -42,7 +42,7 @@ bool MediaPlaylistWriter::add_segment(const std::string& uri, uint64_t duration_
   return true;
 }
 
-std::string MediaPlaylistWriter::write(bool with_segments, bool ended) const {
+std::string MediaPlaylistWriter::write(bool with_segments, bool ended, PlaylistType type) const {
   uint32_t target = config_.target_duration;
   if (with_segments && longest_ > target) target = longest_;
 
@@ -50,7 +50,8 @@ std::string MediaPlaylistWriter::write(bool with_segments, bool ended) const {
   s += "#EXT-X-VERSION:7\n";                                  // 7: fMP4 segments with EXT-X-MAP
   s += "#EXT-X-TARGETDURATION:" + std::to_string(target) + "\n";
   s += "#EXT-X-MEDIA-SEQUENCE:" + std::to_string(config_.media_sequence) + "\n";
-  s += "#EXT-X-PLAYLIST-TYPE:EVENT\n";                        // only ever grows at the end
+  if (type == PlaylistType::event) s += "#EXT-X-PLAYLIST-TYPE:EVENT\n";  // only ever grows at the end
+  if (type == PlaylistType::vod) s += "#EXT-X-PLAYLIST-TYPE:VOD\n";      // will never change
   s += "#EXT-X-INDEPENDENT-SEGMENTS\n";                       // every segment starts with a keyframe
   s += "#EXT-X-MAP:URI=\"" + config_.init_uri + "\"\n";       // the init segment
   if (with_segments)
@@ -62,9 +63,9 @@ std::string MediaPlaylistWriter::write(bool with_segments, bool ended) const {
   return s;
 }
 
-std::string MediaPlaylistWriter::initial() const { return write(false, false); }
-std::string MediaPlaylistWriter::growing() const { return write(true, false); }
-std::string MediaPlaylistWriter::final() const { return write(true, true); }
+std::string MediaPlaylistWriter::initial() const { return write(false, false, config_.type); }
+std::string MediaPlaylistWriter::growing() const { return write(true, false, config_.type); }
+std::string MediaPlaylistWriter::final() const { return write(true, true, config_.final_type); }
 
 bool write_multivariant_playlist(const std::vector<VariantStream>& variants, std::string& out, std::string* error) {
   auto fail = [&](const std::string& text) {

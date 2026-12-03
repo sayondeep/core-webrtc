@@ -684,6 +684,13 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - For the recorder and the server: a segment is listed only once complete (its file exists earlier); a changing playlist is replaced in one step (write beside, rename), or a player can read half of it; live playlists must not be cached; a player polls about once per second per viewer with 2 s segments.
 - 179 tests unchanged on the Mac and the P4; the replay mode runs clean under ASan + UBSan.
 
+#### C1.11 follow-up — generic first, Matter as a layer
+- Rule for the whole line (decided 2026-12-03): the format writers (`src/mp4`, `src/hls`, `src/dash`) are generic — every choice a protocol may fix is a setting with the standard default. Matter's choices live in a separate layer (C1.15, `src/pushav/`). Matter's spec and server are one receiver to test against, not the design target.
+- Found and fixed: `#EXT-X-PLAYLIST-TYPE:EVENT` was hard-coded, and segment numbers defaulted to Matter's 1001. Now `MediaPlaylistConfig` has `type` (initial and growing) and `final_type`, each none / `EVENT` / `VOD`; `media_sequence` defaults to 0 (RFC 8216) and `SegmenterConfig::first_segment` to 1. `mp4_segment` sets Matter's values explicitly; its output is byte for byte unchanged.
+- Why the final type is a separate setting: the Matter reference server (`push_av_server/src/validation.py`, HLS checks added 2026-04-13) requires **no** playlist type in the initial playlist and `#EXT-X-PLAYLIST-TYPE:VOD` in the final one. That is the spec's text of 2025-12-08; the spec changed on 2026-02-18 ("Fix incorrect usage of PLAYLIST type VOD") to `EVENT` throughout. The reference server still checks the old rule — with the current spec our playlists would be rejected there in strict mode. Both combinations are now one setting away; the Matter layer will choose.
+- Also from reading that server: it checks **paths, order and a few playlist lines only** — no media bytes, no MPD content beyond `@type`. Passing it proves the upload sequence, not the media.
+- 1 test (the three playlist types); 180 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
+
 ---
 
 ## Concept coverage — every WebRTC concept, and where you build it

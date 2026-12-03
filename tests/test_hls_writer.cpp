@@ -29,7 +29,8 @@ TEST(hls_durations_are_written_from_ticks_without_floating_point) {
 static MediaPlaylistConfig video_config() {
   MediaPlaylistConfig c;
   c.init_uri = "video.init";
-  return c;  // 90000 ticks/s, target 4 s, first segment 1001
+  c.media_sequence = 1001;  // as a Push AV upload numbers them; the default is 0
+  return c;  // 90000 ticks/s, target 4 s, type EVENT (the default)
 }
 
 TEST(hls_initial_media_playlist_says_event_and_lists_nothing) {
@@ -43,7 +44,7 @@ TEST(hls_initial_media_playlist_says_event_and_lists_nothing) {
            "#EXT-X-PLAYLIST-TYPE:EVENT\n"
            "#EXT-X-INDEPENDENT-SEGMENTS\n"
            "#EXT-X-MAP:URI=\"video.init\"\n");
-  // The spec: SHALL contain the EVENT tag; SHALL NOT contain ENDLIST, EXTINF or segment lines.
+  // What the Matter spec asks of this upload: the EVENT tag; no ENDLIST, EXTINF or segment lines.
   CHECK(text.find("#EXT-X-PLAYLIST-TYPE:EVENT") != std::string::npos);
   CHECK(text.find("EXT-X-ENDLIST") == std::string::npos);
   CHECK(text.find("EXTINF") == std::string::npos);
@@ -82,7 +83,7 @@ TEST(hls_final_media_playlist_lists_every_segment_and_ends) {
            "#EXTINF:2.03333,\n"
            "segment_1003.m4s\n"
            "#EXT-X-ENDLIST\n");
-  // The spec: #EXT-X-ENDLIST as the last line.
+  // #EXT-X-ENDLIST as the last line.
   CHECK(text.size() > 15 && text.substr(text.size() - 15) == "#EXT-X-ENDLIST\n");
 
   auto p = parse_media(text);
@@ -194,7 +195,8 @@ struct PlaylistSink : mp4::SegmentSink {
 
 TEST(hls_playlist_follows_the_segmenter) {
   PlaylistSink sink;
-  mp4::SegmenterConfig c;  // 4 s segments, 90000 ticks/s, first segment 1001
+  mp4::SegmenterConfig c;  // 4 s segments, 90000 ticks/s
+  c.first_segment = 1001;
   mp4::Segmenter s(c, sink);
   // 30.03 fps (2997 ticks a frame), a keyframe every 30 frames, 10 s of video.
   uint64_t time = 0;
@@ -220,4 +222,37 @@ TEST(hls_playlist_follows_the_segmenter) {
     CHECK(p->segments[i].start > tfdt - 0.00002 && p->segments[i].start < tfdt + 0.00002);
   }
   CHECK(!sink.playlist.target_exceeded());
+}
+
+TEST(hls_playlist_type_is_a_setting) {
+  auto lines_with = [](const std::string& text, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; at++) n++;
+    return n;
+  };
+  MediaPlaylistConfig c;
+  c.init_uri = "v.init";
+  CHECK_EQ(c.media_sequence, uint64_t(0));  // RFC 8216's default
+  CHECK(c.type == PlaylistType::event && c.final_type == PlaylistType::event);
+
+  // No type at all: a playlist that may change in any way, such as a sliding live window.
+  c.type = c.final_type = PlaylistType::none;
+  MediaPlaylistWriter none(c);
+  none.add_segment("s0.m4s", 360000);
+  CHECK_EQ(lines_with(none.initial() + none.growing() + none.final(), "PLAYLIST-TYPE"), size_t(0));
+  CHECK(none.initial().find("#EXT-X-MEDIA-SEQUENCE:0\n") != std::string::npos);
+  auto p = parse_media(none.final());
+  CHECK(p && p->type.empty() && p->ended);
+
+  // No type while growing, VOD once complete: what Matter's reference server checks for
+  // (validation.py, after the spec revision of 2025-12; the spec changed to EVENT in 2026-02).
+  c.type = PlaylistType::none;
+  c.final_type = PlaylistType::vod;
+  MediaPlaylistWriter vod(c);
+  vod.add_segment("s0.m4s", 360000);
+  CHECK_EQ(lines_with(vod.initial(), "PLAYLIST-TYPE"), size_t(0));
+  CHECK_EQ(lines_with(vod.growing(), "PLAYLIST-TYPE"), size_t(0));
+  CHECK(vod.final().find("#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n") != std::string::npos);
+  p = parse_media(vod.final());
+  CHECK(p && p->type == "VOD" && p->ended);
 }

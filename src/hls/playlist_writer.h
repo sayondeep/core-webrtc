@@ -1,30 +1,40 @@
-// playlist_writer.h — Step C1.11: write the HLS playlists of a recording.
+// playlist_writer.h — Step C1.11: write HLS playlists (RFC 8216 §4).
 //
-// Matter's Push AV ("HLS Upload Deviations") fixes what is uploaded, in order:
+// Generic: nothing here is specific to Matter or any other upload protocol.
+// Every choice a protocol may fix is a setting with the standard default.
 //
-//   1. session_N/index.m3u8            the MULTIVARIANT playlist: one line pair per video
-//                                      track (bitrate, codecs, size) — the server counts
-//                                      its EXT-X-STREAM-INF / EXT-X-MEDIA lines to know
-//                                      how many tracks will follow
-//   2. session_N/<track>/index.m3u8    the INITIAL media playlist: says EVENT, and has
-//                                      no segments and no ENDLIST
-//   3. session_N/<track>/<track>.init  the init segment
-//   4. each segment, with the header   X-EXTINF-duration: 4.00000
-//   5. session_N/<track>/index.m3u8    the FINAL media playlist: every segment, then
-//                                      #EXT-X-ENDLIST as its last line
+// A MEDIA playlist describes the segments of one track:
 //
-// Between 2 and 5 the camera uploads no playlist: the SERVER appends the two
-// lines per segment itself, from the X-EXTINF-duration header. growing() is
-// that in-between text — what a viewer of the live clip is served — for our
-// own tests and players.
+//   header        version, target duration, first sequence number, playlist
+//                 type, EXT-X-MAP (the init segment)
+//   per segment   #EXTINF:<seconds>,   then its URI
+//   at the end    #EXT-X-ENDLIST       (nothing will be added)
 //
-// EVENT is HLS's name for a playlist that only ever grows at the end; a player
-// may keep everything it has. It stays EVENT when ENDLIST is added.
+// It is written in three states, each the previous one with lines added at
+// its end (initial = header only; growing = the segments so far; final = all
+// segments + ENDLIST). Which of them a protocol uploads, and when, is the
+// protocol's business: Matter's Push AV (C1.15) uploads the initial and the
+// final one and lets its server write the growing one; a plain web server
+// would serve growing() after every segment.
+//
+// The playlist TYPE (EXT-X-PLAYLIST-TYPE) is a setting because RFC 8216 gives
+// three meanings and protocols choose differently:
+//
+//   none    no tag: the playlist may change in any way — e.g. a sliding live window
+//   EVENT   segments are only ever added at the end; a player may keep everything
+//   VOD     the playlist will never change
+//
+// A playlist that may still grow cannot honestly be VOD, which is why the
+// final type is a separate setting: "none while growing, VOD when complete" is
+// a combination some receivers ask for (Matter's reference server does, after
+// an earlier revision of the spec); "EVENT throughout" is what the current
+// Matter spec asks for, and fits RFC 8216 §6.2.1, which lets a playlist that
+// is being updated only gain lines at its end — not a new tag in its header.
 //
 // Durations are written from ticks with integer arithmetic, to 5 decimal
-// places as in the spec's example: at 90000 ticks/s the text is within 5 µs
-// of the true value. EXTINF and X-EXTINF-duration use the same function, so
-// they cannot disagree.
+// places: at 90000 ticks/s within 5 µs of the true value. Anything that
+// repeats a segment's duration elsewhere (such as an upload header) should use
+// format_duration() too, so the two cannot disagree.
 
 #pragma once
 
@@ -38,11 +48,15 @@ namespace wr::hls {
 std::string format_duration(uint64_t ticks, uint32_t timescale);
 
 // ----------------------------------------------------------------- media playlist
+enum class PlaylistType { none, event, vod };
+
 struct MediaPlaylistConfig {
-  std::string init_uri;          // relative to the playlist: "video.init"
-  uint32_t timescale = 90000;    // of the durations given to add_segment
-  uint32_t target_duration = 4;  // whole seconds: SegmentDuration, rounded up
-  uint64_t media_sequence = 1001;  // number of the first segment
+  std::string init_uri;            // EXT-X-MAP, relative to the playlist: "video.init"
+  uint32_t timescale = 90000;      // of the durations given to add_segment
+  uint32_t target_duration = 4;    // whole seconds: the segment duration, rounded up
+  uint64_t media_sequence = 0;     // number of the first segment (RFC 8216 default: 0)
+  PlaylistType type = PlaylistType::event;        // in initial() and growing()
+  PlaylistType final_type = PlaylistType::event;  // in final()
 };
 
 class MediaPlaylistWriter {
@@ -53,9 +67,9 @@ class MediaPlaylistWriter {
   // False for a URI that cannot stand on a playlist line, or a duration of 0.
   bool add_segment(const std::string& uri, uint64_t duration_ticks);
 
-  std::string initial() const;  // upload 2: EVENT, nothing else
-  std::string growing() const;  // the segments so far, no ENDLIST: what the server keeps while the clip runs
-  std::string final() const;    // upload 5: every segment, then ENDLIST
+  std::string initial() const;  // the header only: no segment yet
+  std::string growing() const;  // the segments so far, no ENDLIST
+  std::string final() const;    // every segment, then ENDLIST
 
   size_t segments() const { return segments_.size(); }
   // A segment came out longer than the target duration (after rounding, as
@@ -69,7 +83,7 @@ class MediaPlaylistWriter {
     std::string uri;
     uint64_t ticks;
   };
-  std::string write(bool with_segments, bool ended) const;
+  std::string write(bool with_segments, bool ended, PlaylistType type) const;
 
   MediaPlaylistConfig config_;
   std::vector<Segment> segments_;
@@ -86,7 +100,8 @@ struct VariantStream {
   uint32_t frame_rate_milli = 0;  // frames per 1000 seconds: 30000 = "30.000"; 0 = not stated
 };
 
-// Upload 1. False if a variant lacks a URI, a bandwidth or a codec string.
+// One EXT-X-STREAM-INF + URI per stream. False if a stream lacks a URI, a
+// bandwidth or a codec string.
 bool write_multivariant_playlist(const std::vector<VariantStream>& variants, std::string& out, std::string* error = nullptr);
 
 }  // namespace wr::hls

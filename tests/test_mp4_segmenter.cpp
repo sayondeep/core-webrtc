@@ -117,7 +117,7 @@ TEST(segmenter_cuts_at_the_keyframe_when_the_segment_is_due) {
   const uint32_t frames[] = {120, 120, 60};
   for (size_t i = 0; i < 3; i++) {
     const SegmentInfo& info = sink.segments[i].info;
-    CHECK_EQ(info.number, uint64_t(1001 + i));  // segment_1001.m4s, segment_1002.m4s, ...
+    CHECK_EQ(info.number, uint64_t(1 + i));     // numbered from 1 by default (Matter's layer sets 1001)
     CHECK_EQ(info.start, starts[i]);
     CHECK_EQ(info.duration, durations[i]);
     CHECK_EQ(info.frames, frames[i]);

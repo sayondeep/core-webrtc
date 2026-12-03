@@ -1,6 +1,7 @@
 // segmenter.h — Step C1.10: cut a stream of frames into CMAF segments and chunks.
 //
-// Two settings, as Matter's Push AV names them (CMAFContainerOptionsStruct):
+// Two settings, here with the names and limits of Matter's Push AV
+// (CMAFContainerOptionsStruct) — the same two any segmenter has:
 //
 //   SegmentDuration   milliseconds, 500–65500; a multiple of the video's
 //                     keyframe interval; 4000 recommended
@@ -49,7 +50,7 @@ struct SegmenterConfig {
   uint32_t timescale = 90000;      // must be the init segment's
   uint32_t segment_ms = 4000;      // SegmentDuration
   uint32_t chunk_ms = 0;           // ChunkDuration; 0 = one moof + mdat per segment
-  uint64_t first_segment = 1001;   // SegmentNumber of the first segment (the spec's examples start here)
+  uint64_t first_segment = 1;      // number of the first segment (Matter's Push AV sets 1001)
   bool styp = true;                // start every segment with a styp box
 };
 
