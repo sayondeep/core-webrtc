@@ -666,6 +666,15 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - `styp` at each segment start, brands `msdh` + `cmfs` — from memory of the CMAF spec, not yet checked by an outside tool; a switch in the config. Open for C1.15: with chunks the upload starts before the duration is known — is `X-EXTINF-duration` accepted as an HTTP/2 trailer?
 - `cmaf_check` passes on chunked and unchunked output; both hold the same frames; `web/mse.html` plays the chunked segments. 7 tests with a made-up camera and clock; 173 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
 
+#### C1.11, first half — HLS playlists for a finished recording
+- C1.10 made the media files; C1.11 adds the two text files that describe them and the folder layout, so a player needs one URL. The spec ("HLS Upload Deviations") fixes names and order: (1) `session_N/index.m3u8`, the multivariant playlist, first · (2) `session_N/<track>/index.m3u8`, the initial media playlist: SHALL contain `#EXT-X-PLAYLIST-TYPE:EVENT`, SHALL NOT contain `ENDLIST`, `EXTINF` or segment lines · (3) `<track>/<track>.init` · (4) the segments, each with the HTTP header `X-EXTINF-duration` · (5) the media playlist again, complete, `#EXT-X-ENDLIST` as its last line. Between 2 and 5 the *server* appends the two lines per segment from that header, and it counts `EXT-X-STREAM-INF` / `EXT-X-MEDIA` lines to know how many tracks will come.
+- Both files are called `index.m3u8`: the multivariant one in the session folder lists streams (bandwidth, codecs, size) and points to `video/index.m3u8`; the media one in the track folder lists `video.init` and the segments, all relative to itself.
+- `MediaPlaylistWriter` (`initial()`, `growing()`, `final()`) is filled from the segmenter's `on_segment_end`: number → the URI, duration → `#EXTINF`. `format_duration()` writes ticks as `4.00000` with integer arithmetic only (5 decimals as in the spec's example; within 5 µs at 90 kHz) and serves both `#EXTINF` and `X-EXTINF-duration`, so they cannot disagree. The type stays `EVENT` when `ENDLIST` is added. A segment longer than the target duration is flagged and the playlist states the larger value. URIs with spaces, quotes or line breaks are refused.
+- `mp4_segment` writes the session tree; it matches the spec's example list. The sum of the `EXTINF` values before a segment equals its `tfdt` within the rounding (tested at 30.03 fps).
+- **Safari plays `session_1/index.m3u8`** — the first player not written by us to accept our output; `web/hls.html` plays it from the multivariant playlist too.
+- Open, second half: a playlist that grows while it is played (our player reads the playlist once; nothing serves a growing one yet).
+- 6 tests, each playlist compared with its exact text and read back by the C1.6 parser; 179 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
+
 ---
 
 ## Concept coverage — every WebRTC concept, and where you build it
