@@ -65,6 +65,13 @@ class FragmentWriter {
   // nothing follows: last time + the previous frame's duration is the usual choice.
   bool finish(uint32_t sequence, uint64_t end_time, Bytes& out, std::string* error = nullptr);
 
+  // The same in two pieces, for a caller that sends bytes on as they are made
+  // (C1.10): finish_header() appends the moof and the 8-byte mdat header only;
+  // the frames follow from media(), without being copied; then clear().
+  bool finish_header(uint32_t sequence, uint64_t end_time, Bytes& out, std::string* error = nullptr);
+  const Bytes& media() const { return media_; }
+  void clear();
+
  private:
   struct Frame {
     uint64_t time;

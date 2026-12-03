@@ -1,0 +1,336 @@
+// Step C1.10 — segments and chunks (src/mp4/segmenter.h). The frames here are
+// made up and the clock is ours, so every boundary can be stated exactly.
+
+#include <string>
+#include <vector>
+
+#include "core/bytes.h"
+#include "mp4/avc.h"
+#include "mp4/box.h"
+#include "mp4/cmaf.h"
+#include "mp4/init_segment.h"
+#include "mp4/sample_table.h"
+#include "mp4/segmenter.h"
+#include "test.h"
+#include "test_data.h"
+
+using namespace wr;
+using namespace wr::mp4;
+
+namespace {
+
+// Keeps every segment, and notes how many bytes had arrived at each moment.
+struct Collector : SegmentSink {
+  struct Segment {
+    SegmentInfo info;
+    Bytes bytes;
+  };
+  std::vector<Segment> segments;
+  std::string events;      // "S" segment start, "b" bytes, "E" segment end
+  size_t bytes_so_far = 0;
+
+  void on_segment_start(uint64_t number, uint64_t start) override {
+    segments.emplace_back();
+    segments.back().info.number = number;
+    segments.back().info.start = start;
+    events += "S";
+  }
+  void on_bytes(const uint8_t* data, size_t size) override {
+    segments.back().bytes.insert(segments.back().bytes.end(), data, data + size);
+    bytes_so_far += size;
+    if (events.empty() || events.back() != 'b') events += "b";
+  }
+  void on_segment_end(const SegmentInfo& info) override {
+    segments.back().info = info;
+    events += "E";
+  }
+
+  Bytes all() const {
+    Bytes out;
+    for (const Segment& s : segments) out.insert(out.end(), s.bytes.begin(), s.bytes.end());
+    return out;
+  }
+};
+
+VideoTrackConfig track() {
+  VideoTrackConfig c;
+  c.width = 640;
+  c.height = 360;
+  c.sps = from_hex("6742c01e d9005005bb016a020202800000030080 00001e478b1724");
+  c.pps = from_hex("68ce3c80");
+  return c;
+}
+
+// A camera: `fps_ticks` ticks between frames, a keyframe every `gop` frames.
+// Keyframes are 200 bytes, the others 20 (one NAL unit each).
+struct Camera {
+  uint64_t frame_ticks = 3000;  // 30 fps at 90000
+  uint32_t gop = 30;
+  uint64_t time = 0;
+  uint32_t count = 0;
+
+  bool run(Segmenter& s, uint32_t frames, std::string* error = nullptr) {
+    for (uint32_t i = 0; i < frames; i++, count++, time += frame_ticks) {
+      bool key = count % gop == 0;
+      Bytes sample = {0, 0, 0, 0, uint8_t(key ? 0x65 : 0x41)};
+      sample.resize(key ? 200 : 20, 0x80);
+      sample[3] = uint8_t(sample.size() - 4);
+      if (!s.push(sample.data(), sample.size(), time, key, error)) return false;
+    }
+    return true;
+  }
+};
+
+// The init segment followed by everything the sink got: must be one valid CMAF track.
+std::string cmaf_failures(const Collector& sink, CmafReport* out = nullptr) {
+  Bytes file;
+  write_init_segment(track(), file);
+  Bytes media = sink.all();
+  file.insert(file.end(), media.begin(), media.end());
+  std::string error;
+  auto report = check_cmaf(file.data(), file.size(), &error);
+  if (!report) return "UNREADABLE: " + error;
+  std::string ids;
+  for (const CmafFinding& f : report->findings)
+    if (f.verdict == Verdict::fail) ids += (ids.empty() ? "" : " ") + std::string(f.id);
+  if (out) *out = *report;
+  return ids;
+}
+
+}  // namespace
+
+TEST(segmenter_cuts_at_the_keyframe_when_the_segment_is_due) {
+  // 30 fps, a keyframe every second, 4 s segments, 10 s recorded.
+  Collector sink;
+  SegmenterConfig c;
+  Segmenter s(c, sink);
+  Camera camera;
+  std::string error;
+  CHECK(camera.run(s, 300, &error));
+  CHECK(s.finish(camera.time, &error));
+  CHECK_EQ(error, "");
+
+  CHECK_EQ(sink.segments.size(), size_t(3));
+  if (sink.segments.size() != 3) return;
+  const uint64_t starts[] = {0, 360000, 720000};       // 0 s, 4 s, 8 s
+  const uint64_t durations[] = {360000, 360000, 180000};  // 4 s, 4 s, and the 2 s that were left
+  const uint32_t frames[] = {120, 120, 60};
+  for (size_t i = 0; i < 3; i++) {
+    const SegmentInfo& info = sink.segments[i].info;
+    CHECK_EQ(info.number, uint64_t(1001 + i));  // segment_1001.m4s, segment_1002.m4s, ...
+    CHECK_EQ(info.start, starts[i]);
+    CHECK_EQ(info.duration, durations[i]);
+    CHECK_EQ(info.frames, frames[i]);
+    CHECK_EQ(info.chunks, 1u);                  // no ChunkDuration: one moof + mdat
+    CHECK_EQ(info.bytes, sink.segments[i].bytes.size());
+    // Every segment file starts with styp.
+    CHECK_EQ(to_hex(sink.segments[i].bytes.data() + 4, 4), "73747970");
+  }
+  CHECK_EQ(sink.events, "SbESbESbE");
+
+  CmafReport report;
+  CHECK_EQ(cmaf_failures(sink, &report), "");
+  CHECK_EQ(report.fragments, size_t(3));
+  CHECK(report.find("styp")->detail.find("3 styp") != std::string::npos);
+}
+
+TEST(segmenter_chunks_let_bytes_out_before_the_segment_ends) {
+  SegmenterConfig c;
+  c.chunk_ms = 1000;
+  Camera plain_camera, chunked_camera;
+  Collector plain_sink, chunked_sink;
+  SegmenterConfig no_chunks;
+  Segmenter plain(no_chunks, plain_sink), chunked(c, chunked_sink);
+
+  // 1.5 s into the recording: without chunks nothing has left; with 1 s chunks the first second has.
+  CHECK(plain_camera.run(plain, 45) && chunked_camera.run(chunked, 45));
+  CHECK_EQ(plain_sink.bytes_so_far, size_t(24));  // only the styp
+  CHECK(chunked_sink.bytes_so_far > 24 + 200 + 29 * 20);  // styp + a moof + the first 30 frames
+
+  CHECK(plain_camera.run(plain, 255) && chunked_camera.run(chunked, 255));
+  CHECK(plain.finish(plain_camera.time) && chunked.finish(chunked_camera.time));
+
+  CHECK_EQ(chunked_sink.segments.size(), size_t(3));
+  if (chunked_sink.segments.size() != 3) return;
+  CHECK_EQ(chunked_sink.segments[0].info.chunks, 4u);  // 4 s / 1 s
+  CHECK_EQ(chunked_sink.segments[1].info.chunks, 4u);
+  CHECK_EQ(chunked_sink.segments[2].info.chunks, 2u);  // the 2 s that were left
+  CHECK_EQ(chunked_sink.segments[0].info.duration, uint64_t(360000));  // chunks do not change what a segment is
+  CHECK_EQ(cmaf_failures(chunked_sink), "");
+
+  // Memory: the segmenter holds one chunk, not one segment.
+  CHECK_EQ(plain.peak_buffered(), size_t(4 * (200 + 29 * 20)));  // 4 s of video
+  CHECK_EQ(chunked.peak_buffered(), size_t(200 + 29 * 20));      // 1 s of video
+
+  // The same frames come out either way.
+  Bytes a, b;
+  write_init_segment(track(), a);
+  b = a;
+  Bytes pm = plain_sink.all(), cm = chunked_sink.all();
+  a.insert(a.end(), pm.begin(), pm.end());
+  b.insert(b.end(), cm.begin(), cm.end());
+  auto ta = read_tracks(a.data(), a.size()), tb = read_tracks(b.data(), b.size());
+  CHECK(ta && tb && (*ta)[0].samples.size() == 300 && (*tb)[0].samples.size() == 300);
+  if (!ta || !tb || (*ta)[0].samples.size() != 300 || (*tb)[0].samples.size() != 300) return;
+  bool same = true;
+  for (size_t i = 0; i < 300; i++) {
+    const Sample& x = (*ta)[0].samples[i];
+    const Sample& y = (*tb)[0].samples[i];
+    if (x.size != y.size || x.decode_time != y.decode_time || x.duration != y.duration || x.keyframe != y.keyframe) same = false;
+  }
+  CHECK(same);
+  CHECK_EQ((*ta)[0].fragments.size(), size_t(3));
+  CHECK_EQ((*tb)[0].fragments.size(), size_t(10));  // 4 + 4 + 2 moof boxes
+}
+
+TEST(segmenter_chunk_costs_100_bytes) {
+  // Capture times are never perfectly even: 3000 ticks, give or take one. Then
+  // every frame has its own duration and the trun rows are the same with or
+  // without chunks — what a chunk adds is exactly its own boxes.
+  auto record = [](uint32_t chunk_ms) {
+    Collector sink;
+    SegmenterConfig c;
+    c.chunk_ms = chunk_ms;
+    Segmenter s(c, sink);
+    uint64_t time = 0;
+    for (uint32_t i = 0; i < 120; i++) {
+      bool key = i == 0;  // one keyframe: one segment
+      Bytes sample = {0, 0, 0, 1, uint8_t(key ? 0x65 : 0x41)};
+      s.push(sample.data(), sample.size(), time, key);
+      time += 3000 + (i % 3) - 1;  // 2999, 3000, 3001, ...
+    }
+    s.finish(time);
+    return sink.segments.empty() ? size_t(0) : sink.segments[0].bytes.size();
+  };
+  size_t one = record(0), two = record(2000), four = record(1000), eight = record(500);
+  // moof 8 + mfhd 16 + traf 8 + tfhd 20 + tfdt 20 + trun header 20 + mdat header 8 = 100.
+  // (The Matter spec budgets 144 bytes per chunk.)
+  CHECK_EQ(two - one, size_t(100));
+  CHECK_EQ(four - one, size_t(300));
+  CHECK_EQ(eight - one, size_t(700));
+}
+
+TEST(segmenter_keyframes_come_by_frame_count_not_by_the_clock) {
+  // 30.03 fps: a "1 s" keyframe interval is 0.999 s, so the fourth keyframe arrives at 3.996 s.
+  // It still ends the 4 s segment; without the 5 % allowance every segment would run to 8 s.
+  Collector fast;
+  SegmenterConfig c;
+  Segmenter s(c, fast);
+  Camera camera;
+  camera.frame_ticks = 2997;
+  CHECK(camera.run(s, 360) && s.finish(camera.time));
+  CHECK_EQ(fast.segments.size(), size_t(3));
+  if (fast.segments.size() == 3) {
+    CHECK_EQ(fast.segments[0].info.frames, 120u);
+    CHECK_EQ(fast.segments[0].info.duration, uint64_t(120 * 2997));  // 3.996 s: what the playlist must say
+  }
+  CHECK_EQ(cmaf_failures(fast), "");
+
+  // A keyframe interval the segment duration is NOT a multiple of (1.5 s into 4 s — the spec forbids
+  // this setting): the segment runs on to the next keyframe, 4.5 s. It is never cut inside a GOP.
+  Collector odd;
+  Segmenter t(c, odd);
+  Camera slow;
+  slow.gop = 45;
+  CHECK(slow.run(t, 270) && t.finish(slow.time));
+  CHECK_EQ(odd.segments.size(), size_t(2));
+  if (odd.segments.size() == 2) CHECK_EQ(odd.segments[0].info.duration, uint64_t(405000));
+  CHECK_EQ(cmaf_failures(odd), "");
+}
+
+TEST(segmenter_does_not_make_a_tiny_chunk_before_the_segment_ends) {
+  // A keyframe every 31 frames: the segment is due at 4.0 s, its keyframe comes at 4.133 s.
+  // A chunk boundary at 4.0 s would leave a chunk of 4 frames; they stay in the last chunk instead.
+  Collector sink;
+  SegmenterConfig c;
+  c.chunk_ms = 1000;
+  Segmenter s(c, sink);
+  Camera camera;
+  camera.gop = 31;
+  CHECK(camera.run(s, 248) && s.finish(camera.time));
+  CHECK_EQ(sink.segments.size(), size_t(2));
+  if (sink.segments.size() != 2) return;
+  CHECK_EQ(sink.segments[0].info.frames, 124u);
+  CHECK_EQ(sink.segments[0].info.chunks, 4u);  // boundaries at 1, 2 and 3 s; not at 4 s
+  CHECK_EQ(cmaf_failures(sink), "");
+}
+
+TEST(segmenter_rejects_settings_and_frames_it_cannot_use) {
+  std::string error;
+  SegmenterConfig c;
+  CHECK(Segmenter::validate(c));
+  c.segment_ms = 499;
+  CHECK(!Segmenter::validate(c, &error));
+  CHECK_EQ(error, "SegmentDuration must be 500 to 65500 ms");
+  c.segment_ms = 65501;
+  CHECK(!Segmenter::validate(c));
+  c.segment_ms = 4000;
+  c.chunk_ms = 2000;  // exactly half: allowed
+  CHECK(Segmenter::validate(c));
+  c.chunk_ms = 2001;
+  CHECK(!Segmenter::validate(c, &error));
+  CHECK_EQ(error, "ChunkDuration must be at most SegmentDuration / 2");
+
+  const Bytes frame = from_hex("00000001 41");
+  Collector sink;
+  SegmenterConfig ok;
+  Segmenter s(ok, sink);
+  CHECK(!s.finish(0, &error));
+  CHECK_EQ(error, "nothing was recorded");
+  CHECK(!s.push(frame.data(), frame.size(), 0, false, &error));  // a P frame cannot start a recording
+  CHECK_EQ(error, "a recording must start with a keyframe");
+  CHECK(s.push(frame.data(), frame.size(), 0, true));
+  CHECK(!s.push(frame.data(), frame.size(), 0, false, &error));  // the same time again
+  CHECK(error.find("does not come after 0") != std::string::npos);
+  CHECK(sink.segments.size() == 1 && sink.segments[0].bytes.size() == 24);  // only the styp so far
+
+  Collector other;
+  Segmenter bad(c, other);  // the forbidden chunk setting
+  CHECK(!bad.push(frame.data(), frame.size(), 0, true, &error));
+  CHECK(other.segments.empty());
+}
+
+// Chrome's frames with Chrome's capture times, as 2 s segments with 500 ms chunks.
+TEST(segmenter_chromes_frames_as_segments_and_chunks) {
+  std::string file = test_data("chrome_6_fragments.mp4");
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(file.data());
+  auto original = read_tracks(data, file.size());
+  CHECK(original && original->size() == 1);
+  if (!original || original->size() != 1) return;
+  const Track& o = (*original)[0];
+
+  Collector sink;
+  SegmenterConfig c;
+  c.timescale = o.timescale;  // 30000
+  c.segment_ms = 2000;
+  c.chunk_ms = 500;
+  Segmenter s(c, sink);
+  std::string error;
+  for (const Sample& f : o.samples) CHECK(s.push(data + f.offset, f.size, f.decode_time, f.keyframe, &error));
+  CHECK(s.finish(o.samples.back().decode_time + o.samples.back().duration, &error));
+  CHECK_EQ(error, "");
+
+  // Chrome's keyframes are ~1.03 s apart: a 2 s segment holds two GOPs.
+  CHECK_EQ(sink.segments.size(), size_t(3));
+  if (sink.segments.size() != 3) return;
+  CHECK_EQ(sink.segments[0].info.frames, 62u);
+  CHECK_EQ(sink.segments[0].info.chunks, 4u);
+  CHECK_EQ(sink.segments[0].info.duration, uint64_t(61966));  // to the start of segment 2, in Chrome's own ticks
+
+  VideoTrackConfig config;
+  config.timescale = o.timescale;
+  config.width = o.width;
+  config.height = o.height;
+  config.sps = o.avc->sps[0];
+  config.pps = o.avc->pps[0];
+  Bytes ours;
+  CHECK(write_init_segment(config, ours));
+  Bytes media = sink.all();
+  ours.insert(ours.end(), media.begin(), media.end());
+  auto report = check_cmaf(ours.data(), ours.size(), &error);
+  CHECK(report.has_value());
+  if (!report) return;
+  CHECK_EQ(report->failures(), size_t(0));
+  auto tracks = read_tracks(ours.data(), ours.size());
+  CHECK(tracks && (*tracks)[0].samples.size() == 180);
+}

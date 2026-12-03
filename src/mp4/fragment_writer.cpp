@@ -35,6 +35,18 @@ bool FragmentWriter::add(const uint8_t* sample, size_t size, uint64_t decode_tim
 }
 
 bool FragmentWriter::finish(uint32_t sequence, uint64_t end_time, Bytes& out, std::string* error) {
+  if (!finish_header(sequence, end_time, out, error)) return false;
+  out.insert(out.end(), media_.begin(), media_.end());
+  clear();
+  return true;
+}
+
+void FragmentWriter::clear() {
+  frames_.clear();
+  media_.clear();
+}
+
+bool FragmentWriter::finish_header(uint32_t sequence, uint64_t end_time, Bytes& out, std::string* error) {
   if (frames_.empty()) return fail(error, "a fragment needs at least one frame");
   if (end_time <= frames_.back().time)
     return fail(error, "end time " + std::to_string(end_time) + " does not come after the last frame (" + std::to_string(frames_.back().time) + ")");
@@ -102,14 +114,10 @@ bool FragmentWriter::finish(uint32_t sequence, uint64_t end_time, Bytes& out, st
   }
   // From the first byte of the moof to the first frame: the whole moof, then the mdat's 8-byte header.
   w.put_u32_at(data_offset_at, uint32_t(out.size() - moof_start + 8));
-  {
-    auto mdat = w.box("mdat");
-    w.bytes(media_);
-  }
   if (!w.ok()) return fail(error, "internal: boxes not balanced");
-
-  frames_.clear();
-  media_.clear();
+  // The mdat header by hand: its size covers the frames, which the caller appends.
+  w.u32(uint32_t(8 + media_.size()));
+  w.type("mdat");
   return true;
 }
 
