@@ -18,8 +18,15 @@ idf_component_register(
     ${WR_ROOT}/src/core/tcp.cpp
     ${WR_ROOT}/src/core/base64.cpp
     ${WR_ROOT}/src/core/json.cpp
+    ${WR_ROOT}/src/crypto/psa_init.cpp
+    ${WR_ROOT}/src/crypto/sha256.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
+  # REQUIRES (public): whoever requires wr_base can use Mbed TLS too (Step 19) —
+  # wr for DTLS and SRTP, the CMAF recorder for its TLS client. ESP-IDF ships
+  # the library; its options are in esp32/mbedtls.defaults.
+  REQUIRES
+    mbedtls
   PRIV_REQUIRES
     esp_timer   # platform::now_ms()
     esp_hw_support  # platform::fill_random() -> esp_fill_random()

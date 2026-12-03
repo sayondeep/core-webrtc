@@ -6,6 +6,7 @@
 #include "core/bytes.h"
 #include "crypto/hmac.h"
 #include "crypto/sha1.h"
+#include "crypto/sha256.h"
 #include "test.h"
 
 using namespace wr;
@@ -61,4 +62,23 @@ TEST(hmac_sha1_rfc2202_case6_long_key) {
   // 80-byte key > 64-byte block: exercises "hash the key first".
   CHECK_EQ(hmac_hex(Bytes(80, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First"),
            "aa4ae5e15272d00e95705637ce8a3b55ed402112");
+}
+
+// ---- SHA-256 (Step 19, from Mbed TLS): the FIPS 180-4 example messages ---------------------
+
+static std::string sha256_hex(const std::string& s) {
+  Sha256::Digest d;
+  if (!Sha256::hash(reinterpret_cast<const uint8_t*>(s.data()), s.size(), d)) return "failed";
+  return to_hex(d.data(), d.size());
+}
+
+TEST(sha256_fips_vectors) {
+  CHECK_EQ(sha256_hex(""), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+  CHECK_EQ(sha256_hex("abc"), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  CHECK_EQ(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+           std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+  // The empty message through a null pointer must work too.
+  Sha256::Digest d;
+  CHECK(Sha256::hash(nullptr, 0, d));
+  CHECK_EQ(to_hex(d.data(), 4), std::string("e3b0c442"));
 }

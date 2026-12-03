@@ -1,0 +1,16 @@
+# Mbed TLS options every ESP32 app of this project needs (Step 19 onwards).
+# Read by esp32/common.cmake for all apps. The desktop build sets the same
+# things in cmake/mbedtls_user_config.h — keep the two in step.
+#
+# These only seed a NEW sdkconfig: after changing this file, delete
+# <app>/sdkconfig* (or run idf.py fullclean) and build again.
+
+# Step 19: create X.509 certificates (the self-signed DTLS certificate; later
+# the certificate signing request of the CMAF recorder's TLS client).
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_MBEDTLS_X509_CRT_WRITE_C=y
+CONFIG_MBEDTLS_X509_CSR_WRITE_C=y
+
+# Step 20: DTLS. Step 21: the use_srtp extension (RFC 5764) and key export.
+CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
+CONFIG_MBEDTLS_SSL_DTLS_SRTP=y

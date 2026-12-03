@@ -15,3 +15,6 @@ esp32/c5_slave/
 esp32/**/build_*/
 esp32/**/sdkconfig.esp32*
 esp32/**/sdkconfig.defaults.local
+
+# Step 19: the demo certificate written by ./build/dtls_cert
+/cert.pem

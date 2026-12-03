@@ -27,6 +27,7 @@ idf_component_register(
     ${ROOT}/tests/test_pc.cpp
     ${ROOT}/tests/test_split.cpp
     ${ROOT}/tests/test_demux.cpp
+    ${ROOT}/tests/test_dtls_cert.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS

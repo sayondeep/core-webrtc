@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(webrtc_from_scratch CXX)
+project(webrtc_from_scratch C CXX)   # C: Mbed TLS (Step 19)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +8,10 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # helps the IDE jump around the code
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug)            # debug symbols: step through every byte in lldb
 endif()
+
+# Step 19 — Mbed TLS, the one library. Included before our own compiler flags,
+# so they do not apply to its C code. Sets WR_MBEDTLS_LIBS.
+include(cmake/mbedtls.cmake)
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
@@ -42,8 +46,14 @@ add_library(wr_base STATIC
   src/core/base64.cpp
   # Step 14 — JSON reader
   src/core/json.cpp
+  # Step 19 — the crypto library: start-up, SHA-256
+  src/crypto/psa_init.cpp
+  src/crypto/sha256.cpp
 )
 target_include_directories(wr_base PUBLIC src)
+# PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
+# CMAF recorder for its TLS client).
+target_link_libraries(wr_base PUBLIC ${WR_MBEDTLS_LIBS})
 
 # The CMAF recorder's targets (library, tools, tests; the Push AV line). They are defined
 # before `wr` exists, so they cannot link it by accident.
@@ -90,6 +100,8 @@ add_library(wr STATIC
   src/link/tcp_link.cpp
   # Step 18 — which packet is which on the one port
   src/ice/demux.cpp
+  # Step 19 — the DTLS certificate and its fingerprint
+  src/dtls/certificate.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/).
 target_link_libraries(wr PUBLIC wr_base)
@@ -110,6 +122,7 @@ add_executable(tests
   tests/test_pc.cpp
   tests/test_split.cpp
   tests/test_demux.cpp
+  tests/test_dtls_cert.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -141,6 +154,9 @@ target_link_libraries(sdp_dump wr)
 
 add_executable(peer apps/peer.cpp) # Step 14 onwards: our C++ WebRTC peer (signaling + streamer together)
 target_link_libraries(peer wr)
+
+add_executable(dtls_cert apps/dtls_cert.cpp) # Step 19: the DTLS certificate and its fingerprint
+target_link_libraries(dtls_cert wr)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
