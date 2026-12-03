@@ -17,9 +17,9 @@
 
   Prepare the pieces, serve the repository root, open the page:
 
-      ./build-pushav/mp4_split tests/data/chrome_6_fragments.mp4 build-pushav/pieces
+      ./build-cmaf/mp4_split tests/data/chrome_6_fragments.mp4 build-cmaf/pieces
       python3 -m http.server 8000
-      open "http://localhost:8000/web/mse.html?dir=/build-pushav/pieces/"
+      open "http://localhost:8000/web/mse.html?dir=/build-cmaf/pieces/"
 
   Each experiment prints its PREDICTION first, then what the browser did.
   Options: ?dir=<folder with pieces.json>  &post=<url> (scripted runs: POST the log)
@@ -36,7 +36,7 @@
 
 <script>
 const q = new URLSearchParams(location.search);
-const dir = q.get('dir') || '/build-pushav/pieces/';
+const dir = q.get('dir') || '/build-cmaf/pieces/';
 const out = document.getElementById('log');
 const log = (s, cls) => { const span = document.createElement('span'); span.textContent = s + '\n'; if (cls) span.className = cls; out.append(span); };
 const predict = (s) => log('  predict: ' + s);

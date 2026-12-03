@@ -1,6 +1,6 @@
 // mp4_split — Step C1.4: cut a fragmented MP4 into the pieces a player fetches.
 //
-//   ./build-pushav/mp4_split <file.mp4> <out_dir>
+//   ./build-cmaf/mp4_split <file.mp4> <out_dir>
 //
 // writes
 //   init.mp4        everything before the first moof (ftyp + moov): the INIT SEGMENT

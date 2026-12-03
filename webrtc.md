@@ -275,7 +275,8 @@ src/                      generic WebRTC stack — portable C++, no Matter, no E
   pc/                     Signaling + PeerConnection interfaces, messages, bridge        (Steps 17a–17b)
   link/                   links under the bridge: in-process, local socket               (Step 17b)
   harness/                WebSocket signaling part for tests (desktop, and the P4 until Step 48)
-  mp4/ hls/ dash/ http2/ pushav/   the Push AV recorder — its own library, no WebRTC code      (track C1)
+  mp4/ hls/ dash/ http2/    the CMAF recorder (library cmaf_recorder) — no WebRTC, no Matter (track C1)
+examples/matter_push_av/  Matter's Push AV upload rules, as a user of the recorder           (C1.15)
 apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
 esp32/
   boards/                 board configs (P4 + C6 core board)
@@ -441,16 +442,20 @@ and ESP32, and is broken into small steps (B1.1, B1.2, …) when we get there.*
 
 ## C1 — Push AV, step by step  *(planned 2026-12-01; runs alongside Track A — see "Two lines of work")*
 
-**What it is.** A **standalone recorder component** (`src/pushav/`, library `wr_pushav`): encoded frames in,
-CMAF segments uploaded over HTTP/2 + TLS out. No Matter, no WebRTC and no ESP-IDF inside, with a C header on
-top, so any stack can feed it (ours, KVS, `esp_peer`, GStreamer). It is the camera-side implementation of the
-generic Push AV messages of the companion chip (upload settings, certificates, trigger; events back).
+**What it is.** A **standalone recorder component**, the **CMAF recorder** (library `cmaf_recorder`, renamed from
+`wr_pushav` on 2026-12-03): encoded frames in, CMAF segments with HLS playlists and DASH manifests, uploaded over
+HTTP/2 + TLS, out. No Matter, no WebRTC and no ESP-IDF inside, with a C header on top, so any stack can feed it
+(ours, KVS, `esp_peer`, GStreamer) and any receiver can take it. Every choice a protocol may fix is a setting.
+**Matter's Push AV is one user**: its upload rules are an example that sets those options
+(`examples/matter_push_av/`, C1.15), and its cluster lives in the Matter application (C1.25). It is the
+camera-side implementation of the generic Push AV messages of the companion chip (upload settings, certificates,
+trigger; events back). The track keeps its name, C1 "Push AV".
 
 **Second goal, equal in weight: learn fMP4, CMAF, HLS and DASH properly.** Every format is taken apart first,
 then written by hand, then played by a player we wrote ourselves, then by a real one, then broken on purpose.
 
 **Decisions**
-- Same repository, separate library. `wr_pushav` may link only the shared base, never the ICE / SDP / session code; CI builds it alone.
+- Same repository, separate library. `cmaf_recorder` may link only the shared base, never the ICE / SDP / session code; CI builds it alone.
 - **HLS before DASH**: the playlist is plain text and Safari plays it without any library. DASH follows with the same media files — that is the point of CMAF.
 - Everything by hand: box reader and writer, playlists, manifests, HTTP/2 and HPACK. Espressif's existing code (esp-webrtc branch `feat/mpeg_dash_recording`: `cmaf_mux.c`, `mpd_gen.c`) is a reference to read and a comparison target, not a dependency.
 - Playlist and manifest **readers** live in the test pages (JavaScript, written by hand); the camera only **writes** them (C++). hls.js and dash.js appear only as reference players.
@@ -502,7 +507,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **C1.15** | **Matter's ingest rules** as pure logic: upload URLs, session and segment numbering, the three upload orders (Interface-1, Interface-2 HLS, Interface-2 DASH) written as a folder tree | spec §CMAF Ingestion, DASH-IF Ingest §6–7 | The tree matches the spec's example lists; pushed with `curl --http2` and a client certificate, `push_av_server` accepts all three |
+| **C1.15** | **Matter's ingest rules as an example** (`examples/matter_push_av/`), a program that *uses* the recorder and sets Matter's options — nothing Matter goes into the library: upload URLs, session and segment numbering (from 1001), playlist type, `X-EXTINF-duration`, dynamic → static manifest, the three upload orders (Interface-1, Interface-2 HLS, Interface-2 DASH) written as a folder tree; the reference server's outdated HLS rule (no type, then `VOD`) as an option | spec §CMAF Ingestion, DASH-IF Ingest §6–7 | The tree matches the spec's example lists; pushed with `curl --http2` and a client certificate, `push_av_server` accepts all three |
 | **C1.16** | **HTTP/2 framing**: connection preface, 9-byte frame header, SETTINGS, PING, GOAWAY; own test server and client over plain TCP | RFC 9113 §3–6 | `curl --http2-prior-knowledge` talks to our server; our client talks to it too |
 | **C1.17** | **HPACK**: integer coding, static and dynamic table, literal headers, Huffman decoding | RFC 7541 | RFC 7541 Appendix C examples pass; curl's request headers decoded |
 | **C1.18** | **Streams and flow control**: HEADERS + DATA, windows, stream reset (cancel), several streams at once; a request body sent while it is still being produced | RFC 9113 §5, §6.9 | A segment uploads chunk by chunk as the segmenter makes it; cancel stops it mid-way |
@@ -548,7 +553,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 2. **Shared files** — `CMakeLists.txt`, `esp32/components/*`, `esp32/unit_tests/*`, `src/{platform,core,crypto,h264}`, the media library, `tests/test.h`, CI, the tables of this plan: change them in a commit of their own and tell the user, who tells the other chat.
 3. **Commits** contain only the line's own paths (never "add everything"). Messages: `Step N: …` for Track A, `C1.N: …` for Push AV.
 4. **Logs.** Track A appends to *Log* at the end of this file; Push AV appends to *Log — Push AV* below. The two never edit the same lines.
-5. **Build folders.** `build/` for Track A, `build-pushav/` for Push AV.
+5. **Build folders.** `build/` for Track A, `build-cmaf/` for Push AV (`-DCMAF_RECORDER_ONLY=ON`; was `build-pushav/` until 2026-12-03).
 6. A step that needs something the other line owns is **not** built twice: stop at the sync point and tell the user.
 
 ### Log — Push AV
@@ -690,6 +695,11 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - Why the final type is a separate setting: the Matter reference server (`push_av_server/src/validation.py`, HLS checks added 2026-04-13) requires **no** playlist type in the initial playlist and `#EXT-X-PLAYLIST-TYPE:VOD` in the final one. That is the spec's text of 2025-12-08; the spec changed on 2026-02-18 ("Fix incorrect usage of PLAYLIST type VOD") to `EVENT` throughout. The reference server still checks the old rule — with the current spec our playlists would be rejected there in strict mode. Both combinations are now one setting away; the Matter layer will choose.
 - Also from reading that server: it checks **paths, order and a few playlist lines only** — no media bytes, no MPD content beyond `@type`. Passing it proves the upload sequence, not the media.
 - 1 test (the three playlist types); 180 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
+
+#### Rename — the library is the CMAF recorder
+- Decided 2026-12-03: Matter's rules are an example that *uses* the component, not part of it (`examples/matter_push_av/`, C1.15). With Matter out, "Push AV" — Matter's name — no longer describes the library, so `wr_pushav` became **`cmaf_recorder`**: fragmented MP4 / CMAF, HLS, DASH and (later) their upload, for any stack and any receiver.
+- Renamed: library and ESP-IDF component `cmaf_recorder`, `cmake/cmaf_recorder.cmake` and `cmake/cmaf_recorder_sources.cmake`, option `-DCMAF_RECORDER_ONLY=ON`, build folder `build-cmaf/`, test program `tests_cmaf`, CI job `cmaf-recorder-alone`. The track keeps its name (C1 "Push AV") and its commit prefix (`C1.N`). Older log entries keep the names they were written with.
+- A shared change (top-level CMake, CI, ESP components, P4 test app), so one commit of its own.
 
 ---
 

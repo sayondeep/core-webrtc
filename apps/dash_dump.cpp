@@ -1,7 +1,7 @@
 // dash_dump — Step C1.7: read a DASH manifest and compute what a player computes.
 //
 //   curl -o bbb.mpd https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd
-//   ./build-pushav/dash_dump bbb.mpd
+//   ./build-cmaf/dash_dump bbb.mpd
 //
 // Prints the levels (Period, AdaptationSet, Representation) and, for the
 // smallest Representation of each set, the segment list the template stands

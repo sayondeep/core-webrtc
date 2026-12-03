@@ -1,6 +1,6 @@
 // mp4_init — Step C1.8: write OUR init segment for an existing recording.
 //
-//   ./build-pushav/mp4_init <recording.mp4> <our_init.mp4> [combined.mp4]
+//   ./build-cmaf/mp4_init <recording.mp4> <our_init.mp4> [combined.mp4]
 //
 // Takes the codec setup of the recording's H.264 track (SPS, PPS, picture
 // size, timescale, track id), writes a CMAF header with our own writer, and —
@@ -10,9 +10,9 @@
 // The combined file is the test: the frames were encoded for the original
 // header, so they only decode if ours says the same thing.
 //
-//   ./build-pushav/mp4_dump our_init.mp4          the tree we wrote
-//   ./build-pushav/cmaf_check combined.mp4        the rules
-//   ./build-pushav/mp4_split combined.mp4 dir     ... and play it: web/mse.html
+//   ./build-cmaf/mp4_dump our_init.mp4          the tree we wrote
+//   ./build-cmaf/cmaf_check combined.mp4        the rules
+//   ./build-cmaf/mp4_split combined.mp4 dir     ... and play it: web/mse.html
 
 #include <cinttypes>
 #include <cstdio>

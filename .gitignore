@@ -1,5 +1,5 @@
 build/
-# the Push AV line's own desktop build folder (cmake -B build-pushav -DWR_PUSHAV_ONLY=ON)
+# the CMAF recorder's own desktop build folder (cmake -B build-cmaf -DCMAF_RECORDER_ONLY=ON)
 build-*/
 .DS_Store
 # ESP-IDF build outputs

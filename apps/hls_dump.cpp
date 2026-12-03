@@ -1,8 +1,8 @@
 // hls_dump — Step C1.6: read an HLS playlist and say what a player learns from it.
 //
 //   curl -o master.m3u8 https://.../master.m3u8
-//   ./build-pushav/hls_dump master.m3u8        the versions of the stream
-//   ./build-pushav/hls_dump prog_index.m3u8    the segments of one version
+//   ./build-cmaf/hls_dump master.m3u8        the versions of the stream
+//   ./build-cmaf/hls_dump prog_index.m3u8    the segments of one version
 //
 // For a media playlist it prints what is NOT written in the file: each
 // segment's start time (the sum of the EXTINF values before it).

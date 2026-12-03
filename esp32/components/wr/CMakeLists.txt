@@ -3,7 +3,7 @@
 # macOS, the platform layer did its job.
 #
 # Step C1.0: platform, core and crypto moved to the component wr_base, which
-# the Push AV recorder shares. Apps keep asking for `wr` and get both.
+# the CMAF recorder shares. Apps keep asking for `wr` and get both.
 
 set(WR_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
 

@@ -1,7 +1,7 @@
 // cmaf_check — Step C1.5: does this fragmented MP4 follow the CMAF rules?
 //
-//   ./build-pushav/cmaf_check recording.mp4                 one file: header + fragments
-//   ./build-pushav/cmaf_check init.mp4 seg_1.m4s seg_2.m4s  the pieces, in order
+//   ./build-cmaf/cmaf_check recording.mp4                 one file: header + fragments
+//   ./build-cmaf/cmaf_check init.mp4 seg_1.m4s seg_2.m4s  the pieces, in order
 //
 // Several files are checked as one: glued together, a CMAF header and its
 // segments must be a valid fragmented MP4. Prints one line per rule:

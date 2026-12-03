@@ -2,8 +2,8 @@
 # platform layer, sockets, event loop, byte helpers, hashes. The SAME sources
 # the desktop CMakeLists.txt puts into its wr_base library.
 #
-#   wr         (WebRTC stack, Track A)   REQUIRES wr_base
-#   wr_pushav  (Push AV recorder, C1)    REQUIRES wr_base, and never wr
+#   wr             (WebRTC stack, Track A)   REQUIRES wr_base
+#   cmaf_recorder  (CMAF recorder, C1)       REQUIRES wr_base, and never wr
 
 set(WR_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
 

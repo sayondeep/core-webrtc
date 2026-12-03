@@ -1,10 +1,10 @@
 // mp4_mux — Step C1.9: a raw H.264 file in, a fragmented MP4 out. Every box is ours.
 //
-//   ./build-pushav/mp4_mux <in.h264> <width> <height> <fps> <out.mp4>
+//   ./build-cmaf/mp4_mux <in.h264> <width> <height> <fps> <out.mp4>
 //
-//   ./build-pushav/mp4_extract tests/data/classic_small.mp4 clip.h264     (a .h264 to start from)
-//   ./build-pushav/mp4_mux clip.h264 224 128 15 ours.mp4
-//   ./build-pushav/cmaf_check ours.mp4
+//   ./build-cmaf/mp4_extract tests/data/classic_small.mp4 clip.h264     (a .h264 to start from)
+//   ./build-cmaf/mp4_mux clip.h264 224 128 15 ours.mp4
+//   ./build-cmaf/cmaf_check ours.mp4
 //   open ours.mp4
 //
 // What it does, and the recorder will do with live frames:

@@ -1,15 +1,15 @@
-# pushav_sources.cmake — the Push AV line's file lists, in ONE place.
+# cmaf_recorder_sources.cmake — the CMAF recorder's file lists, in ONE place.
 #
 # Read by three builds, so a new step edits only this file:
-#   cmake/pushav.cmake                      desktop library, tools, tests
-#   esp32/components/wr_pushav              the library as an ESP-IDF component
-#   esp32/unit_tests/main                   the tests on the P4, data files in flash
+#   cmake/cmaf_recorder.cmake         desktop library, tools, tests
+#   esp32/components/cmaf_recorder    the library as an ESP-IDF component
+#   esp32/unit_tests/main             the tests on the P4, data files in flash
 #
 # Paths are relative to the repository root. Plain set() only: ESP-IDF reads
 # component files in a script mode where targets do not exist.
 
 # The recorder library.
-set(WR_PUSHAV_SOURCES
+set(CMAF_RECORDER_SOURCES
   # C1.1 — MP4 box reader
   src/mp4/box.cpp
   # C1.2 — H.264 in MP4 (avcC, length prefixes) and the classic sample tables
@@ -35,7 +35,7 @@ set(WR_PUSHAV_SOURCES
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
-set(WR_PUSHAV_TEST_SOURCES
+set(CMAF_RECORDER_TEST_SOURCES
   tests/test_mp4.cpp
   tests/test_mp4_tables.cpp
   tests/test_mp4_fragments.cpp
@@ -48,7 +48,7 @@ set(WR_PUSHAV_TEST_SOURCES
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).
-set(WR_PUSHAV_TEST_DATA
+set(CMAF_RECORDER_TEST_DATA
   chrome_fragmented.mp4
   classic_small.mp4
   chrome_6_fragments.mp4

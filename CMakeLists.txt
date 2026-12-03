@@ -19,11 +19,12 @@ add_compile_options(-fno-exceptions -fno-rtti)
 #
 #   wr_base     platform layer, sockets, event loop, byte helpers, hashes:
 #               everything that is not WebRTC
-#   wr          the WebRTC stack                      (Track A)  -> needs wr_base
-#   wr_pushav   the Push AV recorder (cmake/pushav.cmake, C1) -> needs wr_base ONLY
+#   wr             the WebRTC stack                    (Track A)  -> needs wr_base
+#   cmaf_recorder  the CMAF recorder: fMP4, HLS, DASH, upload (C1, the Push AV line;
+#                  cmake/cmaf_recorder.cmake)                       -> needs wr_base ONLY
 #
 # The arrows are the rule: the recorder never links WebRTC code, so any other
-# stack can use it. The linker enforces it — see WR_PUSHAV_ONLY below.
+# stack can use it. The linker enforces it — see CMAF_RECORDER_ONLY below.
 add_library(wr_base STATIC
   # Step 8 — platform layer (POSIX here, ESP-IDF on device)
   src/platform/platform.cpp
@@ -44,18 +45,18 @@ add_library(wr_base STATIC
 )
 target_include_directories(wr_base PUBLIC src)
 
-# The Push AV line's own targets (library, tools, tests). They are defined
+# The CMAF recorder's targets (library, tools, tests; the Push AV line). They are defined
 # before `wr` exists, so they cannot link it by accident.
-include(cmake/pushav.cmake)
+include(cmake/cmaf_recorder.cmake)
 
-# Build the Push AV line alone, in its own folder, with no WebRTC code at all:
+# Build the CMAF recorder alone, in its own folder, with no WebRTC code at all:
 #
-#   cmake -B build-pushav -DWR_PUSHAV_ONLY=ON && cmake --build build-pushav -j
+#   cmake -B build-cmaf -DCMAF_RECORDER_ONLY=ON && cmake --build build-cmaf -j
 #
 # Two uses: proof that the recorder stands alone (CI runs this), and a build
 # that does not break while Track A's sources are in the middle of an edit.
-option(WR_PUSHAV_ONLY "Build only wr_base and the Push AV targets" OFF)
-if(WR_PUSHAV_ONLY)
+option(CMAF_RECORDER_ONLY "Build only wr_base and the CMAF recorder targets" OFF)
+if(CMAF_RECORDER_ONLY)
   return()
 endif()
 
@@ -106,10 +107,10 @@ add_executable(tests
   tests/test_ice_agent.cpp
   tests/test_pc.cpp
   tests/test_split.cpp
-  # the Push AV line's tests (the list lives in cmake/pushav_sources.cmake)
-  ${WR_PUSHAV_TEST_SOURCES}
+  # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
+  ${CMAF_RECORDER_TEST_SOURCES}
 )
-target_link_libraries(tests wr wr_pushav)
+target_link_libraries(tests wr cmaf_recorder)
 # Tests read real captures (e.g. a Chrome offer) from tests/data.
 target_compile_definitions(tests PRIVATE WR_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
 
