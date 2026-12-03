@@ -493,7 +493,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **C1.8** ✅ | Box writer + **init segment**: `ftyp` + `moov` (empty sample tables, `mvex`), width / height / profile taken from the SPS | 23000-19 §7.3 | `mp4_dump` of ours next to Chrome's; `cmaf_check` passes |
 | **C1.9** ✅ | **Media segment**: `styp` + `moof` + `mdat`; start codes → length prefixes; durations from capture times; keyframe flags; `tfdt` | 14496-12 §8.8, 14496-15 §5.3 | Init + segments in one file play in Chrome and QuickTime; a wrong data offset or missing `tfdt` breaks as predicted |
 | **C1.10** ✅ | **Segmenter and chunks**: cut at keyframes every `SegmentDuration`; `ChunkDuration` → several `moof` + `mdat` per segment; bytes handed out as they are produced, no whole-segment buffer | 23000-19 §7.3.3 | Own Media Source page plays segments one by one; chunk overhead measured against the spec's 144 bytes; memory per track stays flat |
-| **C1.11** | **HLS, writing**: media playlist for finished segments, then growing (`EVENT`) and closed (`ENDLIST`); multivariant playlist with `CODECS`, `RESOLUTION`, `BANDWIDTH` | RFC 8216 §4.3–4.4, §6.2 | Safari and the own player play our stream from `http_server`, while growing and after it is closed |
+| **C1.11** ✅ | **HLS, writing**: media playlist for finished segments, then growing (`EVENT`) and closed (`ENDLIST`); multivariant playlist with `CODECS`, `RESOLUTION`, `BANDWIDTH` | RFC 8216 §4.3–4.4, §6.2 | Safari and the own player play our stream from `http_server`, while growing and after it is closed |
 | **C1.12** | **DASH, writing**: static manifest with `SegmentTemplate` + `$Number$`; dynamic manifest (availability start time, update period); dynamic → static with `SegmentTimeline` | 23009-1 §5.3, DASH-IF Ingest §7 | dash.js and the own player play the same media files HLS used — one set of files, two descriptions |
 | **C1.13** | **Opus track** *(needs Step 38)*: `Opus` + `dOps`, own track, timelines of audio and video aligned; audio group in HLS, second AdaptationSet in DASH | Opus in ISOBMFF | Picture and sound in sync in Safari and dash.js |
 | **C1.14** | Metadata track (`urim`) — only once the spec feature is final | DASH-IF Ingest §6.6 | — |
@@ -672,8 +672,17 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - `MediaPlaylistWriter` (`initial()`, `growing()`, `final()`) is filled from the segmenter's `on_segment_end`: number → the URI, duration → `#EXTINF`. `format_duration()` writes ticks as `4.00000` with integer arithmetic only (5 decimals as in the spec's example; within 5 µs at 90 kHz) and serves both `#EXTINF` and `X-EXTINF-duration`, so they cannot disagree. The type stays `EVENT` when `ENDLIST` is added. A segment longer than the target duration is flagged and the playlist states the larger value. URIs with spaces, quotes or line breaks are refused.
 - `mp4_segment` writes the session tree; it matches the spec's example list. The sum of the `EXTINF` values before a segment equals its `tfdt` within the rounding (tested at 30.03 fps).
 - **Safari plays `session_1/index.m3u8`** — the first player not written by us to accept our output; `web/hls.html` plays it from the multivariant playlist too.
-- Open, second half: a playlist that grows while it is played (our player reads the playlist once; nothing serves a growing one yet).
+- Second half below.
 - 6 tests, each playlist compared with its exact text and read back by the C1.6 parser; 179 in the full suite on the Mac (`-Werror`, ASan + UBSan) and on the P4.
+
+#### C1.11, second half — a playlist that grows while it is played
+- No library change: `growing()` already wrote the live form. This half built the proof that players can follow it.
+- `mp4_segment … <live_seconds>` replays a `.h264` file as if it were a camera: the clip is looped with timestamps that keep counting, each frame reaches the segmenter at its own time on the wall clock, and the media playlist gains two lines after each segment, `ENDLIST` at the end. Simulated: the source (even frame times, no jitter) and who updates the playlist (the tool; in Push AV the server, from `X-EXTINF-duration`).
+- `web/hls.html` re-fetches a playlist without `ENDLIST` every half target duration (RFC 8216 §6.3.4), appends what was added at its end, and ends the stream when `ENDLIST` appears; playlists are fetched with `cache: 'no-store'`.
+- Our player joined a 16 s replay with one segment listed, followed it through 8 segments (13 playlist fetches) and stopped at `ENDLIST` with no stall. **Safari plays the growing playlist too**, and stops when it ends.
+- The three states of a media playlist: initial (header only) → growing (segments so far) → complete (all, then `ENDLIST`); each is the previous with lines added at its end — what `EVENT` promises. The `ENDLIST` *appearing* while a player follows is a different case from opening a finished playlist: the player must stop polling and end the stream, or it waits forever.
+- For the recorder and the server: a segment is listed only once complete (its file exists earlier); a changing playlist is replaced in one step (write beside, rename), or a player can read half of it; live playlists must not be cached; a player polls about once per second per viewer with 2 s segments.
+- 179 tests unchanged on the Mac and the P4; the replay mode runs clean under ASan + UBSan.
 
 ---
 

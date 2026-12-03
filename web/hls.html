@@ -11,6 +11,8 @@
     3. fetch its MEDIA playlist      -> EXT-X-MAP (init segment), EXTINF + URL per segment
     4. append init, then segments    -> the loop of web/mse.html (C1.4)
     5. keep a few segments ahead of the playback position; stop at EXT-X-ENDLIST
+    6. no EXT-X-ENDLIST yet? the stream is LIVE: fetch the media playlist again and
+       append what was added at its end, until ENDLIST appears
 
   Video and audio are separate CMAF tracks: two playlists, two SourceBuffers.
 
@@ -88,7 +90,8 @@ function parseMedia(text) {
 }
 
 // ---------------------------------------------------------------- fetching
-const text = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`); return r.text(); };
+// 'no-store': a live playlist changes under the same URL; a cached copy would hide new segments
+const text = async (url) => { const r = await fetch(url, { cache: 'no-store' }); if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`); return r.text(); };
 async function bytes(url, range) {                 // a whole URL, or "length bytes at offset" of it
   const headers = range ? { Range: `bytes=${range.offset}-${range.offset + range.length - 1}` } : {};
   const r = await fetch(url, { headers });
@@ -179,11 +182,28 @@ async function main() {
   }
 
   // 4b. segments, always for the track that has less buffered; 5. only a few seconds ahead
-  let offset = null, started = false;
+  let offset = null, started = false, reloads = 0;
+  const began = performance.now();
+  const wall = () => ((performance.now() - began) / 1000).toFixed(1);   // seconds since loading began
   const count = (t) => Math.min(t.playlist.segments.length, maxSegments);
   for (;;) {
     const open = tracks.filter((t) => t.next < count(t));
-    if (!open.length) break;
+    if (!open.length) {
+      // Everything listed has been appended. A playlist without ENDLIST is LIVE: more will
+      // be added at its end, so ask again — after half a target duration, as long as nothing
+      // has changed (RFC 8216 §6.3.4). With ENDLIST the list is complete: done.
+      const live = tracks.filter((t) => !t.playlist.ended && t.next < maxSegments);
+      if (!live.length) break;
+      await sleep(live[0].playlist.target * 500);
+      for (const t of live) {
+        const fresh = parseMedia(await text(t.url));
+        reloads++;
+        if (fresh.segments.length !== t.playlist.segments.length || fresh.ended)
+          log(`${t.kind} playlist   reloaded at ${wall()} s: ${fresh.segments.length} segments${fresh.ended ? ', ENDLIST — the clip is complete' : ''}`);
+        t.playlist = fresh;  // an EVENT playlist only grows at its end: what was appended stays valid
+      }
+      continue;
+    }
     const t = open.sort((a, b) => bufferedEnd(a.sb) - bufferedEnd(b.sb))[0];
     if (bufferedEnd(t.sb) - video.currentTime > ahead) { await sleep(250); continue; }   // enough for now
 
@@ -198,7 +218,8 @@ async function main() {
     }
     if (t.sb.timestampOffset !== offset) t.sb.timestampOffset = offset;
     await append(t.sb, data);
-    log(`${t.kind} #${String(t.next).padEnd(3)}       ${String(data.length).padStart(7)} bytes · playlist ${s.start.toFixed(1)}–${(s.start + s.duration).toFixed(1)} s · tfdt ${tfdt.toFixed(3)} s · buffered to ${bufferedEnd(t.sb).toFixed(3)} s`);
+    log(`${t.kind} #${String(t.next).padEnd(3)}       ${String(data.length).padStart(7)} bytes · playlist ${s.start.toFixed(1)}–${(s.start + s.duration).toFixed(1)} s · tfdt ${tfdt.toFixed(3)} s · buffered to ${bufferedEnd(t.sb).toFixed(3)} s` +
+        (reloads ? ` · playing at ${video.currentTime.toFixed(1)} s` : ''));
 
     if (!started && tracks.every((x) => x.next > 0)) {
       started = true;
@@ -206,7 +227,8 @@ async function main() {
     }
   }
   if (tracks.every((t) => t.playlist.ended || maxSegments !== Infinity)) ms.endOfStream();
-  log(`all appended     duration ${video.duration.toFixed(3)} s · picture ${video.videoWidth}x${video.videoHeight}`);
+  log(`all appended     duration ${video.duration.toFixed(3)} s · picture ${video.videoWidth}x${video.videoHeight}` +
+      (reloads ? ` · the playlist was fetched ${reloads + 1} times` : ''));
 
   if (q.has('post')) {                               // scripted run: let it play a little, then report
     await sleep(4000);

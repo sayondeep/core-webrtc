@@ -1,7 +1,7 @@
 // mp4_segment — Steps C1.10–C1.11: a raw H.264 file in, the files of a Push AV
 // session (Interface-2 HLS) out, in the folder layout the spec prescribes.
 //
-//   ./build-pushav/mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms]
+//   ./build-pushav/mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms] [live_seconds]
 //
 //   <session_dir>/index.m3u8                 the multivariant playlist      (upload 1)
 //   <session_dir>/video/index.m3u8           the media playlist             (upload 2: initial; upload 5: final)
@@ -13,14 +13,30 @@
 // (defaults 4000 and 0). The frames go through the same Segmenter and playlist
 // writer the recorder uses.
 //
+// With live_seconds the file is REPLAYED AS IF IT WERE A CAMERA: the clip is
+// looped to that length with timestamps that keep counting, and every frame is
+// handed to the segmenter at its own time on the wall clock. The files then
+// appear as they would during a recording: the playlist without ENDLIST first,
+// two more lines after each segment, ENDLIST at the end. Serve the folder and
+// open the playlist while it runs:
+//
+//   ./build-pushav/mp4_segment clip.h264 320 240 30 build-pushav/live 2000 500 60 &
+//   web/hls.html?url=/build-pushav/live/index.m3u8        (or the same URL in Safari)
+//
+// What is simulated: the source (a file, with perfectly even frame times) and
+// who updates the playlist (this tool; in Push AV the SERVER appends the lines
+// from each upload's X-EXTINF-duration header).
+//
 //   ./build-pushav/cmaf_check <session_dir>/video/video.init <session_dir>/video/segment_*.m4s
 //   ./build-pushav/hls_dump <session_dir>/video/index.m3u8
 //   web/hls.html?url=/<session_dir>/index.m3u8
 
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/stat.h>
@@ -33,6 +49,33 @@
 using namespace wr;
 
 namespace {
+
+bool write_file(const std::string& path, const uint8_t* data, size_t size) {
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  bool ok = std::fwrite(data, 1, size, f) == size;
+  return std::fclose(f) == 0 && ok;
+}
+
+// Replace a file in one step (write beside it, then rename), so a player that
+// fetches the playlist while it is being updated never reads half of it.
+bool replace_file(const std::string& path, const std::string& text) {
+  const std::string temporary = path + ".tmp";
+  return write_file(temporary, reinterpret_cast<const uint8_t*>(text.data()), text.size()) &&
+         std::rename(temporary.c_str(), path.c_str()) == 0;
+}
+
+// Only measures: the bitrate of the busiest segment, for the multivariant playlist.
+struct RateSink : mp4::SegmentSink {
+  uint32_t timescale = 90000;
+  double peak = 0;
+  void on_segment_start(uint64_t, uint64_t) override {}
+  void on_bytes(const uint8_t*, size_t) override {}
+  void on_segment_end(const mp4::SegmentInfo& s) override {
+    double rate = double(s.bytes) * 8 * timescale / double(s.duration);
+    if (rate > peak) peak = rate;
+  }
+};
 
 // Writes each segment to its own file as the bytes arrive.
 class FileSink : public mp4::SegmentSink {
@@ -58,11 +101,11 @@ class FileSink : public mp4::SegmentSink {
     // What the recorder does at the end of every segment: one playlist entry, and the
     // same duration text for the upload's X-EXTINF-duration header.
     playlist.add_segment(name_, s.duration);
+    // Live: the playlist a viewer is served gains this segment now (no ENDLIST yet).
+    if (!live_playlist.empty() && !replace_file(live_playlist, playlist.growing())) failed = true;
     std::printf("video/%-18s %7zu bytes  %3" PRIu32 " frames  %2" PRIu32 " chunk(s)  first bytes after %.3f s   X-EXTINF-duration: %s\n",
                 name_.c_str(), s.bytes, s.frames, s.chunks, first_bytes_at_ - start,
                 hls::format_duration(s.duration, timescale_).c_str());
-    double bits_per_second = double(s.bytes) * 8 / length;
-    if (bits_per_second > peak_bitrate) peak_bitrate = bits_per_second;
     char row[200];
     std::snprintf(row, sizeof row, "%s    {\"file\": \"%s\", \"start\": %.6f, \"duration\": %.6f, \"keyframe\": true}",
                   json.empty() ? "" : ",\n", name_.c_str(), start, length);
@@ -72,7 +115,7 @@ class FileSink : public mp4::SegmentSink {
   }
 
   hls::MediaPlaylistWriter playlist;
-  double peak_bitrate = 0;
+  std::string live_playlist;  // path of the media playlist to keep up to date; empty = not live
   std::string json;
   size_t total_bytes = 0;
   uint32_t chunks = 0;
@@ -85,26 +128,22 @@ class FileSink : public mp4::SegmentSink {
   double now_ = 0, first_bytes_at_ = -1;
 };
 
-bool write_file(const std::string& path, const uint8_t* data, size_t size) {
-  std::FILE* f = std::fopen(path.c_str(), "wb");
-  if (!f) return false;
-  bool ok = std::fwrite(data, 1, size, f) == size;
-  return std::fclose(f) == 0 && ok;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 6 || argc > 8) {
-    std::fprintf(stderr, "usage: mp4_segment <in.h264> <width> <height> <fps> <out_dir> [segment_ms] [chunk_ms]\n");
+  if (argc < 6 || argc > 9) {
+    std::fprintf(stderr, "usage: mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms] [live_seconds]\n");
     return 2;
   }
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a line at a time, also into a pipe: live progress stays visible
   const int width = std::atoi(argv[2]), height = std::atoi(argv[3]);
   const double fps = std::atof(argv[4]);
   const std::string dir = argv[5];
   mp4::SegmenterConfig sc;
   if (argc > 6) sc.segment_ms = uint32_t(std::atoi(argv[6]));
   if (argc > 7) sc.chunk_ms = uint32_t(std::atoi(argv[7]));
+  const double live_seconds = argc > 8 ? std::atof(argv[8]) : 0;
+  const bool live = live_seconds > 0;
   std::string error;
   if (width <= 0 || width > 65535 || height <= 0 || height > 65535 || fps <= 0 || fps > 1000 ||
       !mp4::Segmenter::validate(sc, &error)) {
@@ -157,13 +196,37 @@ int main(int argc, char** argv) {
   pc.target_duration = (sc.segment_ms + 999) / 1000;  // SegmentDuration, rounded up to whole seconds
   pc.media_sequence = sc.first_segment;
   FileSink sink(track_dir, config.timescale, pc);
+  if (live) sink.live_playlist = track_dir + "/index.m3u8";
   mp4::Segmenter segmenter(sc, sink);
   std::string codec;
   size_t media = 0;
-  for (size_t i = 0; i < frames.size(); i++) {
+  // Live: loop the clip to the asked length. Frame i is frame (i mod n) of the file, but its
+  // TIME keeps counting, so tfdt and the timeline continue as in one long recording.
+  const size_t total = live ? size_t(live_seconds * fps + 0.5) : frames.size();
+  const auto wall_start = std::chrono::steady_clock::now();
+
+  // The bitrate for the multivariant playlist, which is written FIRST (upload 1). A camera
+  // takes the encoder's configured bitrate; a file has none, so one pass over the clip measures it.
+  RateSink rate;
+  rate.timescale = config.timescale;
+  {
+    mp4::Segmenter measure(sc, rate);
+    for (size_t i = 0; i < frames.size(); i++) {
+      Bytes sample;
+      mp4::FrameNals found;
+      mp4::annex_b_to_sample(frames[i].begin, size_t(frames[i].end - frames[i].begin), sample, &found);
+      if (!measure.push(sample.data(), sample.size(), time_of(i), found.keyframe, &error)) break;
+    }
+    measure.finish(time_of(frames.size()), &error);
+  }
+
+  for (size_t i = 0; i < total; i++) {
+    const Span& frame = frames[i % frames.size()];
     Bytes sample;
     mp4::FrameNals found;
-    mp4::annex_b_to_sample(frames[i].begin, size_t(frames[i].end - frames[i].begin), sample, &found);
+    mp4::annex_b_to_sample(frame.begin, size_t(frame.end - frame.begin), sample, &found);
+    if (live)  // a camera delivers frame i at its capture time: wait for it
+      std::this_thread::sleep_until(wall_start + std::chrono::microseconds(int64_t(double(i) * 1e6 / fps)));
     if (i == 0) {
       config.sps = found.sps;
       config.pps = found.pps;
@@ -175,15 +238,29 @@ int main(int argc, char** argv) {
       }
       auto parsed = mp4::read_avc_config(avcc.data(), avcc.size());
       codec = parsed ? mp4::codec_string(*parsed) : "";
-      // Upload 2 of the spec's order: the initial media playlist — EVENT, no segments yet.
-      // (The same file is written again at the end, complete: upload 5.)
+      // Upload 1: the multivariant playlist.
+      hls::VariantStream variant;
+      variant.uri = "video/index.m3u8";
+      variant.bandwidth = uint32_t(rate.peak + 0.5);
+      variant.codecs = codec;
+      variant.width = uint32_t(width);
+      variant.height = uint32_t(height);
+      variant.frame_rate_milli = uint32_t(fps * 1000 + 0.5);
+      std::string multivariant;
+      if (!hls::write_multivariant_playlist({variant}, multivariant, &error) || !replace_file(dir + "/index.m3u8", multivariant)) {
+        std::fprintf(stderr, "multivariant playlist: %s\n", error.c_str());
+        return 1;
+      }
+      // Upload 2: the initial media playlist — EVENT, no segments yet.
+      // (The same file is written again at the end, complete: upload 5.) Upload 3: the init segment.
       std::string initial = sink.playlist.initial();
-      if (!write_file(track_dir + "/index.m3u8", reinterpret_cast<const uint8_t*>(initial.data()), initial.size()) ||
-          !write_file(track_dir + "/video.init", init.data(), init.size())) {
+      if (!write_file(track_dir + "/video.init", init.data(), init.size()) || !replace_file(track_dir + "/index.m3u8", initial)) {
         std::fprintf(stderr, "cannot write into %s\n", track_dir.c_str());
         return 1;
       }
-      std::printf("SegmentDuration %" PRIu32 " ms, ChunkDuration %" PRIu32 " ms\n", sc.segment_ms, sc.chunk_ms);
+      std::printf("SegmentDuration %" PRIu32 " ms, ChunkDuration %" PRIu32 " ms%s\n", sc.segment_ms, sc.chunk_ms,
+                  live ? " — LIVE replay: the files appear at the pace of a recording" : "");
+      std::printf("%-24s %7zu bytes  the multivariant playlist\n", "index.m3u8", multivariant.size());
       std::printf("video/%-18s %7zu bytes  the initial media playlist: EVENT, no segments\n", "index.m3u8", initial.size());
       std::printf("video/%-18s %7zu bytes  %s, %dx%d\n", "video.init", init.size(), codec.c_str(), width, height);
     }
@@ -194,8 +271,8 @@ int main(int argc, char** argv) {
     }
     media += sample.size();
   }
-  sink.set_time(double(time_of(frames.size())) / config.timescale);
-  if (!segmenter.finish(time_of(frames.size()), &error) || sink.failed) {
+  sink.set_time(double(time_of(total)) / config.timescale);
+  if (!segmenter.finish(time_of(total), &error) || sink.failed) {
     std::fprintf(stderr, "%s\n", sink.failed ? "cannot write a segment file" : error.c_str());
     return 1;
   }
@@ -206,27 +283,10 @@ int main(int argc, char** argv) {
 
   // Upload 5: the media playlist again, now with every segment and ENDLIST.
   std::string final_playlist = sink.playlist.final();
-  write_file(track_dir + "/index.m3u8", reinterpret_cast<const uint8_t*>(final_playlist.data()), final_playlist.size());
+  replace_file(track_dir + "/index.m3u8", final_playlist);
   std::printf("video/%-18s %7zu bytes  the final media playlist: %zu segments, ENDLIST%s\n", "index.m3u8", final_playlist.size(),
               sink.playlist.segments(), sink.playlist.target_exceeded() ? "  (a segment exceeded the target duration!)" : "");
-
-  // Upload 1: the multivariant playlist. A camera writes it FIRST, from the encoder's
-  // configured bitrate; a file has no such setting, so here it is the busiest segment's rate.
-  hls::VariantStream variant;
-  variant.uri = "video/index.m3u8";
-  variant.bandwidth = uint32_t(sink.peak_bitrate + 0.5);
-  variant.codecs = codec;
-  variant.width = uint32_t(width);
-  variant.height = uint32_t(height);
-  variant.frame_rate_milli = uint32_t(fps * 1000 + 0.5);
-  std::string multivariant;
-  if (!hls::write_multivariant_playlist({variant}, multivariant, &error) ||
-      !write_file(dir + "/index.m3u8", reinterpret_cast<const uint8_t*>(multivariant.data()), multivariant.size())) {
-    std::fprintf(stderr, "multivariant playlist: %s\n", error.c_str());
-    return 1;
-  }
-  std::printf("%-24s %7zu bytes  the multivariant playlist\n", "index.m3u8", multivariant.size());
-  std::printf("%zu frames, %zu bytes of video; boxes in the segments %zu bytes (%.2f %%), %" PRIu32 " chunks\n", frames.size(),
+  std::printf("%zu frames, %zu bytes of video; boxes in the segments %zu bytes (%.2f %%), %" PRIu32 " chunks\n", total,
               media, sink.total_bytes - media, 100.0 * double(sink.total_bytes - media) / double(sink.total_bytes), sink.chunks);
   std::printf("most video held at once: %zu bytes (%.1f %% of the recording)\n", segmenter.peak_buffered(),
               100.0 * double(segmenter.peak_buffered()) / double(media));
