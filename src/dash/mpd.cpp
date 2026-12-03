@@ -145,12 +145,25 @@ std::optional<Mpd> parse_mpd(std::string_view text, std::string* error) {
   if (!duration_attribute(*root, "mediaPresentationDuration", mpd.duration) ||
       !duration_attribute(*root, "minBufferTime", mpd.min_buffer_time))
     return std::nullopt;
+  if (const std::string* s = root->attribute("profiles")) mpd.profiles = *s;
+  if (const std::string* s = root->attribute("availabilityStartTime")) mpd.availability_start_time = *s;
+  if (const std::string* s = root->attribute("publishTime")) mpd.publish_time = *s;
+  if (root->attribute("minimumUpdatePeriod") && !duration_attribute(*root, "minimumUpdatePeriod", mpd.minimum_update_period))
+    return std::nullopt;
+  if (root->attribute("suggestedPresentationDelay") &&
+      !duration_attribute(*root, "suggestedPresentationDelay", mpd.suggested_presentation_delay))
+    return std::nullopt;
+  if (const XmlElement* timing = root->child("UTCTiming")) {
+    if (const std::string* s = timing->attribute("schemeIdUri")) mpd.utc_timing_scheme = *s;
+    if (const std::string* s = timing->attribute("value")) mpd.utc_timing_value = *s;
+  }
   if (const XmlElement* base = root->child("BaseURL")) mpd.base_url = base->text;
 
   for (const XmlElement& pe : root->children) {
     if (pe.name != "Period") continue;
     Period period;
     if (const std::string* s = pe.attribute("id")) period.id = *s;
+    period.has_start = pe.attribute("start") != nullptr;
     if (!duration_attribute(pe, "start", period.start) || !duration_attribute(pe, "duration", period.duration)) return std::nullopt;
     SegmentTemplate period_template;
     if (!merge_template(pe, period_template, error)) return std::nullopt;
@@ -162,8 +175,15 @@ std::optional<Mpd> parse_mpd(std::string_view text, std::string* error) {
       if (const std::string* s = ae.attribute("mimeType")) set_mime = *s;
       if (const std::string* s = ae.attribute("codecs")) set_codecs = *s;
       if (const std::string* s = ae.attribute("contentType")) set.content_type = *s;
-      for (const char* name : {"segmentStartsWithSAP", "subsegmentStartsWithSAP"})
-        if (const std::string* s = ae.attribute(name)) set.starts_with_keyframe = *s == "1" || *s == "2";
+      // startWithSAP: every SEGMENT starts with a stream access point (1 = a keyframe, 2 = one
+      // with B-frames shown before it). subsegmentStartsWithSAP says the same of the sub-segments
+      // a sidx describes — on-demand manifests (like Akamai's) set that one.
+      // startWithSAP wins when both are present; it may also sit on each Representation.
+      auto keyframe_sap = [](const std::string* s) { return s && (*s == "1" || *s == "2"); };
+      const std::string* sap = ae.attribute("startWithSAP");
+      if (!sap) sap = ae.attribute("subsegmentStartsWithSAP");
+      set.starts_with_keyframe = keyframe_sap(sap);
+      bool every_representation_sap = true, any_representation = false;
       uint64_t set_width = 0, set_height = 0;
       if (!number_attribute(ae, "width", set_width) || !number_attribute(ae, "height", set_height))
         return fail<Mpd>(error, "AdaptationSet: bad width or height");
@@ -188,8 +208,11 @@ std::optional<Mpd> parse_mpd(std::string_view text, std::string* error) {
         r.height = uint32_t(height);
         r.segments = set_template;
         if (!merge_template(re, r.segments, error)) return std::nullopt;
+        any_representation = true;
+        if (!keyframe_sap(re.attribute("startWithSAP"))) every_representation_sap = false;
         set.representations.push_back(std::move(r));
       }
+      if (!sap && any_representation && every_representation_sap) set.starts_with_keyframe = true;
       if (set.content_type.empty() && !set.representations.empty()) {  // "video/mp4" -> "video"
         const std::string& m = set.representations[0].mime_type;
         set.content_type = m.substr(0, m.find('/'));

@@ -210,7 +210,7 @@ TEST(dash_fixed_duration_template_gives_urls_and_times) {
 static std::string timeline_mpd(const char* entries, const char* extra = "") {
   return std::string("<MPD type=\"static\" mediaPresentationDuration=\"PT16S\">\n"
                      " <Period>\n"
-                     "  <AdaptationSet mimeType=\"video/mp4\" segmentStartsWithSAP=\"1\">\n"
+                     "  <AdaptationSet mimeType=\"video/mp4\" startWithSAP=\"1\">\n"
                      "   <Representation id=\"video\" codecs=\"avc1.42C01F\" bandwidth=\"4000000\" width=\"1920\" height=\"1080\">\n"
                      "    <SegmentTemplate timescale=\"90000\" media=\"segment_$Number$.m4s\" startNumber=\"1001\" initialization=\"video.init\" ") +
          extra + ">\n     <SegmentTimeline>\n" + entries + "     </SegmentTimeline>\n    </SegmentTemplate>\n"
@@ -298,4 +298,37 @@ TEST(dash_manifests_that_cannot_be_used_are_rejected) {
   CHECK(mpd && mpd->dynamic);
   if (mpd) CHECK(!list_segments(mpd->periods[0].sets[0].representations[0], 0, &error));
   CHECK(error.find("no SegmentTemplate") != std::string::npos);
+}
+
+// Fix in C1.12: the reader looked for "segmentStartsWithSAP", which DASH does not have.
+TEST(dash_start_with_sap_is_the_segment_attribute) {
+  auto set_of = [](const char* attribute) {
+    std::string text = std::string("<MPD><Period><AdaptationSet mimeType=\"video/mp4\" ") + attribute +
+                       "><Representation id=\"v\" bandwidth=\"1\"/></AdaptationSet></Period></MPD>";
+    auto mpd = parse_mpd(text);
+    return mpd && mpd->periods[0].sets[0].starts_with_keyframe;
+  };
+  CHECK(set_of("startWithSAP=\"1\""));             // segments start with a keyframe
+  CHECK(set_of("startWithSAP=\"2\""));             // ... one that B-frames are shown before
+  CHECK(set_of("subsegmentStartsWithSAP=\"1\""));  // the on-demand form (Akamai's manifest)
+  CHECK(!set_of("startWithSAP=\"0\""));            // no promise
+  CHECK(!set_of("segmentStartsWithSAP=\"1\""));    // not a DASH attribute: ignored, as dash.js ignores it
+}
+
+// Found in review: startWithSAP may sit on each Representation, and it wins over the
+// sub-segment attribute when both are present.
+TEST(dash_start_with_sap_on_representations_and_its_precedence) {
+  auto set_of = [](const char* set_attributes, const char* representations) {
+    std::string text = std::string("<MPD><Period><AdaptationSet mimeType=\"video/mp4\" ") + set_attributes + ">" +
+                       representations + "</AdaptationSet></Period></MPD>";
+    auto mpd = parse_mpd(text);
+    return mpd && mpd->periods[0].sets[0].starts_with_keyframe;
+  };
+  const char* one = "<Representation id=\"a\" bandwidth=\"1\"/>";
+  CHECK(set_of("", "<Representation id=\"a\" bandwidth=\"1\" startWithSAP=\"1\"/>"
+                   "<Representation id=\"b\" bandwidth=\"2\" startWithSAP=\"2\"/>"));     // on every Representation
+  CHECK(!set_of("", "<Representation id=\"a\" bandwidth=\"1\" startWithSAP=\"1\"/>"
+                    "<Representation id=\"b\" bandwidth=\"2\"/>"));                          // not on all of them
+  CHECK(set_of("startWithSAP=\"1\" subsegmentStartsWithSAP=\"0\"", one));  // the segment attribute wins
+  CHECK(!set_of("startWithSAP=\"0\" subsegmentStartsWithSAP=\"1\"", one));
 }

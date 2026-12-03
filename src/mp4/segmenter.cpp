@@ -19,6 +19,10 @@ bool Segmenter::validate(const SegmenterConfig& c, std::string* error) {
   if (c.track_id == 0 || c.timescale == 0) return fail(error, "track id and timescale must not be 0");
   if (c.segment_ms < 500 || c.segment_ms > 65500) return fail(error, "SegmentDuration must be 500 to 65500 ms");
   if (c.chunk_ms > c.segment_ms / 2) return fail(error, "ChunkDuration must be at most SegmentDuration / 2");
+  // A timescale too coarse to count a segment (or a chunk) in whole ticks is useless — and
+  // would divide by zero below.
+  if (uint64_t(c.segment_ms) * c.timescale / 1000 == 0 || (c.chunk_ms && uint64_t(c.chunk_ms) * c.timescale / 1000 == 0))
+    return fail(error, "the timescale is too coarse for these durations: a segment or chunk would be 0 ticks");
   return true;
 }
 
@@ -64,9 +68,8 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
   } else {
     if (time <= last_time_)
       return fail(error, "decode time " + std::to_string(time) + " does not come after " + std::to_string(last_time_));
-    const uint64_t age = time - segment_.start;
-    if (keyframe && age + tolerance_ >= segment_ticks_) {
-      // The segment is old enough and here is a keyframe: this frame starts the next one.
+    if (keyframe && time + tolerance_ >= boundary_) {
+      // The segment's grid point has come (or nearly) and here is a keyframe: this frame starts the next one.
       if (!close_chunk(time, error)) return false;
       end_segment(time);
       number = segment_.number + 1;
@@ -74,7 +77,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
     } else if (chunk_ticks_ != 0 && !chunk_.empty() && time >= next_chunk_at_) {
       // A chunk boundary. Not in the last half chunk before the segment is due:
       // those frames stay in the last chunk rather than forming a tiny one.
-      bool segment_due_soon = age + chunk_ticks_ / 2 >= segment_ticks_ && age <= segment_ticks_ + tolerance_;
+      bool segment_due_soon = time + chunk_ticks_ / 2 >= boundary_ && time <= boundary_ + tolerance_;
       if (!segment_due_soon) {
         if (!close_chunk(time, error)) return false;
         while (next_chunk_at_ <= time) next_chunk_at_ += chunk_ticks_;
@@ -83,9 +86,18 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
   }
 
   if (new_segment) {
+    if (!started_) grid_start_ = time;
+    // The next grid point after this segment's start. A start that is already within the
+    // allowance of a grid point (a keyframe that came a little early) counts as on it.
+    boundary_ = grid_start_ + segment_ticks_ * ((time - grid_start_ + tolerance_) / segment_ticks_ + 1);
     started_ = true;
     segment_ = SegmentInfo();
     segment_.number = number;
+    // The slot this segment starts in: the nearest grid point at or before its start, allowing
+    // for a keyframe that came a little early. Every slot passed without a segment starting in it
+    // puts the numbers one further behind the slots.
+    segment_.slot = (time - grid_start_ + tolerance_) / segment_ticks_;
+    skipped_ = segment_.slot - (number - config_.first_segment);
     segment_.start = time;
     next_chunk_at_ = time + chunk_ticks_;
     sink_.on_segment_start(number, time);

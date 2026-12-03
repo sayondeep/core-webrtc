@@ -74,12 +74,14 @@ struct Representation {
 
 struct AdaptationSet {
   std::string content_type;  // "video", "audio" (from contentType, or the mimeType's first half)
-  bool starts_with_keyframe = false;  // (sub)segmentStartsWithSAP = 1 or 2
+  bool starts_with_keyframe = false;  // startWithSAP = 1 or 2 here, or on every Representation
+                                      // (subsegmentStartsWithSAP when startWithSAP is absent)
   std::vector<Representation> representations;
 };
 
 struct Period {
   std::string id;
+  bool has_start = false;  // a dynamic MPD needs Period@start; absent and 0 are not the same
   double start = 0;     // seconds
   double duration = 0;  // seconds; 0 = not known (live)
   std::vector<AdaptationSet> sets;
@@ -89,6 +91,13 @@ struct Mpd {
   bool dynamic = false;        // type="dynamic": live, the manifest is fetched again
   double duration = 0;         // mediaPresentationDuration, seconds; 0 = not given
   double min_buffer_time = 0;  // seconds a player should hold before it starts
+  std::string profiles;
+  // Live (dynamic) MPDs: where the timeline sits on the wall clock, and how often to refetch.
+  std::string availability_start_time;  // xs:dateTime, UTC: "2026-12-03T10:15:30.250Z"
+  std::string publish_time;
+  double minimum_update_period = -1;    // seconds; -1 = absent: the MPD is never refetched
+  double suggested_presentation_delay = -1;
+  std::string utc_timing_scheme, utc_timing_value;  // the first <UTCTiming>
   std::string base_url;        // <BaseURL>: prefix for relative URLs
   std::vector<Period> periods;
 };

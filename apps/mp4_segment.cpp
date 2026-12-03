@@ -1,5 +1,7 @@
-// mp4_segment — Steps C1.10–C1.11: a raw H.264 file in, the files of a Push AV
-// session (Interface-2 HLS) out, in the folder layout the spec prescribes.
+// mp4_segment — Steps C1.10–C1.12: a raw H.264 file in, one set of CMAF segments
+// out, described TWICE — for HLS and for DASH — in the folder layout of a Matter
+// Push AV session. (That layout and the numbering from 1001 are the Matter
+// choices this tool still makes; they move to examples/matter_push_av in C1.15.)
 //
 //   ./build-cmaf/mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms] [live_seconds]
 //
@@ -7,6 +9,8 @@
 //   <session_dir>/video/index.m3u8           the media playlist             (upload 2: initial; upload 5: final)
 //   <session_dir>/video/video.init           the init segment               (upload 3)
 //   <session_dir>/video/segment_1001.m4s     the media segments             (upload 4, with X-EXTINF-duration)
+//   <session_dir>/index.mpd                  the DASH manifest: dynamic while live, static with a
+//                                            SegmentTimeline at the end — the same segment files
 //   <session_dir>/video/pieces.json          the list web/mse.html reads    (ours, not part of Push AV)
 //
 // segment_ms and chunk_ms are Matter's SegmentDuration and ChunkDuration
@@ -30,17 +34,21 @@
 //   ./build-cmaf/cmaf_check <session_dir>/video/video.init <session_dir>/video/segment_*.m4s
 //   ./build-cmaf/hls_dump <session_dir>/video/index.m3u8
 //   web/hls.html?url=/<session_dir>/index.m3u8
+//   ./build-cmaf/dash_dump <session_dir>/index.mpd
+//   web/dash.html?url=/<session_dir>/index.mpd       web/dashjs.html?url=/<session_dir>/index.mpd
 
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <sys/stat.h>
 
+#include "dash/mpd_writer.h"
 #include "hls/playlist_writer.h"
 #include "mp4/avc.h"
 #include "mp4/init_segment.h"
@@ -101,6 +109,7 @@ class FileSink : public mp4::SegmentSink {
     // What the recorder does at the end of every segment: one playlist entry, and the
     // same duration text for the upload's X-EXTINF-duration header.
     playlist.add_segment(name_, s.duration);
+    if (mpd) mpd->add_segment(s.start, s.duration);
     // Live: the playlist a viewer is served gains this segment now (no ENDLIST yet).
     if (!live_playlist.empty() && !replace_file(live_playlist, playlist.growing())) failed = true;
     std::printf("video/%-18s %7zu bytes  %3" PRIu32 " frames  %2" PRIu32 " chunk(s)  first bytes after %.3f s   X-EXTINF-duration: %s\n",
@@ -115,6 +124,7 @@ class FileSink : public mp4::SegmentSink {
   }
 
   hls::MediaPlaylistWriter playlist;
+  dash::MpdWriter* mpd = nullptr;  // the DASH description of the same segments
   std::string live_playlist;  // path of the media playlist to keep up to date; empty = not live
   std::string json;
   size_t total_bytes = 0;
@@ -199,6 +209,10 @@ int main(int argc, char** argv) {
   pc.type = pc.final_type = hls::PlaylistType::event;  // what the current Matter spec asks for
   FileSink sink(track_dir, config.timescale, pc);
   if (live) sink.live_playlist = track_dir + "/index.m3u8";
+  std::optional<dash::MpdWriter> mpd;  // made at the first frame, when the codec is known
+  const auto unix_ms = [] {
+    return int64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+  };
   mp4::Segmenter segmenter(sc, sink);
   std::string codec;
   size_t media = 0;
@@ -263,6 +277,44 @@ int main(int argc, char** argv) {
       std::printf("SegmentDuration %" PRIu32 " ms, ChunkDuration %" PRIu32 " ms%s\n", sc.segment_ms, sc.chunk_ms,
                   live ? " — LIVE replay: the files appear at the pace of a recording" : "");
       std::printf("%-24s %7zu bytes  the multivariant playlist\n", "index.m3u8", multivariant.size());
+
+      // The DASH manifest of the same segments. Live: a DYNAMIC manifest now, with one nominal
+      // duration, which a player turns into segment numbers from the wall clock — no manifest
+      // updates are needed while recording. At the end it is replaced by a STATIC one.
+      dash::MpdConfig mc;
+      mc.codecs = codec;
+      mc.bandwidth = variant.bandwidth;
+      mc.width = uint32_t(width);
+      mc.height = uint32_t(height);
+      mc.frame_rate_milli = variant.frame_rate_milli;
+      mc.initialization = "video/video.init";
+      mc.media = "video/segment_$Number$.m4s";
+      mc.timescale = config.timescale;
+      mc.start_number = sc.first_segment;
+      mc.presentation_time_offset = time_of(0);
+      mc.nominal_duration = uint64_t(sc.segment_ms) * config.timescale / 1000;
+      // availabilityStartTime: segment k counts as available at AST + k × D. Segments end at
+      // keyframes, up to one keyframe interval after their grid point, so AST is set one segment
+      // after the first frame's wall-clock time: a player never asks for a segment that is not
+      // written yet, at the price of one segment more latency.
+      mc.availability_start_ms = unix_ms() + sc.segment_ms;
+      mc.minimum_update_period_ms = sc.segment_ms;  // players refetch, and so see the final static manifest
+      // The true time, for a player whose clock differs from ours: the Date header of the
+      // server's answer to a HEAD request for this very manifest (a relative URL is allowed).
+      mc.utc_timing_scheme = "urn:mpeg:dash:utc:http-head:2014";
+      mc.utc_timing_value = "index.mpd";
+      mpd.emplace(mc);
+      sink.mpd = &*mpd;
+      if (live) {
+        std::string dynamic_mpd;
+        if (!mpd->write(dash::MpdType::dynamic_presentation, dash::SegmentTiming::nominal_duration, unix_ms(), dynamic_mpd, &error) ||
+            !replace_file(dir + "/index.mpd", dynamic_mpd)) {
+          std::fprintf(stderr, "DASH manifest: %s\n", error.c_str());
+          return 1;
+        }
+        std::printf("%-24s %7zu bytes  the DASH manifest: dynamic, availabilityStartTime %s\n", "index.mpd", dynamic_mpd.size(),
+                    dash::format_date_time(mc.availability_start_ms).c_str());
+      }
       std::printf("video/%-18s %7zu bytes  the initial media playlist: EVENT, no segments\n", "index.m3u8", initial.size());
       std::printf("video/%-18s %7zu bytes  %s, %dx%d\n", "video.init", init.size(), codec.c_str(), width, height);
     }
@@ -286,6 +338,22 @@ int main(int argc, char** argv) {
   // Upload 5: the media playlist again, now with every segment and ENDLIST.
   std::string final_playlist = sink.playlist.final();
   replace_file(track_dir + "/index.m3u8", final_playlist);
+  // The live manifest gave one nominal duration; it was right only while every segment started
+  // in its own slot of the grid. (The final manifest below uses a timeline and is always right.)
+  if (live && segmenter.slots_skipped() > 0)
+    std::printf("WARNING: %" PRIu64 " grid slot(s) were skipped (a missing keyframe, or a keyframe interval longer than "
+                "SegmentDuration): while live, the dynamic DASH manifest pointed players at the wrong segments\n",
+                segmenter.slots_skipped());
+
+  // The DASH manifest, final form: static, every segment's real start and duration.
+  std::string static_mpd;
+  if (!mpd || !mpd->write(dash::MpdType::static_presentation, dash::SegmentTiming::timeline, unix_ms(), static_mpd, &error) ||
+      !replace_file(dir + "/index.mpd", static_mpd)) {
+    std::fprintf(stderr, "DASH manifest: %s\n", error.c_str());
+    return 1;
+  }
+  std::printf("%-24s %7zu bytes  the DASH manifest: static, a SegmentTimeline of %zu segments\n", "index.mpd", static_mpd.size(),
+              mpd->segments());
   std::printf("video/%-18s %7zu bytes  the final media playlist: %zu segments, ENDLIST%s\n", "index.m3u8", final_playlist.size(),
               sink.playlist.segments(), sink.playlist.target_exceeded() ? "  (a segment exceeded the target duration!)" : "");
   std::printf("%zu frames, %zu bytes of video; boxes in the segments %zu bytes (%.2f %%), %" PRIu32 " chunks\n", total,

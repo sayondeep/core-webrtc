@@ -1,0 +1,72 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dashjs — a DASH stream in the reference player</title>
+<!--
+  C1.12 — the check for our DASH manifests that does not use our own code:
+  dash.js, the DASH Industry Forum's reference player (pinned: 5.3.0, 2026-11-04;
+  the switch from a dynamic to a static manifest is only applied from 5.2.1 on).
+
+  It logs what the player does: the manifest type it sees, every segment it
+  fetches, the dynamic -> static switch, the end, any error.
+
+      python3 -m http.server 8000                      (from the repository root)
+      open "http://localhost:8000/web/dashjs.html?url=/build-cmaf/ours/session_d/index.mpd"
+
+  Options: ?url=<manifest.mpd>   &seconds=<n> stop reporting after n seconds (default 40)
+           &post=<url>           scripted runs: POST the log there when done
+-->
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2em; max-width: 60em; }
+  video { width: 480px; background: #000; display: block; margin: 1em 0; }
+  #log { white-space: pre-wrap; font: 12px ui-monospace, monospace; }
+</style>
+<h3>Our DASH manifest in dash.js</h3>
+<video id="v" controls muted></video>
+<div id="log"></div>
+<script src="https://cdn.jsdelivr.net/npm/dashjs@5.3.0/dist/modern/umd/dash.all.min.js"></script>
+<script>
+const q = new URLSearchParams(location.search);
+const url = new URL(q.get('url') || '/build-cmaf/ours/session_d/index.mpd', location.href).href;
+const seconds = Number(q.get('seconds') || 40);
+const out = document.getElementById('log');
+const began = performance.now();
+const at = () => ((performance.now() - began) / 1000).toFixed(1).padStart(5);
+const log = (s) => { out.textContent += `${at()} s  ${s}\n`; };
+let reported = false;
+const report = async (why) => {
+  if (reported) return;
+  reported = true;
+  const v = document.getElementById('v');
+  log(`${why} · position ${v.currentTime.toFixed(2)} s · ended ${v.ended} · error ${v.error ? v.error.message : 'none'}`);
+  if (q.has('post')) await fetch(q.get('post'), { method: 'POST', body: out.textContent });
+};
+
+if (!window.dashjs) {
+  log('ERROR dash.js did not load (no network?)');
+  report('stopped');
+} else {
+  const E = dashjs.MediaPlayer.events;
+  const player = dashjs.MediaPlayer().create();
+  log(`dash.js ${player.getVersion()} · ${url}`);
+  player.on(E.MANIFEST_LOADED, (e) => {
+    const m = e.data;
+    log(`manifest loaded: type ${m.type}` + (m.availabilityStartTime ? ` · availabilityStartTime ${new Date(m.availabilityStartTime).toISOString()}` : '') +
+        (m.mediaPresentationDuration ? ` · duration ${m.mediaPresentationDuration} s` : '') +
+        (m.minimumUpdatePeriod ? ` · refetch every ${m.minimumUpdatePeriod} s` : ''));
+  });
+  player.on(E.DYNAMIC_TO_STATIC, () => log('DYNAMIC_TO_STATIC: the manifest became static — the recording is complete'));
+  player.on(E.STREAM_INITIALIZED, () => log(`stream initialised · live ${player.isDynamic()}`));
+  player.on(E.FRAGMENT_LOADING_COMPLETED, (e) => {
+    const r = e.request;
+    if (r && r.url) log(`fetched ${r.url.split('/').slice(-2).join('/')}` + (r.mediaType ? ` (${r.mediaType})` : '') +
+                        (Number.isFinite(r.startTime) && r.type !== 'InitializationSegment' ? ` · ${r.startTime.toFixed(3)} s + ${r.duration.toFixed(3)} s` : '') +
+                        (e.response === null ? ' · FAILED' : ''));
+  });
+  player.on(E.PLAYBACK_STARTED, () => log('playback started'));
+  player.on(E.PLAYBACK_ENDED, () => { log('playback ended'); report('done'); });
+  player.on(E.ERROR, (e) => log(`ERROR ${JSON.stringify(e.error || e).slice(0, 300)}`));
+  player.updateSettings({ debug: { logLevel: dashjs.Debug.LOG_LEVEL_NONE } });
+  player.initialize(document.getElementById('v'), url, true);
+  setTimeout(() => report('time is up'), seconds * 1000);
+}
+</script>

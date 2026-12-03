@@ -334,3 +334,104 @@ TEST(segmenter_chromes_frames_as_segments_and_chunks) {
   auto tracks = read_tracks(ours.data(), ours.size());
   CHECK(tracks && (*tracks)[0].samples.size() == 180);
 }
+
+// Fix in C1.12: segments end on a fixed grid (first start + k × SegmentDuration),
+// not "SegmentDuration after the previous cut", so overshoots cannot add up.
+TEST(segmenter_boundaries_stay_on_the_grid) {
+  // Keyframes every 1.5 s, 4 s segments: measured from the previous cut, segment 5 would
+  // start at 18 s. On the grid the segments vary but come back to it.
+  Collector sink;
+  SegmenterConfig c;
+  Segmenter s(c, sink);
+  Camera camera;
+  camera.gop = 45;  // 1.5 s at 30 fps
+  CHECK(camera.run(s, 30 * 30) && s.finish(camera.time));  // 30 s
+  std::vector<uint64_t> starts;
+  for (const auto& seg : sink.segments) starts.push_back(seg.info.start);
+  const uint64_t expected[] = {0, 405000, 810000, 1080000, 1485000, 1890000, 2160000, 2565000};  // 0, 4.5, 9, 12, 16.5, 21, 24, 28.5 s
+  CHECK_EQ(starts.size(), size_t(8));
+  for (size_t k = 0; k < starts.size() && k < 8; k++) CHECK_EQ(starts[k], expected[k]);
+  // Every start lies within one keyframe interval after its grid point k × 4 s.
+  bool on_grid = true;
+  for (size_t k = 0; k < starts.size(); k++)
+    if (starts[k] < k * 360000 || starts[k] - k * 360000 >= 135000) on_grid = false;
+  CHECK(on_grid);
+  CHECK_EQ(cmaf_failures(sink), "");
+
+  // 30.03 fps for an hour: 3.996 s segments would drift 4 ms each, 3.6 s by the end. On the grid
+  // every ~50th segment is one keyframe interval longer and the drift stays bounded: a start lies
+  // at most the 5 % allowance before its grid point, and less than one keyframe interval after it.
+  Collector hour;
+  Segmenter t(c, hour);
+  Camera fast;
+  fast.frame_ticks = 2997;
+  CHECK(fast.run(t, 30 * 3600) && t.finish(fast.time));
+  uint64_t early = 0, late = 0, longest = 0;
+  for (size_t k = 0; k < hour.segments.size(); k++) {
+    const SegmentInfo& info = hour.segments[k].info;
+    uint64_t grid = k * 360000;
+    if (info.start < grid && grid - info.start > early) early = grid - info.start;
+    if (info.start >= grid && info.start - grid > late) late = info.start - grid;
+    if (k + 1 < hour.segments.size() && info.duration > longest) longest = info.duration;
+  }
+  CHECK(early <= 18000);       // at most 0.2 s before its grid point (measured: exactly 0.2 s)
+  CHECK(late < 30 * 2997);     // less than one keyframe interval after it (measured: 0.798 s of 0.999 s)
+  CHECK_EQ(longest, uint64_t(150 * 2997));     // the catch-up segment: 5 keyframe intervals, 4.995 s
+  CHECK(hour.segments.size() >= 899 && hour.segments.size() <= 901);  // an hour of 4 s segments
+}
+
+// Found in review: numbers count segments, slots count SegmentDurations. A missed keyframe
+// makes one segment span two slots, and the numbers stay one behind from then on.
+TEST(segmenter_reports_when_numbers_fall_behind_the_grid) {
+  auto run = [](uint32_t segment_ms, uint32_t gop, uint32_t missing, Collector& sink) {
+    SegmenterConfig c;
+    c.segment_ms = segment_ms;
+    Segmenter s(c, sink);
+    uint64_t time = 0;
+    for (uint32_t i = 0; i < 30 * 16; i++, time += 3000) {  // 16 s at 30 fps
+      bool key = i % gop == 0 && i != missing;
+      Bytes sample = {0, 0, 0, 1, uint8_t(key ? 0x65 : 0x41)};
+      s.push(sample.data(), sample.size(), time, key);
+    }
+    s.finish(time);
+    std::string slots;
+    for (const auto& seg : sink.segments) slots += std::to_string(seg.info.number) + ":" + std::to_string(seg.info.slot) + " ";
+    return std::make_pair(slots, s.slots_skipped());
+  };
+
+  // Keyframes every 1 s, 4 s segments, the keyframe at 8 s missing: segment 2 runs 4–9 s, one
+  // second long — but segment 3 still starts in slot 2. Nothing is lost while a keyframe interval
+  // is shorter than a segment: the grid absorbs it.
+  Collector a;
+  auto harmless = run(4000, 30, 240, a);
+  CHECK_EQ(harmless.first, "1:0 2:1 3:2 4:3 ");
+  CHECK_EQ(harmless.second, uint64_t(0));
+
+  // Keyframe interval = segment duration (2 s), the keyframe at 4 s missing: segment 2 runs 2–6 s
+  // and covers slots 1 AND 2; segment 3 starts at 6 s in slot 3. From then on every number is one
+  // behind its slot — a manifest with one nominal duration now points at the wrong segments.
+  Collector b;
+  auto lost = run(2000, 60, 120, b);
+  CHECK_EQ(lost.first, "1:0 2:1 3:3 4:4 5:5 6:6 7:7 ");
+  CHECK_EQ(lost.second, uint64_t(1));
+
+  // A keyframe interval longer than the segment (3 s under 2 s): every segment spans 1.5 slots.
+  Collector long_gop;
+  SegmenterConfig two;
+  two.segment_ms = 2000;
+  Segmenter t(two, long_gop);
+  Camera camera;
+  camera.gop = 90;
+  CHECK(camera.run(t, 30 * 12) && t.finish(camera.time));
+  CHECK_EQ(long_gop.segments.size(), size_t(4));
+  CHECK_EQ(long_gop.segments[3].info.slot, uint64_t(4));  // starts at 9 s: slot 4 of 2 s ...
+  CHECK_EQ(t.slots_skipped(), uint64_t(1));               // ... but it is the 4th segment (index 3)
+
+  // The timescale is checked too (found in review: 0 ticks per segment divided by zero).
+  SegmenterConfig coarse;
+  coarse.timescale = 1;
+  coarse.segment_ms = 500;
+  std::string error;
+  CHECK(!Segmenter::validate(coarse, &error));
+  CHECK(error.find("too coarse") != std::string::npos);
+}
