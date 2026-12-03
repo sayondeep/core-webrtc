@@ -105,6 +105,7 @@ class PeerConnection {
   void set_signaling_state(SignalingState s);
   void start_ice(const sdp::Session& local, ice::Role role);
   void apply_remote_ice(const sdp::Session& remote);
+  void on_transport_data(ice::PacketKind kind, const uint8_t* data, size_t len);  // Step 18
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -121,6 +122,7 @@ class PeerConnection {
   std::optional<sdp::Session> remote_;        // the current remote description
   std::unique_ptr<ice::Agent> agent_;
   std::vector<ice::Candidate> early_candidates_;  // remote candidates that came before the agent
+  bool told_dtls_ = false;
 };
 
 }  // namespace wr::pc

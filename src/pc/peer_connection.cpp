@@ -156,6 +156,11 @@ void PeerConnection::start_ice(const sdp::Session& local, ice::Role role) {
   agent_->on_state = [this](ice::State s) {
     if (on_ice_connection_state) on_ice_connection_state(s);
   };
+  // Step 18: everything that is not STUN comes up here, already checked to be
+  // from the peer. Each kind gets its own consumer in the steps named below.
+  agent_->on_data = [this](ice::PacketKind kind, const uint8_t* data, size_t len) {
+    on_transport_data(kind, data, len);
+  };
   agent_->start();
 
   // Remote candidates that were trickled before we had an agent.
@@ -174,6 +179,25 @@ void PeerConnection::apply_remote_ice(const sdp::Session& remote) {
     return;
   }
   log("ice: the remote description has no usable ICE credentials");
+}
+
+void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data, size_t len) {
+  (void)data;
+  (void)len;
+  switch (kind) {
+    case ice::PacketKind::Dtls:
+      // Step 20: the DTLS handshake. Until then Chrome's ClientHello gets no
+      // answer, and Chrome sends it again and again.
+      if (!told_dtls_) log("dtls: the peer started the DTLS handshake; nothing answers it before Step 20");
+      told_dtls_ = true;
+      break;
+    case ice::PacketKind::Rtp:   // Step 22: SRTP -> decrypt -> RTP (audio from the viewer, Step 39)
+    case ice::PacketKind::Rtcp:  // Step 22: SRTCP -> decrypt -> reports, PLI, NACK (Steps 31-33)
+      break;
+    case ice::PacketKind::Stun:     // never delivered: the agent keeps STUN
+    case ice::PacketKind::Unknown:  // never delivered: dropped at the door
+      break;
+  }
 }
 
 bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error) {

@@ -71,6 +71,13 @@ idf.py -B build_p4_c5 -DWR_BOARD=esp32p4_c5_core_board build
 idf.py -B build_p4_c5 -p <P4 port> -b 2000000 flash monitor
 ```
 
+`peer` answers calls by default. To make the board place the call (it sends the offer,
+like `peer --call` on the desktop; Chrome then starts the DTLS handshake):
+
+```bash
+idf.py -DWR_PEER_CALL=ON build      # back to answering: -DWR_PEER_CALL=OFF
+```
+
 The two boards use different SDIO pins. Wrong pins show as
 `sdmmc_init_ocr: send_op_cond (1) returned 0x107` (nobody answers on the bus): on the
 P4 + C5 board the Function-EV pin map (CLK18/CMD19/D0-D3 14-17) fails this way, the Core

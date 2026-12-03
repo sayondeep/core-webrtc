@@ -26,6 +26,17 @@ const char* state_name(State s) {
   return "?";
 }
 
+const char* result_name(SendResult r) {
+  switch (r) {
+    case SendResult::Ok: return "ok";
+    case SendResult::NoPair: return "no selected pair";
+    case SendResult::NoConsent: return "no consent";
+    case SendResult::NotAllowed: return "not DTLS, RTP or RTCP";
+    case SendResult::SocketError: return "socket error";
+  }
+  return "?";
+}
+
 Agent::Agent(EventLoop& loop, Config config)
     : loop_(loop), config_(std::move(config)), role_(config_.role), gatherer_(loop) {
   // The tie-breaker: 64 random bits, fixed for the life of the session (§5.2).
@@ -246,15 +257,26 @@ void Agent::send_check(size_t index, bool retransmit, bool use_candidate) {
 // ---------------------------------------------------------------- receiving
 
 void Agent::on_packet(size_t base, const uint8_t* data, size_t len, const SocketAddr& from) {
-  // RFC 7983: the first byte tells the protocols on this port apart.
-  //   0..3 STUN, 20..63 DTLS, 128..191 RTP/RTCP.  (Routing them is Step 18.)
-  if (len < stun::kHeaderSize || data[0] > 3) {
-    if (++other_packets_ <= 3)
-      log("packet from " + from.to_string() + ": " + std::to_string(len) + " bytes, first byte " +
-          std::to_string(len ? data[0] : 0) +
-          (len && data[0] >= 20 && data[0] <= 63 ? " = DTLS (Step 20)" : " (not STUN)"));
-    return;
+  // Step 18 — RFC 7983: the first byte tells the protocols on this port apart (demux.h).
+  PacketKind kind = classify(data, len);
+  switch (kind) {
+    case PacketKind::Stun:
+      handle_stun(base, data, len, from);
+      break;
+    case PacketKind::Dtls:
+    case PacketKind::Rtp:
+    case PacketKind::Rtcp:
+      handle_data(base, kind, data, len, from);
+      break;
+    case PacketKind::Unknown:
+      data_stats_.dropped_unknown++;
+      if (drops_logged_++ < kLogFirst)
+        log("dropped " + describe_packet(data, len) + " from " + from.to_string() + ": no protocol we speak");
+      break;
   }
+}
+
+void Agent::handle_stun(size_t base, const uint8_t* data, size_t len, const SocketAddr& from) {
   auto m = stun::parse(data, len);
   if (!m) return;
   // A wrong FINGERPRINT means "not really STUN" or corrupted: drop without a reply.
@@ -263,6 +285,60 @@ void Agent::on_packet(size_t base, const uint8_t* data, size_t len, const Socket
   if (m->type == stun::kBindingRequest) handle_request(base, *m, data, len, from);
   else if (m->type == stun::kBindingSuccess || m->type == stun::kBindingError)
     handle_response(base, *m, data, len, from);
+}
+
+// ---------------------------------------------------------------------------
+// Step 18 — DTLS, RTP and RTCP: in only from the proven peer, out only with consent
+// ---------------------------------------------------------------------------
+
+void Agent::handle_data(size_t base, PacketKind kind, const uint8_t* data, size_t len, const SocketAddr& from) {
+  // Who sent it? Only an address that passed a signed STUN exchange counts.
+  // The search is small: at most kMaxPairs entries.
+  const Pair* pair = nullptr;
+  for (const Pair& p : pairs_)
+    if (p.base == base && p.proven() && remotes_[p.remote].addr == from) pair = &p;
+  if (!pair) {
+    data_stats_.dropped_unproven++;
+    if (drops_logged_++ < kLogFirst)
+      log("dropped " + describe_packet(data, len) + " from " + from.to_string() +
+          ": that address has not passed an ICE check");
+    return;
+  }
+  if (state_ == State::Failed) {  // the session is over: nothing is listening any more
+    data_stats_.dropped_closed++;
+    return;
+  }
+  size_t k = size_t(kind);
+  data_stats_.received[k]++;
+  if (data_logged_[k]++ < kLogFirst)
+    log("<- " + describe_packet(data, len) + "  on " + describe(*pair) +
+        (data_logged_[k] == kLogFirst ? "  (further " + std::string(kind_name(kind)) + " packets are only counted)" : ""));
+  if (on_data) on_data(kind, data, len);
+}
+
+bool Agent::can_send() const {
+  return selected_ != SIZE_MAX && state_ == State::Connected && platform::now_ms() < consent_expires_ms_;
+}
+
+SendResult Agent::send(const uint8_t* data, size_t len) {
+  SendResult r = SendResult::Ok;
+  PacketKind kind = classify(data, len);
+  // The other end sorts by first byte too. A "media" packet that looks like
+  // STUN there would be taken for a check, so it never leaves.
+  if (kind == PacketKind::Stun || kind == PacketKind::Unknown) r = SendResult::NotAllowed;
+  else if (selected_ == SIZE_MAX) r = SendResult::NoPair;
+  // RFC 7675 §5.1: without fresh consent, not one more packet. The state turns
+  // Failed at the next consent tick; the clock is checked here as well, so
+  // nothing slips out in between.
+  else if (state_ != State::Connected || platform::now_ms() >= consent_expires_ms_) r = SendResult::NoConsent;
+
+  if (r == SendResult::Ok) {
+    const Pair& p = pairs_[selected_];
+    if (gatherer_.bases()[p.base]->socket.send_to(data, len, remotes_[p.remote].addr) < 0) r = SendResult::SocketError;
+  }
+  if (r == SendResult::Ok) data_stats_.sent[size_t(kind)]++;
+  else data_stats_.refused++;
+  return r;
 }
 
 void Agent::reply_error(size_t base, const stun::Message& req, const SocketAddr& to, int code, const char* reason,

@@ -342,7 +342,7 @@ Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) 
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **18** | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
+| **18** ✅ | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
 | **19** | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
 | **20** | DTLS client **and** server over your socket: flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
 | **21** | DTLS-SRTP: `use_srtp`, key export | RFC 5764 §4 | Keys match on both sides |
@@ -998,3 +998,14 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - TCP alone is neither encrypted nor authenticated; a wireless link needs TLS, pairing, discovery and a heartbeat. It must stay open and recover by itself; a lost "bye" is caught by ICE consent, a lost session end by a session list after reconnect.
 - SDIO is 10–100× faster than UART (4 data lines, a clock up to 50 MHz, blocks with CRC) and is required when video passes through the link; UART is enough for signaling and Push AV control.
 - Details and open questions: section *Product direction: a Matter companion chip* under Structure.
+
+### Step 18 — One port, four protocols
+- **Why**: a call uses one socket pair for everything (BUNDLE + rtcp-mux), so a NAT is opened once. No port number tells STUN, DTLS, SRTP and SRTCP apart any more.
+- **How** (`ice/demux.h`, RFC 7983): the first byte. 0–3 STUN · 20–63 DTLS (the record's content type) · 128–191 RTP or RTCP (the version bits `10`). RTP and RTCP differ in the second byte: 192–223 is an RTCP packet type (RFC 5761), which is why RTP never uses payload types 64–95. Too short for its protocol = unknown.
+- **The agent is the door** (`ice/agent.h`), because it owns the sockets:
+  - in: STUN stays with the checks; DTLS, RTP and RTCP go up through `on_data`, but only from an address that passed a signed check (it sent a request signed with our password, or answered ours). A stranger on the port is dropped before any later layer sees a byte.
+  - out: `send()` is the only way out for DTLS and media. It uses the selected pair and refuses without one, without fresh consent (RFC 7675), or for bytes that would look like STUN at the other end. The consent rule now lives in one place.
+- **"Proven", not "selected"**: Chrome sends its DTLS ClientHello the moment *its* check succeeded, before our side has selected the pair — seen on the Mac and on the P4. Accepting only from the selected pair would drop it and cost a retransmission (RFC 8445 §12.2: be prepared to receive on any candidate).
+- Seen in the log: Chrome's ClientHello comes as two packets (1200 + 263 bytes, it is too big for one) with record version DTLS 1.0, and is repeated because nothing answers before Step 20. Chrome starts DTLS only when we offer (`peer --call`; on the board `idf.py -DWR_PEER_CALL=ON build`).
+- This step only sorts and guards. Nothing parses or answers DTLS, RTP or RTCP yet.
+- 114 Track A tests (202 with the recorder's) on the Mac (also `-Werror`, ASan + UBSan) and on the P4 + C5; Chrome → P4: ClientHello routed, ICE connected.

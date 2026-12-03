@@ -38,6 +38,14 @@ extern "C" void app_main() {
 
   char prog[] = "peer";
   char port[] = "80";
+#ifdef WR_PEER_CALL
+  // The board places the call: it sends the offer, so Chrome starts DTLS (Step 18).
+  char root[] = "web";  // unused on the board: the page comes from flash
+  char call[] = "--call";
+  char* argv[] = {prog, port, root, call, nullptr};
+  peer_main(4, argv);
+#else
   char* argv[] = {prog, port, nullptr};
   peer_main(2, argv);
+#endif
 }

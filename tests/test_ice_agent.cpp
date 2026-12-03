@@ -15,8 +15,10 @@
 using namespace wr;
 using ice::Agent;
 using ice::CandidateType;
+using ice::PacketKind;
 using ice::PairState;
 using ice::Role;
+using ice::SendResult;
 using ice::State;
 
 // ---- STUN attributes added for ICE ----------------------------------------------------
@@ -194,6 +196,7 @@ TEST(ice_stranger_without_credentials_gets_an_error_and_no_pair) {
   }
   CHECK_EQ(agent.remote_candidates().size(), size_t(0));  // nothing learned from a stranger
   CHECK_EQ(agent.pairs().size(), size_t(0));
+  CHECK_EQ(agent.data_stats().dropped_unproven, 1u);      // Step 18: the DTLS look-alike went nowhere
 }
 
 TEST(ice_remote_candidate_filter) {
@@ -358,4 +361,172 @@ TEST(ice_requests_from_the_peer_do_not_renew_consent) {
   CHECK(was_connected);
   CHECK(requests_sent > 20);                   // requests kept arriving the whole time ...
   CHECK(agent.state() == State::Failed);       // ... and consent expired all the same
+}
+
+// ---- Step 18: DTLS, RTP and RTCP through the agent --------------------------------------------
+
+// Hand-made packets. Only the first bytes matter to the agent; the rest is payload.
+static Bytes fake_dtls() { return from_hex("16feff0000000000000000000401000000"); }      // handshake, ClientHello
+static Bytes fake_rtp() { return from_hex("80e0123412345678deadbeef0102030405"); }       // pt 96, marker
+static Bytes fake_rtcp() { return from_hex("80c90001deadbeef"); }                        // receiver report
+
+struct Received {
+  std::vector<PacketKind> kinds;
+  std::vector<Bytes> packets;
+  void attach(Agent& agent) {
+    agent.on_data = [this](PacketKind k, const uint8_t* d, size_t n) {
+      kinds.push_back(k);
+      packets.emplace_back(d, d + n);
+    };
+  }
+};
+
+TEST(ice_data_flows_both_ways_on_the_selected_pair) {
+  TwoAgents t;
+  Received at_a, at_b;
+  std::vector<SendResult> results;
+  t.after_ms_300 = [&] {
+    at_a.attach(*t.a);
+    at_b.attach(*t.b);
+    for (const Bytes& p : {fake_dtls(), fake_rtp(), fake_rtcp()}) results.push_back(t.a->send(p.data(), p.size()));
+    Bytes back = fake_rtcp();
+    results.push_back(t.b->send(back.data(), back.size()));
+  };
+  t.run(Role::Controlling, Role::Controlled);
+  CHECK_EQ(results.size(), size_t(4));
+  for (SendResult r : results) CHECK(r == SendResult::Ok);
+  // B got A's three packets, sorted and byte for byte.
+  CHECK_EQ(at_b.kinds.size(), size_t(3));
+  if (at_b.kinds.size() == 3) {
+    CHECK(at_b.kinds[0] == PacketKind::Dtls);
+    CHECK(at_b.kinds[1] == PacketKind::Rtp);
+    CHECK(at_b.kinds[2] == PacketKind::Rtcp);
+    CHECK(at_b.packets[0] == fake_dtls());
+    CHECK(at_b.packets[1] == fake_rtp());
+    CHECK(at_b.packets[2] == fake_rtcp());
+  }
+  CHECK_EQ(at_a.kinds.size(), size_t(1));
+  CHECK_EQ(t.a->data_stats().sent[size_t(PacketKind::Rtp)], 1u);
+  CHECK_EQ(t.b->data_stats().received[size_t(PacketKind::Dtls)], 1u);
+  CHECK_EQ(t.a->data_stats().received[size_t(PacketKind::Rtcp)], 1u);
+  // The checks went on working next to the data: STUN never reaches on_data.
+  CHECK_EQ(t.b->data_stats().received[size_t(PacketKind::Stun)], 0u);
+  CHECK(t.logged("B <- DTLS handshake ClientHello"));
+}
+
+TEST(ice_send_is_refused_without_a_pair_and_for_bytes_that_are_not_media) {
+  TwoAgents t;
+  SendResult stun_shaped = SendResult::Ok, too_short = SendResult::Ok, junk = SendResult::Ok;
+  t.after_ms_300 = [&] {
+    Bytes looks_like_stun(20, 0);  // would be taken for a check at the other end
+    stun_shaped = t.a->send(looks_like_stun.data(), looks_like_stun.size());
+    Bytes rtp = fake_rtp();
+    too_short = t.a->send(rtp.data(), 5);
+    Bytes other = from_hex("4a000000000000000000000000000000");
+    junk = t.a->send(other.data(), other.size());
+  };
+  t.run(Role::Controlling, Role::Controlled);
+  CHECK(t.a->can_send());
+  CHECK(stun_shaped == SendResult::NotAllowed);
+  CHECK(too_short == SendResult::NotAllowed);
+  CHECK(junk == SendResult::NotAllowed);
+  CHECK_EQ(t.a->data_stats().refused, 3u);
+
+  // An agent that has found no pair yet has nowhere to send.
+  EventLoop loop;
+  Agent::Config cfg;
+  cfg.local = ice::random_credentials();
+  cfg.gather.loopback_only = true;
+  Agent lonely(loop, cfg);
+  lonely.start();
+  Bytes rtp = fake_rtp();
+  CHECK(!lonely.can_send());
+  CHECK(lonely.send(rtp.data(), rtp.size()) == SendResult::NoPair);
+}
+
+TEST(ice_send_stops_when_consent_expires) {
+  TwoAgents t;
+  t.consent_interval_ms = 40;
+  t.consent_timeout_ms = 200;
+  SendResult before = SendResult::NoPair;
+  t.after_ms_300 = [&] {
+    Bytes rtp = fake_rtp();
+    before = t.a->send(rtp.data(), rtp.size());
+    t.b.reset();  // the viewer vanishes
+  };
+  t.run(Role::Controlling, Role::Controlled, true, true, 900);
+  CHECK(before == SendResult::Ok);
+  CHECK(t.a->state() == State::Failed);
+  // RFC 7675: the camera must not send one more media packet to that address.
+  Bytes rtp = fake_rtp();
+  CHECK(!t.a->can_send());
+  CHECK(t.a->send(rtp.data(), rtp.size()) == SendResult::NoConsent);
+}
+
+TEST(ice_data_from_a_stranger_is_dropped_at_the_door) {
+  TwoAgents t;
+  Received at_b;
+  t.after_ms_300 = [&] {
+    at_b.attach(*t.b);
+    // Someone who found B's port, but never passed an ICE check.
+    UdpSocket stranger;
+    CHECK(stranger.bind(0, "127.0.0.1"));
+    SocketAddr target = t.b->gatherer().bases()[0]->local;
+    for (const Bytes& p : {fake_dtls(), fake_rtp(), fake_rtcp()}) stranger.send_to(p.data(), p.size(), target);
+    Bytes other = from_hex("4a000000000000000000000000000000");  // no protocol at all
+    stranger.send_to(other.data(), other.size(), target);
+  };
+  t.run(Role::Controlling, Role::Controlled);
+  CHECK(t.b->state() == State::Connected);
+  CHECK_EQ(at_b.kinds.size(), size_t(0));  // no later layer saw a byte of it
+  CHECK_EQ(t.b->data_stats().dropped_unproven, 3u);
+  CHECK_EQ(t.b->data_stats().dropped_unknown, 1u);
+  CHECK(t.logged("has not passed an ICE check"));
+}
+
+TEST(ice_data_is_accepted_from_a_proven_address_before_a_pair_is_selected) {
+  // The browser may send its DTLS ClientHello as soon as ITS check succeeded,
+  // before OUR check on that pair has finished. The peer here is a raw socket:
+  // it sends one correctly signed request (so its address is proven), never
+  // answers the agent's own checks (so the agent selects nothing), and then
+  // sends a ClientHello.
+  EventLoop loop;
+  Agent::Config cfg;
+  cfg.local = ice::random_credentials();
+  cfg.role = Role::Controlled;
+  cfg.gather.loopback_only = true;
+  Agent agent(loop, cfg);
+  Received got;
+  got.attach(agent);
+  agent.start();
+  ice::Credentials peer = ice::random_credentials();
+  agent.set_remote_credentials(peer.ufrag, peer.pwd);
+  SocketAddr target = agent.gatherer().bases()[0]->local;
+
+  UdpSocket sock;
+  CHECK(sock.bind(0, "127.0.0.1"));
+  Bytes our_key(cfg.local.pwd.begin(), cfg.local.pwd.end());
+  Bytes hello = fake_dtls();
+  sock.send_to(hello.data(), hello.size(), target);  // too early: nothing proven yet
+  loop.add_timer(50, [&] {
+    stun::Message m;
+    m.type = stun::kBindingRequest;
+    m.txid = stun::random_txid();
+    m.attrs.push_back(stun::make_username(cfg.local.ufrag + ":" + peer.ufrag));
+    m.attrs.push_back(stun::make_u32(stun::kAttrPriority, ice::priority(CandidateType::Prflx, 65535)));
+    m.attrs.push_back(stun::make_u64(stun::kAttrIceControlling, 1));
+    Bytes out = stun::serialize(m, stun::Seal{&our_key, true});
+    sock.send_to(out.data(), out.size(), target);
+  });
+  loop.add_timer(100, [&] { sock.send_to(hello.data(), hello.size(), target); });
+  loop.add_timer(200, [&] { loop.stop(); });
+  loop.run();
+
+  CHECK(agent.state() != State::Connected);        // our own check was never answered
+  CHECK(agent.selected() == nullptr);
+  CHECK_EQ(agent.data_stats().dropped_unproven, 1u);  // the first ClientHello
+  CHECK_EQ(got.kinds.size(), size_t(1));              // the second one, after the signed request
+  if (!got.kinds.empty()) CHECK(got.kinds[0] == PacketKind::Dtls);
+  // Receiving early is fine; SENDING still needs a selected pair and consent.
+  CHECK(agent.send(hello.data(), hello.size()) == SendResult::NoPair);
 }

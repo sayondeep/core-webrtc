@@ -82,6 +82,38 @@
 //                address with video. The same packets keep the NAT binding open.
 //
 //   STATE        New -> Checking -> Connected -> Failed
+//
+// ---------------------------------------------------------------------------
+// Step 18 — the pair carries everything else too
+// ---------------------------------------------------------------------------
+//
+// ICE found a path. From now on DTLS, SRTP and SRTCP travel on the SAME
+// sockets as the STUN checks (demux.h explains how they are told apart). The
+// agent owns those sockets, so it is the door in both directions:
+//
+//   IN           every packet is classified by its first byte.
+//                  STUN            -> the checks above
+//                  DTLS/RTP/RTCP   -> on_data(kind, bytes), but ONLY from an
+//                                     address that has proven it is the peer:
+//                                     it sent a request signed with our
+//                                     password, or it answered one of ours.
+//                                     A stranger who found the port is dropped
+//                                     before any later layer sees a byte.
+//                  anything else   -> dropped
+//                "Proven", not "selected": the browser may start DTLS the
+//                moment ITS check succeeded, a few milliseconds before OUR
+//                side has selected the pair. Dropping that first ClientHello
+//                would cost a retransmission. RFC 8445 §12.2 says the same:
+//                be prepared to receive on any candidate.
+//
+//   OUT          send(bytes) is the only way out for DTLS and media. It uses
+//                the SELECTED pair and refuses when
+//                  - no pair is selected yet                    (NoPair)
+//                  - consent has expired (RFC 7675)             (NoConsent)
+//                  - the bytes would not classify as DTLS, RTP
+//                    or RTCP at the other end                   (NotAllowed)
+//                So the consent rule is enforced in ONE place: no later layer
+//                can keep sending video to a viewer that has gone away.
 
 #pragma once
 
@@ -95,6 +127,7 @@
 #include "core/socket.h"
 #include "ice/candidate.h"
 #include "ice/credentials.h"
+#include "ice/demux.h"
 #include "ice/gatherer.h"
 #include "stun/message.h"
 
@@ -108,6 +141,10 @@ enum class State { New, Checking, Connected, Failed };
 const char* role_name(Role r);
 const char* state_name(PairState s);
 const char* state_name(State s);
+
+// Step 18: the answer of Agent::send().
+enum class SendResult { Ok, NoPair, NoConsent, NotAllowed, SocketError };
+const char* result_name(SendResult r);
 
 // RFC 8445 §6.1.2.3 — G = priority of the CONTROLLING agent's candidate,
 // D = of the CONTROLLED agent's:
@@ -156,6 +193,19 @@ class Agent {
     bool tx_use_candidate = false;     // ... and it carries USE-CANDIDATE
     bool nominate_on_success = false;  // controlled: they sent USE-CANDIDATE before our check finished
     bool nominated = false;
+    // Step 18: has the other end of this pair proven that it is the peer?
+    // (It sent a request signed with our password, or it answered our check.)
+    bool proven() const { return requests_received > 0 || state == PairState::Succeeded; }
+  };
+
+  // Step 18: what crossed the door, for logs and tests.
+  struct DataStats {
+    uint32_t received[kPacketKinds] = {};  // delivered to on_data, by PacketKind (STUN stays 0)
+    uint32_t sent[kPacketKinds] = {};
+    uint32_t dropped_unknown = 0;    // not STUN, DTLS, RTP or RTCP
+    uint32_t dropped_unproven = 0;   // right shape, but from an address that proved nothing
+    uint32_t dropped_closed = 0;     // arrived after the session had failed
+    uint32_t refused = 0;            // send() said no
   };
 
   Agent(EventLoop& loop, Config config);
@@ -171,6 +221,8 @@ class Agent {
   std::function<void(const Pair&)> on_first_request;   // THEIR first valid check on this pair was answered
   std::function<void(State)> on_state;                 // Step 17
   std::function<void(const Pair&)> on_selected;        // the pair media will use (may change to a better one)
+  // Step 18: a DTLS, RTP or RTCP packet from the peer. The bytes are only valid during the call.
+  std::function<void(PacketKind, const uint8_t*, size_t)> on_data;
 
   void start();  // open the sockets and gather (Step 15). Call first.
 
@@ -181,6 +233,11 @@ class Agent {
   // A trickled remote candidate. Returns false when it cannot be used (not UDP,
   // not an IPv4 literal — e.g. an mDNS name — or too many); *why says which.
   bool add_remote_candidate(const Candidate& c, std::string* why = nullptr);
+
+  // Step 18: send a DTLS, SRTP or SRTCP packet to the peer, on the selected pair.
+  SendResult send(const uint8_t* data, size_t len);
+  bool can_send() const;  // a pair is selected and consent is fresh
+  const DataStats& data_stats() const { return data_stats_; }
 
   Role role() const { return role_; }
   State state() const { return state_; }
@@ -198,10 +255,13 @@ class Agent {
   static constexpr int kMaxSends = 7;            // Rc
   static constexpr size_t kMaxRemoteCandidates = 20;  // untrusted input: bound the work
   static constexpr size_t kMaxPairs = 100;            // RFC 8445 §6.1.2.5
+  static constexpr int kLogFirst = 3;                 // Step 18: data packets logged per kind
 
  private:
   void on_packet(size_t base, const uint8_t* data, size_t len, const SocketAddr& from);
   void handle_request(size_t base, const stun::Message& m, const uint8_t* data, size_t len, const SocketAddr& from);
+  void handle_stun(size_t base, const uint8_t* data, size_t len, const SocketAddr& from);
+  void handle_data(size_t base, PacketKind kind, const uint8_t* data, size_t len, const SocketAddr& from);
   void handle_response(size_t base, const stun::Message& m, const uint8_t* data, size_t len, const SocketAddr& from);
   void reply_error(size_t base, const stun::Message& req, const SocketAddr& to, int code, const char* reason, bool sign);
 
@@ -239,7 +299,10 @@ class Agent {
   std::vector<Pair> pairs_;
   std::vector<size_t> triggered_;  // pair indexes, first in first out
   EventLoop::TimerId ticker_ = 0;
-  int other_packets_ = 0;
+  // Step 18
+  DataStats data_stats_;
+  int data_logged_[kPacketKinds] = {};  // the first few of each kind are logged, the rest only counted
+  int drops_logged_ = 0;
   // Step 17
   State state_ = State::New;
   size_t selected_ = SIZE_MAX;     // index into pairs_
