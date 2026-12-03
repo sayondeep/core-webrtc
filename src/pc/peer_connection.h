@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "core/loop.h"
+#include "dtls/certificate.h"
 #include "ice/agent.h"
 #include "sdp/negotiate.h"
 #include "sdp/sdp.h"
@@ -66,6 +67,11 @@ const char* state_name(SignalingState s);
 struct Configuration {
   ice::GatherConfig ice;                     // ICE servers + transport policy of this session
   std::vector<sdp::MediaCapability> media;   // e.g. one sendonly H.264 video (a camera)
+  // The DTLS certificate (Step 19). Its SHA-256 goes into a=fingerprint. A
+  // device makes ONE and shares it between its sessions (LocalStreamer does);
+  // when this is empty, the PeerConnection makes its own, like a browser's
+  // RTCPeerConnection without the `certificates` option.
+  std::shared_ptr<dtls::Certificate> certificate;
   // ICE timing; the defaults are the RFC values (tests shorten them).
   int64_t consent_interval_ms = 5000;
   int64_t consent_timeout_ms = 30000;
@@ -100,6 +106,7 @@ class PeerConnection {
   SignalingState signaling_state() const { return signaling_state_; }
   ice::State ice_connection_state() const { return agent_ ? agent_->state() : ice::State::New; }
   const ice::Agent* ice_agent() const { return agent_.get(); }  // for tests and logs
+  const dtls::Certificate* certificate() const { return config_.certificate.get(); }
 
  private:
   void set_signaling_state(SignalingState s);
@@ -123,6 +130,7 @@ class PeerConnection {
   std::unique_ptr<ice::Agent> agent_;
   std::vector<ice::Candidate> early_candidates_;  // remote candidates that came before the agent
   bool told_dtls_ = false;
+  std::string certificate_error_;  // why there is no certificate, if there is none
 };
 
 }  // namespace wr::pc

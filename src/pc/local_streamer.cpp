@@ -47,6 +47,19 @@ sdp::MediaCapability camera_video_capability() {
 }
 
 void LocalStreamer::new_peer_connection() {
+  // Step 19: one certificate for the device, made before the first call and
+  // shared by every session after it. (On a microcontroller, making a key pair
+  // for each call would only add delay to the call setup.)
+  if (!config_.certificate) {
+    std::string why;
+    config_.certificate = dtls::Certificate::generate({}, &why);
+    if (config_.certificate)
+      log("dtls: certificate made in " + std::to_string(config_.certificate->generation_ms()) + " ms (ECDSA P-256, " +
+          std::to_string(config_.certificate->der().size()) + " bytes), fingerprint sha-256 " +
+          config_.certificate->fingerprint_text());
+    else
+      log("dtls: NO certificate: " + why);
+  }
   pc_ = std::make_unique<PeerConnection>(loop_, config_);  // one call = one PeerConnection
   pc_->on_log = [this](const std::string& s) { log(s); };
   // Trickle ICE: each local candidate becomes a message the moment it is found.

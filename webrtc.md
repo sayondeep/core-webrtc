@@ -343,7 +343,7 @@ Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
 | **18** ✅ | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
-| **19** | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
+| **19** ✅ | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
 | **20** | DTLS client **and** server over your socket: flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
 | **21** | DTLS-SRTP: `use_srtp`, key export | RFC 5764 §4 | Keys match on both sides |
 | **22** | **SRTP/SRTCP by hand**: KDF, AES-128-CM, HMAC-SHA1-80, ROC, replay protection | RFC 3711 §3–4, App. B | RFC test vectors pass |
@@ -1009,3 +1009,14 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - Seen in the log: Chrome's ClientHello comes as two packets (1200 + 263 bytes, it is too big for one) with record version DTLS 1.0, and is repeated because nothing answers before Step 20. Chrome starts DTLS only when we offer (`peer --call`; on the board `idf.py -DWR_PEER_CALL=ON build`).
 - This step only sorts and guards. Nothing parses or answers DTLS, RTP or RTCP yet.
 - 114 Track A tests (202 with the recorder's) on the Mac (also `-Werror`, ASan + UBSan) and on the P4 + C5; Chrome → P4: ClientHello routed, ICE connected.
+
+### Step 19 — Certificate and fingerprint (mbedTLS arrives)
+- **The problem**: a DTLS handshake gives a secure channel to *whoever answered*. On the web a certificate authority vouches for a server; a camera on a home network has no domain and no authority.
+- **WebRTC's answer** (RFC 8122, RFC 8827 §6.5): each peer makes its own certificate and signs it itself; the SHA-256 of the certificate goes into the SDP (`a=fingerprint:sha-256 …`); in the handshake each side hashes the certificate it is shown and compares. All trust comes from the SDP, so signaling must be protected and the SDP never changed on the way. Names and dates in the certificate mean nothing here.
+- **Certificate** (`dtls/certificate.h`): ECDSA P-256 key pair (RFC 8827 requires P-256; RSA-2048 would take seconds on a microcontroller), X.509 v3, random serial, `CN=CoreRTC`, basic constraints "not a CA", signed with SHA-256. 306–308 bytes of DER. Made in 6 ms on the Mac, 33 ms on the P4. One per device, shared by its sessions.
+- **Fingerprint** = SHA-256 over the DER bytes, signature included; one changed bit changes it. Replaces the random placeholder in `a=fingerprint`.
+- **mbedTLS 4.1.1** — the version ESP-IDF 6.2 ships; the desktop build downloads the same release and checks its SHA-256. In 4.x the algorithms are only reachable through the **PSA Crypto API**: keys are made inside the library and used by id. Our key has no EXPORT permission — nothing can read the private key back (a test proves it).
+- The library sits in `wr_base`, so the CMAF recorder can use it without the WebRTC stack. ESP options in `esp32/mbedtls.defaults` (certificate writing, DTLS, DTLS-SRTP); desktop options in `cmake/mbedtls_user_config.h`.
+- No clock on the P4 yet (it says 1970): such a certificate gets a fixed validity 2025–2054. Peers compare the fingerprint, not the dates.
+- Checked against an independent implementation: OpenSSL prints the same fingerprint and accepts the signature (`./build/dtls_cert`, then `openssl x509 … -fingerprint -sha256`).
+- 212 tests (Mac with `-Werror` and ASan + UBSan; P4 + C5); the board's offer to Chrome carries its real fingerprint. Chrome only checks it in the handshake (Step 20).

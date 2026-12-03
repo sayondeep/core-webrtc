@@ -25,11 +25,14 @@ PeerConnection::PeerConnection(EventLoop& loop, Configuration config) : loop_(lo
   ice::Credentials cred = ice::random_credentials();
   local_params_.ice_ufrag = cred.ufrag;
   local_params_.ice_pwd = cred.pwd;
-  // PLACEHOLDER until the DTLS steps: 32 random bytes instead of the SHA-256 of
-  // a real certificate. A browser only compares it during the DTLS handshake.
-  local_params_.fingerprint.algorithm = "sha-256";
-  local_params_.fingerprint.digest.resize(32);
-  platform::fill_random(local_params_.fingerprint.digest.data(), 32);
+  // Step 19: the fingerprint of OUR certificate. The peer compares it with the
+  // certificate we show in the DTLS handshake (Step 20).
+  if (!config_.certificate) config_.certificate = dtls::Certificate::generate({}, &certificate_error_);
+  if (config_.certificate) {
+    const Sha256::Digest& d = config_.certificate->fingerprint();
+    local_params_.fingerprint.algorithm = "sha-256";
+    local_params_.fingerprint.digest.assign(d.begin(), d.end());
+  }
   local_params_.media = config_.media;
 }
 
@@ -54,6 +57,10 @@ std::optional<SessionDescription> PeerConnection::create_offer(std::string* erro
     fail(error, std::string("create_offer in state ") + state_name(signaling_state_));
     return std::nullopt;
   }
+  if (!config_.certificate) {
+    fail(error, "no DTLS certificate: " + certificate_error_);
+    return std::nullopt;
+  }
   created_ = sdp::create_offer(local_params_);
   created_text_ = sdp::serialize(*created_);
   created_type_ = SdpType::Offer;
@@ -63,6 +70,10 @@ std::optional<SessionDescription> PeerConnection::create_offer(std::string* erro
 std::optional<SessionDescription> PeerConnection::create_answer(std::string* error) {
   if (signaling_state_ != SignalingState::HaveRemoteOffer || !remote_offer_) {
     fail(error, "create_answer without a remote offer");
+    return std::nullopt;
+  }
+  if (!config_.certificate) {
+    fail(error, "no DTLS certificate: " + certificate_error_);
     return std::nullopt;
   }
   std::string why;
