@@ -104,6 +104,9 @@ add_library(wr STATIC
   src/dtls/certificate.cpp
   # Step 20 — the DTLS handshake
   src/dtls/transport.cpp
+  # Step 21 — the TLS PRF and the SRTP keys
+  src/dtls/prf.cpp
+  src/dtls/srtp_keys.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/).
 target_link_libraries(wr PUBLIC wr_base)
@@ -126,6 +129,7 @@ add_executable(tests
   tests/test_demux.cpp
   tests/test_dtls_cert.cpp
   tests/test_dtls.cpp
+  tests/test_dtls_keys.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -160,6 +164,9 @@ target_link_libraries(peer wr)
 
 add_executable(dtls_cert apps/dtls_cert.cpp) # Step 19: the DTLS certificate and its fingerprint
 target_link_libraries(dtls_cert wr)
+
+add_executable(dtls_keys apps/dtls_keys.cpp) # Step 21: one handshake over UDP, the SRTP keys (check against OpenSSL)
+target_link_libraries(dtls_keys wr)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)

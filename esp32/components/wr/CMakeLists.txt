@@ -29,6 +29,8 @@ idf_component_register(
     ${WR_ROOT}/src/ice/demux.cpp
     ${WR_ROOT}/src/dtls/certificate.cpp
     ${WR_ROOT}/src/dtls/transport.cpp
+    ${WR_ROOT}/src/dtls/prf.cpp
+    ${WR_ROOT}/src/dtls/srtp_keys.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   # REQUIRES (public): whoever requires wr also sees wr_base's headers.
