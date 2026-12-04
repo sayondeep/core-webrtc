@@ -82,6 +82,18 @@ int streamer_main(int argc, char** argv) {
       std::printf("ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n");
     }
   };
+  // Step 20: "connected" = ICE has a path AND the DTLS handshake is done.
+  streamer.on_connection_state = [&](pc::ConnectionState s) {
+    const pc::PeerConnection* pc = streamer.peer_connection();
+    const dtls::Transport* d = pc ? pc->dtls() : nullptr;
+    if (s == pc::ConnectionState::Connected && d)
+      std::printf("DTLS CONNECTED (%s, %s): %s, %s, SRTP profile 0x%04x, handshake %lld ms\n", dtls::role_name(d->role()),
+                  d->role() == dtls::Role::Client ? "we sent the ClientHello" : "the viewer sent the ClientHello",
+                  d->result().version.c_str(), d->result().cipher_suite.c_str(), unsigned(d->result().srtp_profile),
+                  static_cast<long long>(d->result().handshake_ms));
+    else if (s == pc::ConnectionState::Failed)
+      std::printf("CONNECTION FAILED%s%s\n", d && !d->error().empty() ? ": " : "", d ? d->error().c_str() : "");
+  };
 
   pc::connect(signaling, streamer, [](bool to_streamer, const pc::Message& m) {
     const char* arrow = to_streamer ? "<-" : "->";  // as seen from the camera

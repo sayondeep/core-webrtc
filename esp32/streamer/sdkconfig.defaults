@@ -3,3 +3,6 @@ CONFIG_COMPILER_CXX_EXCEPTIONS=n
 CONFIG_COMPILER_CXX_RTTI=n
 # The event loop, the link and SDP parsing run in app_main's task.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+# A 4 MB app partition instead of 1 MB (see partitions.csv).
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"

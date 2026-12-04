@@ -229,3 +229,23 @@ TEST(sdp_parses_a_real_chrome_offer) {
   CHECK_EQ(data.formats[0], std::string("webrtc-datachannel"));
   CHECK_EQ(*data.attr("sctp-port"), std::string("5000"));
 }
+
+TEST(sdp_fingerprint_hash_name_any_case_and_several_lines) {
+  // RFC 8122 §5: the hash name is case-insensitive, and several a=fingerprint
+  // lines may be given. We keep the sha-256 one.
+  std::string sha256 = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+  std::string sha1 = "01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14";
+  std::string base = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                     "m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n"
+                     "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=setup:actpass\r\n"
+                     "a=rtpmap:96 H264/90000\r\n";
+  auto one = sdp::parse(base + "a=fingerprint:SHA-256 " + sha256 + "\r\n");
+  CHECK(one.has_value());
+  if (one) CHECK_EQ(one->media[0].fingerprint.algorithm, std::string("sha-256"));
+  auto two = sdp::parse(base + "a=fingerprint:sha-256 " + sha256 + "\r\na=fingerprint:sha-1 " + sha1 + "\r\n");
+  CHECK(two.has_value());
+  if (two) {
+    CHECK_EQ(two->media[0].fingerprint.algorithm, std::string("sha-256"));
+    CHECK_EQ(two->media[0].fingerprint.digest.size(), size_t(32));
+  }
+}

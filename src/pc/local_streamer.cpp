@@ -77,6 +77,9 @@ void LocalStreamer::new_peer_connection() {
   pc_->on_ice_connection_state = [this](ice::State s) {
     if (on_ice_connection_state) on_ice_connection_state(s);
   };
+  pc_->on_connection_state = [this](ConnectionState s) {
+    if (on_connection_state) on_connection_state(s);
+  };
 }
 
 void LocalStreamer::send_offer() {

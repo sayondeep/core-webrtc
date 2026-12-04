@@ -65,7 +65,12 @@ std::shared_ptr<Certificate> Certificate::generate(const CertificateOptions& opt
   psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));  // the NIST P curves
   psa_set_key_bits(&attr, 256);                                                // P-256
   psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_VERIFY_HASH);
-  psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_ANY_HASH));
+  // Which ECDSA: "the variant this build of the library prefers", with any
+  // hash. Builds with deterministic ECDSA (RFC 6979: the per-signature random
+  // number is derived from the key and the message, so a weak random
+  // generator cannot leak the key) use that one, and the DTLS server only
+  // accepts a certificate key whose policy says exactly that (Step 20).
+  psa_set_key_algorithm(&attr, MBEDTLS_PK_ALG_ECDSA(PSA_ALG_ANY_HASH));
   psa_key_id_t key = 0;
   psa_status_t st = psa_generate_key(&attr, &key);
   if (st != PSA_SUCCESS) {

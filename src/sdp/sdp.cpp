@@ -145,8 +145,20 @@ static bool parse_fingerprint(const std::string& value, Fingerprint& out) {
   }
   if (digest.size() < 20 || digest.size() > 64) return false;        // sha-1 .. sha-512
   if (iequals(algo, "sha-256") && digest.size() != 32) return false;  // the one WebRTC uses
+  // Hash names are case-insensitive (RFC 8122 §5): store them in lower case,
+  // so every user can compare with "sha-256".
+  for (char& c : algo) c = char(std::tolower(static_cast<unsigned char>(c)));
   out.algorithm = algo;
   out.digest = digest;
+  return true;
+}
+
+// RFC 8122 §5 allows several a=fingerprint lines (one per hash function). We
+// can check sha-256, so keep that one if it is there; otherwise the first.
+static bool add_fingerprint(const std::string& value, Fingerprint& out) {
+  Fingerprint f;
+  if (!parse_fingerprint(value, f)) return false;
+  if (!out.present() || (out.algorithm != "sha-256" && f.algorithm == "sha-256")) out = f;
   return true;
 }
 
@@ -197,7 +209,7 @@ static bool apply_media_attribute(Media& m, const Attribute& a, std::string& why
     if (!valid_ice_text(v, 22)) return fail(why, "ice-pwd must be 22..256 characters");
     m.ice_pwd = v;
   } else if (n == "fingerprint") {
-    if (!parse_fingerprint(v, m.fingerprint)) return fail(why, "bad fingerprint");
+    if (!add_fingerprint(v, m.fingerprint)) return fail(why, "bad fingerprint");
   } else if (n == "setup") {
     if (!parse_setup(v, m.setup)) return fail(why, "bad setup role");
   } else if (n == "rtcp-mux") m.rtcp_mux = true;
@@ -370,7 +382,7 @@ static bool parse_into(const std::string& text, Session& s, std::string& why, si
             if (!valid_ice_text(a.value, 22)) return fail(why, "ice-pwd must be 22..256 characters");
             session_pwd = a.value;
           } else if (a.name == "fingerprint") {
-            if (!parse_fingerprint(a.value, session_fingerprint)) return fail(why, "bad fingerprint");
+            if (!add_fingerprint(a.value, session_fingerprint)) return fail(why, "bad fingerprint");
           } else if (a.name == "setup") {
             if (!parse_setup(a.value, session_setup)) return fail(why, "bad setup role");
           }

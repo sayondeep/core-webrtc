@@ -344,7 +344,7 @@ Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) 
 |---|---|---|---|
 | **18** ✅ | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
 | **19** ✅ | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
-| **20** | DTLS client **and** server over your socket: flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
+| **20** ✅ | DTLS client **and** server over your socket: flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
 | **21** | DTLS-SRTP: `use_srtp`, key export | RFC 5764 §4 | Keys match on both sides |
 | **22** | **SRTP/SRTCP by hand**: KDF, AES-128-CM, HMAC-SHA1-80, ROC, replay protection | RFC 3711 §3–4, App. B | RFC test vectors pass |
 
@@ -741,7 +741,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - [x] Two tabs call through your signaling server (Step 12)
 - [x] ICE connected: your peer ↔ Chrome (Step 17)
 - [x] ICE connected with signaling and streamer in two processes (Step 17b)
-- [ ] DTLS connected (Step 20)
+- [x] DTLS connected (Step 20)
 - [ ] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [ ] Chrome plays H.264 from your peer (Step 31)
 - [ ] Live 1080p30 camera from the ESP32-P4 in Chrome (Step 37)
@@ -1020,3 +1020,18 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - No clock on the P4 yet (it says 1970): such a certificate gets a fixed validity 2025–2054. Peers compare the fingerprint, not the dates.
 - Checked against an independent implementation: OpenSSL prints the same fingerprint and accepts the signature (`./build/dtls_cert`, then `openssl x509 … -fingerprint -sha256`).
 - 212 tests (Mac with `-Werror` and ASan + UBSan; P4 + C5); the board's offer to Chrome carries its real fingerprint. Chrome only checks it in the handshake (Step 20).
+
+### Step 20 — DTLS handshake (🎉 DTLS connected)
+- **Roles** come from `a=setup` (RFC 8842): the offerer says `actpass`, the answerer picks. Our answer says `active` → we are the DTLS client; when Chrome answers our offer it picks `active` → we are the server. The PeerConnection starts DTLS the moment the ICE agent selects a pair (`pc/peer_connection.cpp`); a ClientHello that arrives earlier is held (at most 8).
+- **The flights** (RFC 6347), seen in our log and named record by record by `dtls::describe_datagram()`:
+  1. ClientHello → 2. HelloVerifyRequest (cookie) → 3. ClientHello + cookie → 4. ServerHello, Certificate, ServerKeyExchange, CertificateRequest, ServerHelloDone → 5. Certificate, ClientKeyExchange, CertificateVerify, ChangeCipherSpec, Finished → 6. ChangeCipherSpec, Finished.
+  - **Cookie**: the server answers a first ClientHello with a 60-byte HelloVerifyRequest and keeps no state. The cookie is a timestamp + HMAC over the client's address with a server secret, so the server checks the copy without remembering it. Stops a spoofed address from making the server send its big flight to a victim. Chrome as server never asks for one.
+  - **ECDHE** (X25519 or P-256): each side sends a public key, both compute the same pre-master; it is never sent. PRF → 48-byte master secret (extended master secret, RFC 7627: bound to the hash of the whole handshake).
+  - **Signatures** (ServerKeyExchange, CertificateVerify): each side signs with its certificate's key → proves it holds the key of the certificate whose SHA-256 was in the SDP.
+  - **Finished** = PRF(master, "client/server finished", hash of all messages), 12 bytes, the first encrypted message → proves both ends computed the same keys and saw the same messages.
+- **Trust**: Mbed TLS cannot check a self-signed certificate, so authmode is "optional" and our verify callback compares its SHA-256 with the SDP's `a=fingerprint`; a mismatch ends the handshake with `access_denied`. Chrome requires a client certificate.
+- **Agreed**: DTLS 1.2, ECDHE-ECDSA-AES128-GCM-SHA256 (0xC02B), SRTP profile AES128_CM_HMAC_SHA1_80 (`use_srtp`, RFC 5764). Chrome also offers DTLS 1.3 and an ML-KEM key share; its ClientHello is ~1440 bytes, sent as 1200 + the rest. Without `use_srtp` Chrome says "connected" but sends no media, so we refuse such a connection.
+- **Retransmission** (RFC 6347 §4.2.4): no flight is acknowledged; the side waiting for an answer resends its whole last flight after 1 s, doubling up to 60 s. The timer is our event loop's.
+- **Found on the way**: the agent set the consent deadline *after* telling the PeerConnection a pair was selected, so the first ClientHello was refused (`NoConsent`); a junk record before the ClientHello killed the server (now only ClientHellos pass until it answers); Mbed TLS needs the key policy "ECDSA with any hash" for its deterministic ECDSA.
+- Seen with Chrome: `connectionState = connected` in both directions. Mac: 7 ms as client, 11 ms as server. P4 + C5: 271 ms as client, 221 ms as server (ECDSA signing and X25519 in software). About 21 kB RAM per DTLS session.
+- 231 tests (Mac with `-Werror` and ASan + UBSan; P4 + C5): handshake, wrong fingerprint, lost flights, timeout, junk, close_notify, PeerConnection in both roles.

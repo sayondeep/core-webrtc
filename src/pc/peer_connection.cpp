@@ -1,5 +1,7 @@
 #include "pc/peer_connection.h"
 
+#include <algorithm>
+
 #include "ice/credentials.h"
 #include "platform/platform.h"
 
@@ -11,6 +13,17 @@ const char* state_name(SignalingState s) {
     case SignalingState::HaveLocalOffer: return "have-local-offer";
     case SignalingState::HaveRemoteOffer: return "have-remote-offer";
     case SignalingState::Closed: return "closed";
+  }
+  return "?";
+}
+
+const char* state_name(ConnectionState s) {
+  switch (s) {
+    case ConnectionState::New: return "new";
+    case ConnectionState::Connecting: return "connecting";
+    case ConnectionState::Connected: return "connected";
+    case ConnectionState::Failed: return "failed";
+    case ConnectionState::Closed: return "closed";
   }
   return "?";
 }
@@ -46,7 +59,12 @@ void PeerConnection::set_signaling_state(SignalingState s) {
 }
 
 void PeerConnection::close() {
+  closed_ = true;
+  // close_notify first, while the ICE path still exists to carry it.
+  if (dtls_) dtls_->close();
+  dtls_.reset();
   agent_.reset();  // closes the candidate sockets, stops every timer
+  update_connection_state();  // "closed", also when DTLS never started or had failed already
   set_signaling_state(SignalingState::Closed);
 }
 
@@ -110,6 +128,12 @@ bool PeerConnection::set_local_description(const SessionDescription& d, std::str
     set_signaling_state(SignalingState::Stable);
     start_ice(*created_, ice::Role::Controlled);
     apply_remote_ice(*remote_);  // we have had the offer all along: checks can start at once
+    // Our answer chose the DTLS role (RFC 8842 §5.3): "active" = we are the client.
+    for (const sdp::Media& m : created_->media)
+      if (!m.rejected()) {
+        create_dtls(m.setup == sdp::Setup::Passive ? dtls::Role::Server : dtls::Role::Client, *remote_);
+        break;
+      }
   }
   created_.reset();
   return true;
@@ -140,6 +164,13 @@ bool PeerConnection::set_remote_description(const SessionDescription& d, std::st
   // password, which was in our offer) and were answered already. Only now do
   // we know ITS password and can send our own.
   apply_remote_ice(*remote_);
+  // We offered "actpass"; the answer decided: it is "active" (it starts the
+  // handshake, we are the server) or "passive" (we start, we are the client).
+  for (const sdp::Media& m : remote_->media)
+    if (!m.rejected()) {
+      create_dtls(m.setup == sdp::Setup::Active ? dtls::Role::Server : dtls::Role::Client, *remote_);
+      break;
+    }
   return true;
 }
 
@@ -166,7 +197,10 @@ void PeerConnection::start_ice(const sdp::Session& local, ice::Role role) {
   };
   agent_->on_state = [this](ice::State s) {
     if (on_ice_connection_state) on_ice_connection_state(s);
+    update_connection_state();
   };
+  // Step 20: the moment there is a pair to send on, DTLS can begin.
+  agent_->on_selected = [this](const ice::Agent::Pair&) { start_dtls(); };
   // Step 18: everything that is not STUN comes up here, already checked to be
   // from the peer. Each kind gets its own consumer in the steps named below.
   agent_->on_data = [this](ice::PacketKind kind, const uint8_t* data, size_t len) {
@@ -193,14 +227,17 @@ void PeerConnection::apply_remote_ice(const sdp::Session& remote) {
 }
 
 void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data, size_t len) {
-  (void)data;
-  (void)len;
   switch (kind) {
     case ice::PacketKind::Dtls:
-      // Step 20: the DTLS handshake. Until then Chrome's ClientHello gets no
-      // answer, and Chrome sends it again and again.
-      if (!told_dtls_) log("dtls: the peer started the DTLS handshake; nothing answers it before Step 20");
-      told_dtls_ = true;
+      if (dtls_) {
+        dtls_->receive(data, len);
+      } else if (early_dtls_.size() < dtls::Transport::kMaxEarlyDatagrams) {
+        // We offered and the answer has not arrived, but the peer's ICE check
+        // succeeded and it started DTLS already. RFC 8842 §5.2: be prepared for
+        // that. We keep its ClientHello until the answer tells us the fingerprint.
+        if (early_dtls_.empty()) log("dtls: the peer started the handshake before its answer arrived: kept for later");
+        early_dtls_.emplace_back(data, data + len);
+      }
       break;
     case ice::PacketKind::Rtp:   // Step 22: SRTP -> decrypt -> RTP (audio from the viewer, Step 39)
     case ice::PacketKind::Rtcp:  // Step 22: SRTCP -> decrypt -> reports, PLI, NACK (Steps 31-33)
@@ -209,6 +246,70 @@ void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data
     case ice::PacketKind::Unknown:  // never delivered: dropped at the door
       break;
   }
+}
+
+// ---------------------------------------------------------------- DTLS (Step 20)
+
+void PeerConnection::create_dtls(dtls::Role role, const sdp::Session& remote) {
+  if (dtls_ || !agent_) return;
+  // The peer's fingerprint: the same in every media section with BUNDLE.
+  const sdp::Fingerprint* fp = nullptr;
+  for (const sdp::Media& m : remote.media)
+    if (!m.rejected() && m.fingerprint.present()) {
+      fp = &m.fingerprint;
+      break;
+    }
+  dtls::Transport::Config cfg;
+  cfg.role = role;
+  cfg.certificate = config_.certificate;
+  bool sha256 = fp && fp->digest.size() == Sha256::kDigestSize && fp->algorithm == "sha-256";  // parser: lower case
+  if (sha256) std::copy(fp->digest.begin(), fp->digest.end(), cfg.remote_fingerprint.begin());
+
+  dtls_ = std::make_unique<dtls::Transport>(loop_, cfg);
+  dtls_->on_log = [this](const std::string& s) { log(s); };
+  // Out through the ICE agent: the selected pair, and only with consent (Step 18).
+  dtls_->send_packet = [this](const uint8_t* d, size_t n) { return agent_ && agent_->send(d, n) == ice::SendResult::Ok; };
+  dtls_->on_state = [this](dtls::State s) {
+    if (on_dtls_state) on_dtls_state(s);
+    update_connection_state();
+  };
+  log(std::string("dtls: we are the ") + dtls::role_name(role) +
+      (role == dtls::Role::Client ? " (we send the ClientHello once ICE has a pair)" : " (the peer sends the ClientHello)"));
+  if (!sha256) {
+    // Only sha-256 is in use by browsers today; anything else we cannot check.
+    log("dtls: the remote description has no sha-256 fingerprint; cannot verify the peer");
+    dtls_->on_state = nullptr;
+    dtls_.reset();
+    dtls_unverifiable_ = true;  // remembered: later ICE changes must not turn "failed" back into "connecting"
+    update_connection_state();
+    return;
+  }
+  for (const Bytes& d : early_dtls_) dtls_->receive(d.data(), d.size());
+  early_dtls_.clear();
+  start_dtls();  // if ICE has selected a pair already
+}
+
+void PeerConnection::start_dtls() {
+  if (!dtls_ || !agent_ || dtls_->state() != dtls::State::New) return;
+  const ice::Agent::Pair* pair = agent_->selected();
+  if (!pair) return;  // later: on_selected calls us
+  // The server binds its cookie to the client's address: the far end of the pair.
+  dtls_->start(agent_->remote_candidates()[pair->remote].addr.to_string());
+}
+
+void PeerConnection::update_connection_state() {
+  ice::State ice = agent_ ? agent_->state() : ice::State::New;
+  dtls::State d = dtls_ ? dtls_->state() : (dtls_unverifiable_ ? dtls::State::Failed : dtls::State::New);
+  ConnectionState s;
+  if (closed_ || d == dtls::State::Closed) s = ConnectionState::Closed;
+  else if (ice == ice::State::Failed || d == dtls::State::Failed) s = ConnectionState::Failed;
+  else if (ice == ice::State::Connected && d == dtls::State::Connected) s = ConnectionState::Connected;
+  else if (ice != ice::State::New || d != dtls::State::New) s = ConnectionState::Connecting;
+  else s = ConnectionState::New;
+  if (s == connection_state_) return;
+  connection_state_ = s;
+  log(std::string("connectionState = ") + state_name(s));
+  if (on_connection_state) on_connection_state(s);
 }
 
 bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error) {

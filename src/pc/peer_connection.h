@@ -38,6 +38,7 @@
 
 #include "core/loop.h"
 #include "dtls/certificate.h"
+#include "dtls/transport.h"
 #include "ice/agent.h"
 #include "sdp/negotiate.h"
 #include "sdp/sdp.h"
@@ -62,6 +63,13 @@ struct IceCandidate {
 
 enum class SignalingState { Stable, HaveLocalOffer, HaveRemoteOffer, Closed };
 const char* state_name(SignalingState s);
+
+// RTCPeerConnectionState, from the two transports underneath (Step 20):
+//   connected  ICE has a pair with consent AND the DTLS handshake is done
+//   failed     either of them failed (no path, consent lost, handshake refused)
+//   closed     close() was called, or the peer sent close_notify
+enum class ConnectionState { New, Connecting, Connected, Failed, Closed };
+const char* state_name(ConnectionState s);
 
 // RTCConfiguration, plus what this device can send and receive.
 struct Configuration {
@@ -101,18 +109,26 @@ class PeerConnection {
   std::function<void()> on_ice_gathering_complete;            // browser: a null candidate
   std::function<void(ice::State)> on_ice_connection_state;
   std::function<void(SignalingState)> on_signaling_state;
+  std::function<void(dtls::State)> on_dtls_state;              // Step 20
+  std::function<void(ConnectionState)> on_connection_state;   // ICE + DTLS together
   std::function<void(const std::string&)> on_log;             // what happens inside, for learning
 
   SignalingState signaling_state() const { return signaling_state_; }
   ice::State ice_connection_state() const { return agent_ ? agent_->state() : ice::State::New; }
   const ice::Agent* ice_agent() const { return agent_.get(); }  // for tests and logs
   const dtls::Certificate* certificate() const { return config_.certificate.get(); }
+  const dtls::Transport* dtls() const { return dtls_.get(); }  // for tests and logs
+  ConnectionState connection_state() const { return connection_state_; }
 
  private:
   void set_signaling_state(SignalingState s);
   void start_ice(const sdp::Session& local, ice::Role role);
   void apply_remote_ice(const sdp::Session& remote);
   void on_transport_data(ice::PacketKind kind, const uint8_t* data, size_t len);  // Step 18
+  // Step 20
+  void create_dtls(dtls::Role role, const sdp::Session& remote);
+  void start_dtls();
+  void update_connection_state();
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -129,7 +145,12 @@ class PeerConnection {
   std::optional<sdp::Session> remote_;        // the current remote description
   std::unique_ptr<ice::Agent> agent_;
   std::vector<ice::Candidate> early_candidates_;  // remote candidates that came before the agent
-  bool told_dtls_ = false;
+  // Step 20. Declared after agent_: destroyed first, while the agent it sends through still exists.
+  std::unique_ptr<dtls::Transport> dtls_;
+  std::vector<Bytes> early_dtls_;  // DTLS that came before we knew our role (bounded)
+  ConnectionState connection_state_ = ConnectionState::New;
+  bool closed_ = false;
+  bool dtls_unverifiable_ = false;  // the peer's SDP had no sha-256 fingerprint
   std::string certificate_error_;  // why there is no certificate, if there is none
 };
 

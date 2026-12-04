@@ -594,10 +594,12 @@ void Agent::select_best_nominated() {
   if (best == SIZE_MAX || best == selected_) return;
   selected_ = best;
   log("SELECTED " + describe(pairs_[best]) + "  <- media will use this pair");
+  // Consent starts with the answer we just got (RFC 7675 §5.1), then must be
+  // renewed. Set BEFORE telling anyone: whoever reacts to "selected" by
+  // sending (DTLS, Step 20) needs it already.
+  consent_expires_ms_ = platform::now_ms() + config_.consent_timeout_ms;
   set_state(State::Connected);
   if (on_selected) on_selected(pairs_[best]);
-  // Consent starts with the answer we just got (RFC 7675 §5.1), then must be renewed.
-  consent_expires_ms_ = platform::now_ms() + config_.consent_timeout_ms;
   if (!consent_timer_)
     consent_timer_ = loop_.add_timer(config_.consent_interval_ms, [this] { consent_tick(); });
 }

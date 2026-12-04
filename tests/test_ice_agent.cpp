@@ -61,6 +61,7 @@ struct TwoAgents {
   std::vector<std::string> log;
   int64_t consent_interval_ms = 5000, consent_timeout_ms = 30000;  // RFC values unless a test shortens them
   std::function<void()> after_ms_300;  // something to do in the middle of the run
+  std::function<void()> on_created;    // right after the agents exist, before they start
 
   // tell_b: does B learn A's candidates through "signaling"? (false = like Chrome's
   // mDNS candidate, which we cannot use.)   b_knows_pwd: B has A's real password?
@@ -82,6 +83,7 @@ struct TwoAgents {
       if (tell_b) b->add_remote_candidate(c);
     };
     b->on_candidate = [&](const ice::Candidate& c) { a->add_remote_candidate(c); };
+    if (on_created) on_created();
     a->start();
     b->start();
     a->set_remote_credentials(cred_b.ufrag, cred_b.pwd);
@@ -529,4 +531,19 @@ TEST(ice_data_is_accepted_from_a_proven_address_before_a_pair_is_selected) {
   if (!got.kinds.empty()) CHECK(got.kinds[0] == PacketKind::Dtls);
   // Receiving early is fine; SENDING still needs a selected pair and consent.
   CHECK(agent.send(hello.data(), hello.size()) == SendResult::NoPair);
+}
+
+TEST(ice_whoever_hears_selected_can_send_at_once) {
+  // Step 20: DTLS starts the moment a pair is selected; its first packet must go out.
+  TwoAgents t;
+  std::vector<SendResult> first;
+  t.on_created = [&] {
+    t.a->on_selected = [&](const Agent::Pair&) {
+      Bytes rtp = fake_rtp();
+      first.push_back(t.a->send(rtp.data(), rtp.size()));
+    };
+  };
+  t.run(Role::Controlling, Role::Controlled);
+  CHECK(!first.empty());
+  if (!first.empty()) CHECK(first[0] == SendResult::Ok);
 }
