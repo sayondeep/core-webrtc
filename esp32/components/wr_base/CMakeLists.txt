@@ -20,6 +20,7 @@ idf_component_register(
     ${WR_ROOT}/src/core/json.cpp
     ${WR_ROOT}/src/crypto/psa_init.cpp
     ${WR_ROOT}/src/crypto/sha256.cpp
+    ${WR_ROOT}/src/crypto/aes.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   # REQUIRES (public): whoever requires wr_base can use Mbed TLS too (Step 19) —

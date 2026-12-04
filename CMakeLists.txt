@@ -49,6 +49,8 @@ add_library(wr_base STATIC
   # Step 19 — the crypto library: start-up, SHA-256
   src/crypto/psa_init.cpp
   src/crypto/sha256.cpp
+  # Step 22 — the AES-128 block cipher (SRTP builds counter mode on it)
+  src/crypto/aes.cpp
 )
 target_include_directories(wr_base PUBLIC src)
 # PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
@@ -107,6 +109,10 @@ add_library(wr STATIC
   # Step 21 — the TLS PRF and the SRTP keys
   src/dtls/prf.cpp
   src/dtls/srtp_keys.cpp
+  # Step 22 — SRTP and SRTCP: key derivation, AES-CM, HMAC-SHA1-80, ROC, replay window
+  src/srtp/session_keys.cpp
+  src/srtp/replay.cpp
+  src/srtp/srtp.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/).
 target_link_libraries(wr PUBLIC wr_base)
@@ -130,6 +136,7 @@ add_executable(tests
   tests/test_dtls_cert.cpp
   tests/test_dtls.cpp
   tests/test_dtls_keys.cpp
+  tests/test_srtp.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
