@@ -1,6 +1,7 @@
 #include "pc/peer_connection.h"
 
 #include <algorithm>
+#include <cstdio>
 
 #include "ice/credentials.h"
 #include "platform/platform.h"
@@ -63,6 +64,7 @@ void PeerConnection::close() {
   // close_notify first, while the ICE path still exists to carry it.
   if (dtls_) dtls_->close();
   dtls_.reset();
+  stop_srtp();
   agent_.reset();  // closes the candidate sockets, stops every timer
   update_connection_state();  // "closed", also when DTLS never started or had failed already
   set_signaling_state(SignalingState::Closed);
@@ -239,8 +241,11 @@ void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data
         early_dtls_.emplace_back(data, data + len);
       }
       break;
-    case ice::PacketKind::Rtp:   // Step 22: SRTP -> decrypt -> RTP (audio from the viewer, Step 39)
-    case ice::PacketKind::Rtcp:  // Step 22: SRTCP -> decrypt -> reports, PLI, NACK (Steps 31-33)
+    case ice::PacketKind::Rtp:  // SRTP -> RTP (audio from the viewer, Step 39)
+      receive_srtp(false, data, len);
+      break;
+    case ice::PacketKind::Rtcp:  // SRTCP -> RTCP (reports, PLI, NACK: Steps 31-33)
+      receive_srtp(true, data, len);
       break;
     case ice::PacketKind::Stun:     // never delivered: the agent keeps STUN
     case ice::PacketKind::Unknown:  // never delivered: dropped at the door
@@ -270,6 +275,9 @@ void PeerConnection::create_dtls(dtls::Role role, const sdp::Session& remote) {
   // Out through the ICE agent: the selected pair, and only with consent (Step 18).
   dtls_->send_packet = [this](const uint8_t* d, size_t n) { return agent_ && agent_->send(d, n) == ice::SendResult::Ok; };
   dtls_->on_state = [this](dtls::State s) {
+    // Step 22: the keys first, so media can flow the moment we say "connected".
+    if (s == dtls::State::Connected) start_srtp();
+    if (s == dtls::State::Failed || s == dtls::State::Closed) stop_srtp();
     if (on_dtls_state) on_dtls_state(s);
     update_connection_state();
   };
@@ -311,6 +319,143 @@ void PeerConnection::update_connection_state() {
   log(std::string("connectionState = ") + state_name(s));
   if (on_connection_state) on_connection_state(s);
 }
+
+// ---------------------------------------------------------------- SRTP (Step 22)
+
+namespace {
+
+// The packets inside a (decrypted) compound RTCP packet, for the log:
+// "RR from 0x00000001 (0 reports)". RTCP itself is Steps 31-33.
+std::string describe_rtcp(const uint8_t* p, size_t len) {
+  std::string out;
+  size_t at = 0;
+  while (at + 8 <= len) {
+    uint8_t count = p[at] & 0x1f, type = p[at + 1];
+    size_t n = 4 * (size_t(p[at + 2] << 8 | p[at + 3]) + 1);  // length field: 32-bit words minus one
+    uint32_t ssrc = uint32_t(p[at + 4]) << 24 | uint32_t(p[at + 5]) << 16 | uint32_t(p[at + 6]) << 8 | p[at + 7];
+    const char* name = type == 200   ? "SR"
+                       : type == 201 ? "RR"
+                       : type == 202 ? "SDES"
+                       : type == 203 ? "BYE"
+                       : type == 205 ? (count == 1 ? "NACK" : "RTPFB")
+                       : type == 206 ? (count == 1 ? "PLI" : count == 15 ? "REMB/AFB" : "PSFB")
+                                     : nullptr;
+    char buf[80];
+    if (name) std::snprintf(buf, sizeof buf, "%s from 0x%08x", name, unsigned(ssrc));
+    else std::snprintf(buf, sizeof buf, "type %u from 0x%08x", unsigned(type), unsigned(ssrc));
+    if (!out.empty()) out += " + ";
+    out += buf;
+    if (type == 200 || type == 201) out += " (" + std::to_string(count) + (count == 1 ? " report)" : " reports)");
+    if (n > len - at) {
+      out += " [length runs past the packet]";
+      break;
+    }
+    at += n;
+  }
+  return out.empty() ? "empty" : out;
+}
+
+}  // namespace
+
+void PeerConnection::start_srtp() {
+  if (!dtls_ || srtp_out_.ready()) return;
+  const dtls::SrtpKeys& k = dtls_->srtp_keys();
+  if (k.empty()) {
+    log("srtp: DTLS agreed on no SRTP profile: no media possible");
+    return;
+  }
+  const dtls::SrtpKeys::Direction& out = dtls_->srtp_outgoing();
+  const dtls::SrtpKeys::Direction& in = dtls_->srtp_incoming();
+  std::string why;
+  if (!srtp_out_.set_keys(k.profile, out.key.data(), out.key.size(), out.salt.data(), out.salt.size(), &why) ||
+      !srtp_in_.set_keys(k.profile, in.key.data(), in.key.size(), in.salt.data(), in.salt.size(), &why)) {
+    log("srtp: cannot use the keys: " + why);
+    stop_srtp();
+    return;
+  }
+  const bool client = dtls_->role() == dtls::Role::Client;
+  log(std::string("srtp: session keys made (RFC 3711 §4.3): we send with the ") + (client ? "client" : "server") +
+      " master key, receive with the " + (client ? "server" : "client") +
+      " one; 3 keys for RTP + 3 for RTCP per direction");
+}
+
+void PeerConnection::stop_srtp() {
+  srtp_out_.clear();
+  srtp_in_.clear();
+}
+
+void PeerConnection::receive_srtp(bool rtcp, const uint8_t* data, size_t len) {
+  if (!srtp_in_.ready()) {
+    // Possible: the peer finished the handshake (its last flight) and sent
+    // media before its Finished reached us, or after a failure.
+    srtp_stats_.before_keys++;
+    return;
+  }
+  srtp_rx_buf_.assign(data, data + len);  // unprotect works in place; the agent's buffer is not ours
+  srtp::PacketInfo info;
+  size_t n = len;
+  srtp::Status st = rtcp ? srtp_in_.unprotect_rtcp(srtp_rx_buf_.data(), n, &info)
+                         : srtp_in_.unprotect_rtp(srtp_rx_buf_.data(), n, &info);
+  if (st != srtp::Status::Ok) {
+    srtp_stats_.rejected++;
+    // The first refusal of each kind, then quiet: a flood must not flood the log.
+    uint16_t bit = uint16_t(1u << int(st));
+    if (!(srtp_rx_refusals_logged_ & bit)) {
+      srtp_rx_refusals_logged_ |= bit;
+      log(std::string(rtcp ? "srtcp" : "srtp") + ": dropped a " + std::to_string(len) + "-byte packet: " +
+          srtp::status_name(st) + " (only the first of this kind is logged)");
+    }
+    return;
+  }
+  if (rtcp) {
+    srtp_stats_.rtcp_in++;
+    if (srtp_stats_.rtcp_in <= 3) {
+      // Say exactly what happened: only bytes after the first 8 are encrypted,
+      // and E = 0 means the sender did not encrypt at all (RFC 3711 allows it).
+      const char* what = !info.encrypted ? "authenticated (E=0: sent unencrypted)"
+                         : n > 8         ? "authenticated and decrypted"
+                                         : "authenticated (nothing to decrypt: all 8 bytes are header)";
+      char head[160];
+      std::snprintf(head, sizeof head, "srtcp: packet %llu %s (%zu -> %zu bytes, index %llu): ",
+                    (unsigned long long)srtp_stats_.rtcp_in, what, len, n, (unsigned long long)info.index);
+      log(head + describe_rtcp(srtp_rx_buf_.data(), n) + (srtp_stats_.rtcp_in == 3 ? "; the rest quietly" : ""));
+    }
+    if (on_rtcp) on_rtcp(srtp_rx_buf_.data(), n);
+  } else {
+    srtp_stats_.rtp_in++;
+    if (!srtp_first_rtp_logged_) {
+      srtp_first_rtp_logged_ = true;
+      char head[128];
+      std::snprintf(head, sizeof head, "srtp: first RTP packet authenticated and decrypted: SSRC 0x%08x, index %llu, %zu -> %zu bytes",
+                    unsigned(info.ssrc), (unsigned long long)info.index, len, n);
+      log(head);
+    }
+    if (on_rtp) on_rtp(srtp_rx_buf_.data(), n);
+  }
+}
+
+bool PeerConnection::send_srtp(bool rtcp, const uint8_t* packet, size_t len) {
+  if (!srtp_out_.ready() || !agent_) return false;
+  srtp_tx_buf_.resize(len + srtp::kRtcpOverhead);  // room for either trailer
+  std::copy(packet, packet + len, srtp_tx_buf_.begin());
+  size_t n = len;
+  srtp::Status st = rtcp ? srtp_out_.protect_rtcp(srtp_tx_buf_.data(), n, srtp_tx_buf_.size())
+                         : srtp_out_.protect_rtp(srtp_tx_buf_.data(), n, srtp_tx_buf_.size());
+  if (st != srtp::Status::Ok) {
+    uint16_t bit = uint16_t(1u << int(st));
+    if (!(srtp_tx_refusals_logged_ & bit)) {
+      srtp_tx_refusals_logged_ |= bit;
+      log(std::string(rtcp ? "srtcp" : "srtp") + ": not sent: " + srtp::status_name(st));
+    }
+    return false;
+  }
+  if (agent_->send(srtp_tx_buf_.data(), n) != ice::SendResult::Ok) return false;
+  (rtcp ? srtp_stats_.rtcp_out : srtp_stats_.rtp_out)++;
+  return true;
+}
+
+bool PeerConnection::send_rtp(const uint8_t* packet, size_t len) { return send_srtp(false, packet, len); }
+bool PeerConnection::send_rtcp(const uint8_t* packet, size_t len) { return send_srtp(true, packet, len); }
 
 bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error) {
   if (!remote_ && !remote_offer_) return fail(error, "candidate before the remote description");

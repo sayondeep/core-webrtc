@@ -1,5 +1,6 @@
 // Step 20 — the DTLS handshake (RFC 6347), our client against our server.
 // Step 21 — the SRTP keys both ends make from it (RFC 5764 §4.2).
+// Step 22 — media through two connected PeerConnections: SRTP with those keys.
 //
 // The two transports talk through the event loop, the way two machines would:
 // a datagram sent now arrives a moment later, and the test may drop any of them.
@@ -588,4 +589,143 @@ TEST(pc_close_before_any_dtls_reports_closed) {
   CHECK(offer && c.camera->set_local_description(*offer));  // no answer yet: no DTLS transport
   c.camera->close();
   CHECK(c.camera->connection_state() == pc::ConnectionState::Closed);
+}
+
+// ---- Step 22: media through the connected call ---------------------------------------------------
+
+namespace {
+
+// Plain RTP: header (SSRC, SEQ) + a payload with a recognisable pattern.
+Bytes media_packet(uint16_t seq, uint32_t ssrc, size_t payload) {
+  Bytes p = {0x80, 96, uint8_t(seq >> 8), uint8_t(seq), 0, 0, 0, 0,
+             uint8_t(ssrc >> 24), uint8_t(ssrc >> 16), uint8_t(ssrc >> 8), uint8_t(ssrc)};
+  for (size_t i = 0; i < payload; i++) p.push_back(uint8_t(seq + i));
+  return p;
+}
+
+void media_flows_both_ways(Call& c) {
+  CHECK(c.camera->connection_state() == pc::ConnectionState::Connected);
+  CHECK(c.viewer->connection_state() == pc::ConnectionState::Connected);
+  CHECK(c.logged("camera srtp: session keys made"));
+  CHECK(c.logged("viewer srtp: session keys made"));
+
+  std::vector<Bytes> video, reports;
+  c.viewer->on_rtp = [&](const uint8_t* d, size_t n) { video.emplace_back(d, d + n); };
+  c.camera->on_rtcp = [&](const uint8_t* d, size_t n) { reports.emplace_back(d, d + n); };
+  // Camera -> viewer: 50 video packets. Viewer -> camera: 3 receiver reports.
+  // PACED, one every 2 ms, as a real sender does (Step 32): lwIP on the ESP32
+  // queues only 6 datagrams per UDP socket (CONFIG_LWIP_UDP_RECVMBOX_SIZE), so
+  // 50 sent before the loop runs once arrive as 6 there.
+  for (uint16_t i = 0; i < 50; i++) {
+    c.loop.add_timer(2 * i, [&c, i] {
+      Bytes p = media_packet(uint16_t(20000 + i), 0xc0ffee, 1100);
+      CHECK(c.camera->send_rtp(p.data(), p.size()));
+    });
+  }
+  const Bytes rr = {0x80, 201, 0, 1, 0, 0, 0, 1};
+  for (int i = 0; i < 3; i++) CHECK(c.viewer->send_rtcp(rr.data(), rr.size()));
+  c.loop.add_timer(400, [&] { c.loop.stop(); });
+  c.loop.run();
+
+  CHECK_EQ(video.size(), size_t(50));
+  for (size_t i = 0; i < video.size(); i++) CHECK(video[i] == media_packet(uint16_t(20000 + i), 0xc0ffee, 1100));
+  CHECK_EQ(reports.size(), size_t(3));
+  for (const Bytes& r : reports) CHECK(r == rr);
+  CHECK_EQ(int(c.camera->srtp_stats().rtp_out), 50);
+  CHECK_EQ(int(c.viewer->srtp_stats().rtp_in), 50);
+  CHECK_EQ(int(c.viewer->srtp_stats().rtcp_out), 3);
+  CHECK_EQ(int(c.camera->srtp_stats().rtcp_in), 3);
+  CHECK_EQ(int(c.camera->srtp_stats().rejected + c.viewer->srtp_stats().rejected), 0);
+  CHECK(c.logged("viewer srtp: first RTP packet authenticated and decrypted: SSRC 0x00c0ffee, index 20000, 1122 -> 1112 bytes"));
+  // An empty RR is all header: nothing after byte 8 to decrypt, and the log says so.
+  CHECK(c.logged("camera srtcp: packet 1 authenticated (nothing to decrypt: all 8 bytes are header) (22 -> 8 bytes, index 0): RR from 0x00000001 (0 reports)"));
+}
+
+}  // namespace
+
+TEST(pc_srtp_media_flows_when_the_camera_is_the_dtls_client) {
+  Call c;
+  c.negotiate(*c.viewer, *c.camera);
+  c.run();
+  CHECK(c.camera->dtls() && c.camera->dtls()->role() == Role::Client);
+  media_flows_both_ways(c);
+  CHECK(c.logged("camera srtp: session keys made (RFC 3711 §4.3): we send with the client master key"));
+}
+
+TEST(pc_srtp_media_flows_when_the_camera_is_the_dtls_server) {
+  Call c;
+  c.negotiate(*c.camera, *c.viewer);
+  c.run();
+  CHECK(c.camera->dtls() && c.camera->dtls()->role() == Role::Server);
+  media_flows_both_ways(c);
+  CHECK(c.logged("camera srtp: session keys made (RFC 3711 §4.3): we send with the server master key"));
+}
+
+TEST(pc_srtp_nothing_is_sent_before_dtls_or_after_close) {
+  // The refusals must come from the missing KEYS: so ICE must be there each time.
+  Call c;
+  const Bytes p = media_packet(1, 7, 100);
+  c.negotiate(*c.viewer, *c.camera);
+  CHECK(c.camera->ice_agent() != nullptr);         // ICE exists ...
+  CHECK(!c.camera->send_rtp(p.data(), p.size()));  // ... but DTLS has not run: no keys
+  c.run();
+  CHECK(c.camera->send_rtp(p.data(), p.size()));
+  // The camera hangs up: its close_notify closes the viewer's DTLS while the
+  // viewer's ICE stays up. The viewer's keys must be gone with the DTLS session.
+  c.camera->close();
+  c.loop.add_timer(200, [&] { c.loop.stop(); });
+  c.loop.run();
+  CHECK(c.viewer->dtls() && c.viewer->dtls()->state() == dtls::State::Closed);
+  CHECK(c.viewer->ice_agent() != nullptr);
+  CHECK(!c.viewer->send_rtp(p.data(), p.size()));
+  CHECK(!c.viewer->send_rtcp(p.data(), p.size()));
+}
+
+TEST(pc_srtp_the_camera_never_sends_one_seq_twice) {
+  // Our sender refuses any SEQ it has used (srtp/replay.h: with a different
+  // payload it would reuse a keystream; it cannot tell an identical resend
+  // apart). The PeerConnection reports the refusal. (The viewer's replay
+  // window, for copies an attacker sends, is tested in test_srtp.cpp.)
+  Call c;
+  c.negotiate(*c.viewer, *c.camera);
+  c.run();
+  int got = 0;
+  c.viewer->on_rtp = [&](const uint8_t*, size_t) { got++; };
+  const Bytes p = media_packet(500, 9, 200);
+  CHECK(c.camera->send_rtp(p.data(), p.size()));
+  CHECK(!c.camera->send_rtp(p.data(), p.size()));  // the sender refuses the same SEQ
+  c.loop.add_timer(200, [&] { c.loop.stop(); });
+  c.loop.run();
+  CHECK_EQ(got, 1);
+  CHECK(c.logged("camera srtp: not sent: replayed"));
+}
+
+TEST(pc_srtp_answering_from_inside_the_receive_callback) {
+  // Steps 31-33 answer a report at once (a NACK, a PLI): send_rtcp from inside
+  // on_rtcp, while the received packet is still being read.
+  Call c;
+  c.negotiate(*c.viewer, *c.camera);
+  c.run();
+  const Bytes rr = {0x80, 201, 0, 1, 0, 0, 0, 1};
+  const Bytes pli = {0x81, 206, 0, 2, 0, 0, 0, 2, 0, 0, 0, 3};  // PLI from SSRC 2 about SSRC 3
+  std::vector<Bytes> at_camera, at_viewer;
+  c.camera->on_rtcp = [&](const uint8_t* d, size_t n) {
+    Bytes before(d, d + n);
+    // A big answer, so the send buffer would have to grow.
+    Bytes answer = pli;
+    answer.resize(1200, 0);
+    answer[2] = uint8_t((1200 / 4 - 1) >> 8), answer[3] = uint8_t(1200 / 4 - 1);
+    CHECK(c.camera->send_rtcp(answer.data(), answer.size()));
+    CHECK(Bytes(d, d + n) == before);  // the received packet is untouched by the send
+    at_camera.push_back(before);
+  };
+  c.viewer->on_rtcp = [&](const uint8_t* d, size_t n) { at_viewer.emplace_back(d, d + n); };
+  CHECK(c.viewer->send_rtcp(rr.data(), rr.size()));
+  c.loop.add_timer(300, [&] { c.loop.stop(); });
+  c.loop.run();
+  CHECK_EQ(at_camera.size(), size_t(1));
+  if (!at_camera.empty()) CHECK(at_camera[0] == rr);
+  CHECK_EQ(at_viewer.size(), size_t(1));
+  if (!at_viewer.empty()) CHECK_EQ(at_viewer[0].size(), size_t(1200));
+  CHECK(c.logged("viewer srtcp: packet 1 authenticated and decrypted (1214 -> 1200 bytes, index 0): PLI from 0x00000002"));
 }
