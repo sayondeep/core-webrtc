@@ -9,7 +9,7 @@
 //   message = version(1) type(1) fields...
 //
 //   version  = 1. A receiver that sees another number drops the message.
-//   type     = pc::MessageType (the numbers in pc/parts.h)
+//   type     = pc::MessageType (the numbers in pc/messages.h)
 //   fields, by type:
 //     Offer, Answer     sdp: str32
 //     Candidate         candidate: str16, sdp_mid: str16, sdp_mline_index: u16,

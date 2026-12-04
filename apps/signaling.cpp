@@ -6,7 +6,9 @@
 //   browser:     http://localhost:8080/call.html?role=viewer
 //
 // This program serves the page and holds the WebSocket to the viewer. It has
-// NO WebRTC in it: no SDP parser is called, no UDP socket is opened. Every
+// NO WebRTC in it: no SDP parser is called, no UDP socket is opened — and the
+// build holds it to that: this program links wr_signaling (web + link protocol),
+// not the stack (wr). No DTLS, ICE, SRTP or Mbed TLS ends up in the binary. Every
 // message from the viewer is passed, as bytes, over a TCP link to the
 // streamer program, and back:
 //

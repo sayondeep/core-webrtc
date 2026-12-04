@@ -30,34 +30,11 @@
 #include <string>
 #include <vector>
 
-#include "pc/peer_connection.h"
+#include "pc/messages.h"
 
 namespace wr::pc {
 
-// The numbers are part of the wire format (pc/wire.h): never renumber, only add.
-enum class MessageType : uint8_t {
-  Offer = 1,            // sdp
-  Answer = 2,           // sdp
-  Candidate = 3,        // candidate
-  EndOfCandidates = 4,  // the sender has no more candidates
-  RequestOffer = 5,     // viewer -> camera: "please send me an offer" (Matter: SolicitOffer)
-  Bye = 6,              // the session is over (also: the viewer disappeared)
-  // Step 17b — only between the two parts, never to the viewer:
-  IceServers = 7,       // signaling -> streamer: ICE servers + policy for the sessions that follow
-  Ready = 8,            // streamer -> signaling: "I am up, send me sessions"
-};
-
-const char* type_name(MessageType t);
-
-struct Message {
-  MessageType type = MessageType::Bye;
-  std::string sdp;         // Offer, Answer
-  IceCandidate candidate;  // Candidate
-  // IceServers (in a product they come from the cloud service or the Matter
-  // command, i.e. through signaling — the streamer cannot know them itself)
-  std::vector<ice::StunServer> stun_servers;
-  ice::TransportPolicy policy = ice::TransportPolicy::All;
-};
+// MessageType, Message: pc/messages.h.
 
 // The signaling part, as the streaming part sees it.
 class Signaling {

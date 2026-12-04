@@ -1077,3 +1077,16 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
   - the review found three tests weaker than their names (one passed because ICE did not exist yet, not because of the keys) and wrong claims about libsrtp and WebRTC retransmission; all fixed, and each strengthened test was shown to fail when the code it guards is removed.
 - **Speed**: Mac 13 700 packets/s protected + unprotected (1212 bytes). P4: 940/s; per 1200-byte packet AES-CM 226 µs (hardware, but 256-byte chunks per call) and HMAC-SHA1 238 µs (our SHA-1). Protect alone ≈ 0.5 ms → 4 Mbit/s (~400 packets/s) costs ~20 % of a core. Targets for Step 37: the P4's SHA hardware, one AES call per packet.
 - 272 tests (Mac with `-Werror` and ASan + UBSan; P4); the recorder-only build passes its 88; P4 + C5 with Chrome: DTLS 268 ms (client) / 217 ms (server), SRTCP authenticated, nothing dropped.
+
+### Split — the link protocol builds without the stack
+- **Where the project can be cut**, from the `#include` graph (each folder uses only the layers under it):
+  - standalone today, pure functions on bytes: `srtp` (needs bytes, AES, SHA-1), `sdp`, the `stun` message codec, the CMAF recorder;
+  - standalone with our event loop as runtime: `dtls` (socket-agnostic: bytes in, bytes out, four SRTP values), `ice` (owns its sockets), `http` + `ws`;
+  - the integrator, not meant to stand alone: `pc` (PeerConnection).
+- **The one join that was wrong**: the link protocol, which a signaling chip or another vendor's camera must be able to speak alone, pulled in the whole stack. `pc/wire.h → pc/parts.h → pc/peer_connection.h → dtls, ice, sdp, srtp, Mbed TLS`, only to get a few plain structs. And `type_name(MessageType)` lived in the streamer's source file, so any program that logged a message name linked the PeerConnection.
+- **The cut**: `pc/messages.h` (SdpType, SessionDescription, IceCandidate, MessageType, Message) and `ice/servers.h` (StunServer, TransportPolicy) hold plain data and include nothing from the stack; `type_name` moved to `pc/messages.cpp`. Same type names as before, so no code that uses them changed; behaviour and the bytes on the link are the same.
+- **Two libraries**, defined before `wr` so they cannot link it by accident (the recorder's pattern): `wr_link` (messages, wire format, bridges, links → `wr_base`) and `wr_signaling` (HTTP, WebSocket, the WebSocket signaling part → `wr_link`). `wr` links both. The `signaling` program links `wr_signaling` only: if its side uses the stack again, the link fails.
+- **Measured**: `build/signaling` went from 3 550 984 to 847 368 bytes (−76 %); its symbol table has no PeerConnection, DTLS, ICE, SRTP, SDP, STUN or Mbed TLS symbol. One small function in the wrong file had cost 2.7 MB.
+- Lesson: a header that only *declares* plain data can still chain a program to everything its neighbours include, and one function defined in the wrong `.cpp` chains it at link time. "Standalone" has to be checked by a program that links only the part.
+- On the ESP32 it is still one component (`wr`); splitting it the same way belongs to the step that builds the signaling chip's app (B7).
+- Verified: 272 tests (Mac with `-Werror` and ASan + UBSan; P4); recorder-only 88; split mode on the Mac with Chrome in both offer directions; Chrome → P4 peer.

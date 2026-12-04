@@ -40,27 +40,14 @@
 #include "dtls/certificate.h"
 #include "dtls/transport.h"
 #include "ice/agent.h"
+#include "pc/messages.h"
 #include "sdp/negotiate.h"
 #include "sdp/sdp.h"
 #include "srtp/srtp.h"
 
 namespace wr::pc {
 
-enum class SdpType { Offer, Answer };
-
-// RTCSessionDescription
-struct SessionDescription {
-  SdpType type = SdpType::Offer;
-  std::string sdp;
-};
-
-// RTCIceCandidateInit — what a browser's candidate.toJSON() holds.
-struct IceCandidate {
-  std::string candidate;  // "candidate:1 1 udp 2130706431 192.168.0.105 50000 typ host"
-  std::string sdp_mid;    // which media section (with BUNDLE: the first)
-  int sdp_mline_index = 0;
-  std::string username_fragment;  // the ICE session it belongs to
-};
+// SdpType, SessionDescription, IceCandidate: pc/messages.h (the link protocol carries them too).
 
 enum class SignalingState { Stable, HaveLocalOffer, HaveRemoteOffer, Closed };
 const char* state_name(SignalingState s);

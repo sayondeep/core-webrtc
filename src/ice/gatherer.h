@@ -43,19 +43,12 @@
 #include "core/loop.h"
 #include "core/socket.h"
 #include "ice/candidate.h"
+#include "ice/servers.h"
 #include "stun/message.h"
 
 namespace wr::ice {
 
-struct StunServer {
-  std::string host;  // "stun.l.google.com"
-  uint16_t port = 3478;
-};
-
-// RTCIceTransportPolicy: "all" (every candidate type) or "relay" (only TURN
-// relays: hides the device's addresses from the viewer). Matter passes it per
-// session along with the ICE servers.
-enum class TransportPolicy { All, Relay };
+// StunServer and TransportPolicy: ice/servers.h (plain data, also carried by the link protocol).
 
 struct GatherConfig {
   std::vector<StunServer> stun_servers;
