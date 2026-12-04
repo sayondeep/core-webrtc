@@ -102,6 +102,8 @@ add_library(wr STATIC
   src/ice/demux.cpp
   # Step 19 — the DTLS certificate and its fingerprint
   src/dtls/certificate.cpp
+  # Step 20 — the DTLS handshake
+  src/dtls/transport.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/).
 target_link_libraries(wr PUBLIC wr_base)
@@ -123,6 +125,7 @@ add_executable(tests
   tests/test_split.cpp
   tests/test_demux.cpp
   tests/test_dtls_cert.cpp
+  tests/test_dtls.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
