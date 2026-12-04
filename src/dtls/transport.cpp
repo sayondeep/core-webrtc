@@ -41,7 +41,7 @@ static const int kCipherSuites[] = {MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA
 // P4). P-256 must stay in the list: it is also the curve of both certificates.
 static const uint16_t kGroups[] = {MBEDTLS_SSL_IANA_TLS_GROUP_X25519, MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, 0};
 
-// use_srtp (RFC 5764): agreed now, used in Step 21. Without this extension
+// use_srtp (RFC 5764): agreed here, keys exported in export_keys(). Without this extension
 // Chrome still reports "connected", but installs no SRTP keys and sends no
 // media. AES128_CM_HMAC_SHA1_80 is the profile every WebRTC stack must have.
 static const mbedtls_ssl_srtp_profile kSrtpProfiles[] = {MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
@@ -59,6 +59,19 @@ struct Transport::Impl {
   mbedtls_ssl_cookie_ctx cookie;
   std::string setup_error;
 
+  // Handed to us by the key export callback during the handshake, used once
+  // it has finished (export_keys), then wiped.
+  uint8_t master[48] = {};
+  uint8_t client_random[32] = {}, server_random[32] = {};
+  bool have_master = false;
+  bool master_prf_sha256 = false;  // made with the SHA-256 PRF (our suite's)
+
+  void wipe_master() {
+    volatile uint8_t* v = master;
+    for (size_t i = 0; i < sizeof master; i++) v[i] = 0;
+    have_master = false;
+  }
+
   Impl() {
     mbedtls_ssl_config_init(&conf);
     mbedtls_ssl_init(&ssl);
@@ -67,6 +80,7 @@ struct Transport::Impl {
     mbedtls_ssl_cookie_init(&cookie);
   }
   ~Impl() {
+    wipe_master();
     mbedtls_ssl_free(&ssl);  // before the config it points to
     mbedtls_ssl_config_free(&conf);
     mbedtls_ssl_cookie_free(&cookie);
@@ -117,6 +131,13 @@ static void set_timer_cb(void* ctx, uint32_t int_ms, uint32_t fin_ms) {
 static int get_timer_cb(void* ctx) { return static_cast<Transport*>(ctx)->on_get_timer_for_mbedtls(); }
 static int verify_cb(void* ctx, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
   return static_cast<Transport*>(ctx)->on_verify_for_mbedtls(crt->raw.p, crt->raw.len, depth, flags);
+}
+
+static void export_keys_cb(void* ctx, mbedtls_ssl_key_export_type type, const unsigned char* secret, size_t len,
+                           const unsigned char client_random[32], const unsigned char server_random[32],
+                           mbedtls_tls_prf_types prf) {
+  static_cast<Transport*>(ctx)->on_export_keys_for_mbedtls(int(type), secret, len, client_random, server_random,
+                                                           int(prf));
 }
 
 // ---------------------------------------------------------------------------
@@ -184,10 +205,20 @@ void Transport::setup() {
   mbedtls_ssl_set_timer_cb(&m.ssl, this, set_timer_cb, get_timer_cb);
   mbedtls_ssl_set_mtu(&m.ssl, config_.mtu);
   mbedtls_ssl_set_verify(&m.ssl, verify_cb, this);
+  // The master secret and the two randoms, for the SRTP keys (RFC 5764 §4.2).
+  // Mbed TLS also has mbedtls_ssl_export_keying_material(), but in 4.1 it
+  // reads the randoms through ssl->transform, the record keys in use. On the
+  // side that sent the last flight that pointer is still empty right after
+  // the handshake (DTLS keeps the new keys aside while the flight may have to
+  // be sent again, and switches only when the next record arrives), so the
+  // call crashes there. The export callback hands over exactly the three
+  // inputs of the PRF; the PRF itself is ours (dtls/prf.h).
+  mbedtls_ssl_set_export_keys_cb(&m.ssl, export_keys_cb, this);
 }
 
 Transport::~Transport() {
   *alive_ = false;
+  srtp_keys_.wipe();
   if (timer_) loop_.cancel_timer(timer_);
 }
 
@@ -372,6 +403,11 @@ void Transport::handshake_done() {
     mbedtls_ssl_send_alert_message(ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_HANDSHAKE_FAILURE);
     return fail("the handshake finished without an agreed SRTP profile (use_srtp, RFC 5764): no keys for media");
   }
+  if (result_.srtp_profile != MBEDTLS_TLS_SRTP_UNSET && !export_keys()) {
+    mbedtls_ssl_send_alert_message(ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL, MBEDTLS_SSL_ALERT_MSG_INTERNAL_ERROR);
+    return fail(error_);
+  }
+  impl_->wipe_master();  // the SRTP keys are all we need from it
 
   char profile[16];
   std::snprintf(profile, sizeof profile, "0x%04x", result_.srtp_profile);
@@ -382,9 +418,55 @@ void Transport::handshake_done() {
   set_state(State::Connected);
 }
 
+// RFC 5764 §4.2: the SRTP keys come from the same master secret as DTLS's own
+// keys, with their own label, so the two sets have nothing in common.
+bool Transport::export_keys() {
+  Impl& m = *impl_;
+  if (!m.have_master) {
+    error_ = "no master secret was handed over: cannot make the SRTP keys";
+    return false;
+  }
+  if (!m.master_prf_sha256) {
+    error_ = "the handshake used a PRF other than SHA-256: cannot make the SRTP keys";
+    return false;
+  }
+  std::string why;
+  if (!export_srtp_keys(result_.srtp_profile, m.master, sizeof m.master, m.client_random, m.server_random, srtp_keys_,
+                        &why)) {
+    error_ = "SRTP key export: " + why;
+    return false;
+  }
+  const SrtpProfile* p = find_srtp_profile(result_.srtp_profile);
+  result_.srtp_keys_check = srtp_keys_.check_value();
+  log("dtls: SRTP keys made: PRF(master secret, \"EXTRACTOR-dtls_srtp\", client_random + server_random) = " +
+      std::to_string(2 * (p->key_len + p->salt_len)) + " bytes = 2 x " + std::to_string(p->key_len) + " key + 2 x " +
+      std::to_string(p->salt_len) + " salt; we send with the " + role_name(config_.role) +
+      " half; check value " + result_.srtp_keys_check);
+  return true;
+}
+
+// Mbed TLS calls this in the middle of the handshake, as soon as it has made
+// the master secret (after ClientKeyExchange, before Finished). The handshake
+// may still fail after this, so we only keep the inputs here.
+void Transport::on_export_keys_for_mbedtls(int type, const uint8_t* secret, size_t len, const uint8_t* client_random,
+                                           const uint8_t* server_random, int prf_type) {
+  if (type != MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET || len != sizeof impl_->master) return;
+  Impl& m = *impl_;
+  std::memcpy(m.master, secret, len);
+  std::memcpy(m.client_random, client_random, 32);
+  std::memcpy(m.server_random, server_random, 32);
+  m.have_master = true;
+  m.master_prf_sha256 = prf_type == MBEDTLS_SSL_TLS_PRF_SHA256;
+  log("dtls: master secret made (48 bytes, from the ECDHE result): kept until the Finished messages are checked");
+}
+
+bool Transport::holds_master_secret() const { return impl_->have_master; }
+
 void Transport::fail(const std::string& why) {
   if (state_ == State::Failed || state_ == State::Closed) return;
   error_ = why;
+  impl_->wipe_master();
+  srtp_keys_.wipe();
   if (timer_) loop_.cancel_timer(timer_);
   timer_ = 0;
   timer_set_ = false;
@@ -500,6 +582,9 @@ static const char* handshake_name(uint8_t t) {
     case 1: return "ClientHello";
     case 2: return "ServerHello";
     case 3: return "HelloVerifyRequest";
+    // A server that offers session resumption (RFC 5077) sends it before its
+    // Finished. OpenSSL does; Chrome and we do not (every call is a full handshake).
+    case 4: return "NewSessionTicket";
     case 11: return "Certificate";
     case 12: return "ServerKeyExchange";
     case 13: return "CertificateRequest";

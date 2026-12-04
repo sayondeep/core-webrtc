@@ -345,7 +345,7 @@ Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) 
 | **18** ✅ | Demux STUN / DTLS / RTP / RTCP on one port | RFC 7983 §7 | Packets routed correctly |
 | **19** ✅ | Self-signed **ECDSA P-256** cert + SHA-256 fingerprint (mbedTLS) | RFC 8122 §5 | Fingerprint matches cert |
 | **20** ✅ | DTLS client **and** server over your socket: flights, retransmission, cookie, fingerprint check | RFC 6347, RFC 8842 | 🎉 **DTLS connected** |
-| **21** | DTLS-SRTP: `use_srtp`, key export | RFC 5764 §4 | Keys match on both sides |
+| **21** ✅ | DTLS-SRTP: `use_srtp`, key export | RFC 5764 §4 | Keys match on both sides |
 | **22** | **SRTP/SRTCP by hand**: KDF, AES-128-CM, HMAC-SHA1-80, ROC, replay protection | RFC 3711 §3–4, App. B | RFC test vectors pass |
 
 ## A6 — Video encoding, learned by doing  *(what the camera's encoder actually does)*
@@ -1035,3 +1035,26 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **Found on the way**: the agent set the consent deadline *after* telling the PeerConnection a pair was selected, so the first ClientHello was refused (`NoConsent`); a junk record before the ClientHello killed the server (now only ClientHellos pass until it answers); Mbed TLS needs the key policy "ECDSA with any hash" for its deterministic ECDSA.
 - Seen with Chrome: `connectionState = connected` in both directions. Mac: 7 ms as client, 11 ms as server. P4 + C5: 271 ms as client, 221 ms as server (ECDSA signing and X25519 in software). About 21 kB RAM per DTLS session.
 - 231 tests (Mac with `-Werror` and ASan + UBSan; P4 + C5): handshake, wrong fingerprint, lost flights, timeout, junk, close_notify, PeerConnection in both roles.
+
+### Step 21 — SRTP keys from the handshake
+- **What DTLS hands to SRTP**: four values, two per direction. `PRF(master secret, "EXTRACTOR-dtls_srtp", client_random + server_random)` gives 60 bytes, split as **client key 16 | server key 16 | client salt 14 | server salt 14** (RFC 5764 §4.2). The end in the DTLS **client** role sends with the client pair, the server sends with the server pair, and each decrypts with the other's pair. Which end sent the SDP offer does not matter. These are SRTP *master* key and salt: Step 22 derives the session keys from them.
+- **The TLS 1.2 PRF by hand** (`dtls/prf.h`, RFC 5246 §5): P_SHA256 is a chain of HMAC-SHA256, `A(0) = label + seed`, `A(i) = HMAC(secret, A(i-1))`, piece i = `HMAC(secret, A(i) + label + seed)`, then all pieces joined and cut. The secret is only the HMAC key, so the output can be any length: that is how 48 bytes become 60. One function makes every secret of TLS 1.2. Only the label and seed change: "extended master secret" (pre-master → 48-byte master), "key expansion" (record keys), "client/server finished" (12 bytes), "EXTRACTOR-dtls_srtp" (60 bytes for SRTP).
+- **Worked example** (test `srtp_export_known_values`, values from Python's hmac): master = `00 01 … 2f`, client_random = 32 × `c1`, server_random = 32 × `5e`; label + seed = 19 + 64 = 83 bytes.
+  - A(1) = `229b265f3c884b7c994ffa7dc6b7ae041ae262dca5b0db7176994d5d319676aa`
+  - piece 1 = HMAC(master, A(1) + label + seed) = `38abefce71aad5286cd827071122583f` `909b6d96f761d9ec4d2b8e49f9595fa8` → **client key, server key**
+  - A(2) = `71575418eebda8f6ea9b82e7e1b967602274ac0e02135e44b9924d0a7d9faa33`
+  - piece 2 = `965d93ee1ae7bf623b8d7414f6d6` `5766a612353da936d8065dfbb54d` `a30d26b8` → **client salt, server salt**, last 4 bytes dropped
+  - One changed bit in the master secret gives a client key of `1ac70ac5…`: nothing in common.
+- **Trap: the order of the randoms.** "key expansion" uses server_random + client_random, but the exporter uses client_random + server_random. With the wrong order both ends still get keys that look fine, and nothing decrypts.
+- **Where the keys come from** (`dtls/srtp_keys.h`, `dtls/transport.cpp`): Mbed TLS's export-keys callback gives the 48-byte master secret and both randoms. On the client it fires right after ClientKeyExchange, *before* the Finished messages are checked. So the transport keeps the master secret, makes the SRTP keys only once the handshake has finished (fingerprint and Finished both checked), then wipes the master secret. A failed handshake leaves no keys and no master secret. Keys are wiped when the transport fails or is destroyed. The log shows both moments, and every connection prints a 4-byte check value so the two ends can be compared without printing keys.
+- **Not used: `mbedtls_ssl_export_keying_material`.** Right after a DTLS handshake, on the side that sent the last flight, it reads `ssl->transform` while that pointer is still empty, and crashes. Reading the library's source found it. HMAC-SHA256 (`crypto/hmac.h`) is ours, built on our SHA-256, and wipes its key copies.
+- **Checked against implementations that share no code with ours:**
+  1. a published P_SHA256 test vector (100 bytes);
+  2. Mbed TLS's own PRF, 180 combinations of secret length, output length and label;
+  3. Python's hmac module (the example above);
+  4. **OpenSSL 3.5** as the other end, in both roles (`./build/dtls_keys`, with `-use_srtp SRTP_AES128_CM_SHA1_80 -keymatexport EXTRACTOR-dtls_srtp -keymatexportlen 60`): its "Keying material" line is our "all 60 bytes" line;
+  5. **Chrome**: its first SRTCP packets (a 22-byte receiver report = 8 bytes + E flag and index 4 + tag 10) carry HMAC-SHA1 tags. With our keys, put through the SRTCP key derivation (RFC 3711 §4.3, labels 3–5), all 6 tags matched, in both roles. A wrong key gives a mismatch. This used a piece of Step 22 early, as a probe outside the stack.
+- OpenSSL as server also sends a NewSessionTicket (handshake type 4); Chrome does not. `describe_datagram` names it now.
+- **Review lessons**: two tests passed for the wrong reason. The "failed handshake" test failed before any master secret existed, so it proved nothing about the wipe; now the server rejects the client after the client has made the master secret. The "lost flights" test dropped a repeated ClientHello, not the Finished flight, because it counted packets; now it picks them by content. Proof: removing the wipe from the failure path makes the test fail. Two key copies were also left in memory (the check value's growing buffer, a long HMAC key's hash); both are wiped now.
+- P4 + C5 with Chrome, both roles: connected, keys made, handshake 269 ms as client and 241 ms as server.
+- 246 tests (Mac with `-Werror` and ASan + UBSan; P4); the recorder-only build passes its 88.

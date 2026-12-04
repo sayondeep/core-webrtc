@@ -1,4 +1,5 @@
 // Step 20 — the DTLS handshake (RFC 6347), our client against our server.
+// Step 21 — the SRTP keys both ends make from it (RFC 5764 §4.2).
 //
 // The two transports talk through the event loop, the way two machines would:
 // a datagram sent now arrives a moment later, and the test may drop any of them.
@@ -308,6 +309,9 @@ TEST(dtls_describe_datagram_names_each_record) {
   Bytes two = from_hex("14fefd0000000000000003000101" "16fefd000100000000000000040a0b0c0d");
   CHECK_EQ(dtls::describe_datagram(two.data(), two.size()),
            std::string("ChangeCipherSpec + [encrypted handshake, epoch 1]"));
+  // OpenSSL's NewSessionTicket (type 4), seen in the Step 21 check against OpenSSL
+  Bytes ticket = from_hex("16fefd0000000000000005" "0010" "04000004" "0005" "000000" "000004" "00000000");
+  CHECK_EQ(dtls::describe_datagram(ticket.data(), ticket.size()), std::string("NewSessionTicket"));
   Bytes alert = from_hex("15fefd00000000000000000002022a");
   CHECK_EQ(dtls::describe_datagram(alert.data(), alert.size()), std::string("fatal alert bad_certificate"));
   Bytes junk = from_hex("16fe");
@@ -315,6 +319,122 @@ TEST(dtls_describe_datagram_names_each_record) {
 }
 
 // ---- through PeerConnection: roles from a=setup, fingerprints from the SDP ---------------------
+
+// ---- Step 21: the SRTP keys out of the handshake ----------------------------------------
+
+// What both ends of one handshake must agree on: the same four values, and
+// each end's "send" half is the other's "receive" half.
+static void check_same_srtp_keys(const Transport& client, const Transport& server) {
+  const dtls::SrtpKeys& c = client.srtp_keys();
+  const dtls::SrtpKeys& s = server.srtp_keys();
+  CHECK(!c.empty() && !s.empty());
+  CHECK_EQ(int(c.profile), 1);
+  CHECK_EQ(c.client.key.size(), size_t(16));
+  CHECK_EQ(c.client.salt.size(), size_t(14));
+  CHECK(c.client.key == s.client.key);
+  CHECK(c.server.key == s.server.key);
+  CHECK(c.client.salt == s.client.salt);
+  CHECK(c.server.salt == s.server.salt);
+  CHECK(client.srtp_outgoing().key == server.srtp_incoming().key);
+  CHECK(client.srtp_outgoing().salt == server.srtp_incoming().salt);
+  CHECK(server.srtp_outgoing().key == client.srtp_incoming().key);
+  CHECK(client.srtp_outgoing().key != client.srtp_incoming().key);  // one key per direction
+  CHECK(c.client.key != Bytes(16, 0));
+  CHECK_EQ(client.result().srtp_keys_check, server.result().srtp_keys_check);
+  CHECK_EQ(client.result().srtp_keys_check, c.check_value());
+}
+
+TEST(dtls_both_ends_make_the_same_srtp_keys) {
+  TwoEnds t;
+  t.make(t.config(Role::Client), t.config(Role::Server));
+  t.run();
+  CHECK(t.client->state() == State::Connected && t.server->state() == State::Connected);
+  check_same_srtp_keys(*t.client, *t.server);
+  // Used once, then wiped: only the 60 bytes stay.
+  CHECK(t.logged("C dtls: master secret made") && t.logged("S dtls: master secret made"));
+  CHECK(!t.client->holds_master_secret() && !t.server->holds_master_secret());
+  CHECK(t.logged("C dtls: SRTP keys made: PRF(master secret, \"EXTRACTOR-dtls_srtp\", client_random + server_random) = "
+                 "60 bytes = 2 x 16 key + 2 x 14 salt; we send with the client half; check value " +
+                 t.client->result().srtp_keys_check));
+  CHECK(t.logged("S dtls: SRTP keys made"));
+}
+
+TEST(dtls_srtp_keys_match_also_without_cookies_and_after_lost_flights) {
+  // Without a cookie round the server never resets its context; with lost
+  // flights both ends send again. Neither may change which secret is exported.
+  TwoEnds t;
+  Transport::Config sc = t.config(Role::Server);
+  sc.cookies = false;
+  t.make(t.config(Role::Client), sc);
+  t.run();
+  check_same_srtp_keys(*t.client, *t.server);
+
+  // Lose the server's big flight (flight 4) once, and the client's flight 5
+  // (Certificate ... Finished) once. Picked by content, not by number: which
+  // copies are sent depends on the timers. The handshake type of a datagram's
+  // first record is at byte 13 (13-byte record header, then the handshake header).
+  TwoEnds u;
+  bool lost_server_flight = false, lost_client_flight = false;
+  u.drop_from_server = [&](int n) {
+    const Bytes& d = u.from_server[size_t(n)];
+    if (lost_server_flight || d.size() < 14 || d[0] != 22 || d[13] != 2) return false;  // 2 = ServerHello
+    return lost_server_flight = true;
+  };
+  u.drop_from_client = [&](int n) {
+    const Bytes& d = u.from_client[size_t(n)];
+    if (lost_client_flight || d.size() < 14 || d[0] != 22 || d[13] != 11) return false;  // 11 = Certificate
+    return lost_client_flight = true;
+  };
+  u.make(u.config(Role::Client), u.config(Role::Server));
+  u.run(3000);
+  CHECK(lost_server_flight && lost_client_flight);
+  CHECK(u.client->stats().timeouts >= 1 && u.server->stats().timeouts >= 1);  // both had to send again
+  CHECK(u.client->state() == State::Connected && u.server->state() == State::Connected);
+  check_same_srtp_keys(*u.client, *u.server);
+}
+
+TEST(dtls_every_handshake_makes_new_srtp_keys) {
+  // Same two certificates, two handshakes: fresh randoms and fresh ECDHE
+  // shares each time, so nothing carries over from one call to the next.
+  TwoEnds t, u;
+  u.client_cert = t.client_cert;
+  u.server_cert = t.server_cert;
+  t.make(t.config(Role::Client), t.config(Role::Server));
+  u.make(u.config(Role::Client), u.config(Role::Server));
+  t.run();
+  u.run();
+  check_same_srtp_keys(*t.client, *t.server);
+  check_same_srtp_keys(*u.client, *u.server);
+  CHECK(t.client->srtp_keys().client.key != u.client->srtp_keys().client.key);
+  CHECK(t.client->result().srtp_keys_check != u.client->result().srtp_keys_check);
+}
+
+TEST(dtls_no_srtp_keys_without_a_finished_handshake) {
+  // A failed handshake leaves no keys and no master secret. The server does
+  // not accept the client's certificate: by then the client has sent flight 5
+  // and has made the master secret; the server's access_denied ends it.
+  TwoEnds t;
+  Transport::Config sc = t.config(Role::Server);
+  sc.remote_fingerprint[0] ^= 1;
+  t.make(t.config(Role::Client), sc);
+  t.run();
+  CHECK(t.client->state() == State::Failed && t.server->state() == State::Failed);
+  CHECK(t.logged("C dtls: master secret made"));  // the client had it ...
+  CHECK(!t.client->holds_master_secret());        // ... and the failure wiped it
+  CHECK(!t.server->holds_master_secret());
+  CHECK(t.client->srtp_keys().empty() && t.server->srtp_keys().empty());
+  CHECK_EQ(t.client->result().srtp_keys_check, std::string(""));
+
+  // No SRTP profile agreed (allowed here): connected, but no keys.
+  TwoEnds u;
+  Transport::Config cc2 = u.config(Role::Client), sc2 = u.config(Role::Server);
+  cc2.offer_srtp = false;
+  cc2.require_srtp = sc2.require_srtp = false;
+  u.make(cc2, sc2);
+  u.run();
+  CHECK(u.server->state() == State::Connected);
+  CHECK(u.client->srtp_keys().empty() && u.server->srtp_keys().empty());
+}
 
 namespace {
 
@@ -384,6 +504,11 @@ TEST(pc_dtls_viewer_offers_camera_answers_active_and_is_the_client) {
   CHECK(c.camera->dtls() && c.camera->dtls()->role() == Role::Client);  // our answer said a=setup:active
   CHECK(c.viewer->dtls() && c.viewer->dtls()->role() == Role::Server);
   if (c.camera->dtls()) CHECK_EQ(int(c.camera->dtls()->result().srtp_profile), 1);
+  // Step 21: the camera (DTLS client) sends with the client half; the viewer decrypts with it.
+  if (c.camera->dtls() && c.viewer->dtls()) {
+    check_same_srtp_keys(*c.camera->dtls(), *c.viewer->dtls());
+    CHECK(c.camera->dtls()->srtp_outgoing().key == c.viewer->dtls()->srtp_keys().client.key);
+  }
 }
 
 TEST(pc_dtls_camera_offers_viewer_answers_active_camera_is_the_server) {
@@ -395,6 +520,11 @@ TEST(pc_dtls_camera_offers_viewer_answers_active_camera_is_the_server) {
   CHECK(c.camera->dtls() && c.camera->dtls()->role() == Role::Server);
   CHECK(c.viewer->dtls() && c.viewer->dtls()->role() == Role::Client);
   if (c.camera->dtls()) CHECK_EQ(c.camera->dtls()->stats().hello_verify_requests, 1);
+  // Step 21: now the camera is the DTLS server and sends with the server half.
+  if (c.camera->dtls() && c.viewer->dtls()) {
+    check_same_srtp_keys(*c.viewer->dtls(), *c.camera->dtls());
+    CHECK(c.camera->dtls()->srtp_outgoing().key == c.viewer->dtls()->srtp_keys().server.key);
+  }
 }
 
 TEST(pc_dtls_a_changed_fingerprint_on_the_way_fails_the_call) {

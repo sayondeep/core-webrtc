@@ -3,8 +3,8 @@
 // After ICE, the browser and the camera can exchange packets, but anyone on
 // the path can read them. DTLS (RFC 6347: TLS for datagrams) gives the two
 // ends a shared secret that nobody else has, and proves to each that the other
-// is the peer whose fingerprint came in the SDP (Step 19). Step 21 turns that
-// secret into the SRTP keys that encrypt the media.
+// is the peer whose fingerprint came in the SDP (Step 19). From that secret
+// come the SRTP keys that encrypt the media (Step 21, srtp_keys() below).
 //
 // WHO STARTS. The SDP line a=setup decides (RFC 8842):
 //
@@ -70,6 +70,7 @@
 #include "core/loop.h"
 #include "crypto/sha256.h"
 #include "dtls/certificate.h"
+#include "dtls/srtp_keys.h"
 
 namespace wr::dtls {
 
@@ -105,6 +106,9 @@ class Transport {
     std::string cipher_suite;   // "TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256"
     uint16_t srtp_profile = 0;  // 0x0001 = SRTP_AES128_CM_HMAC_SHA1_80 (RFC 5764 §4.1.2); 0 = none agreed
     int64_t handshake_ms = 0;   // from start() to done
+    // A short check value of the SRTP keys (SrtpKeys::check_value): equal on
+    // both ends when they hold the same keys; tells nothing about the keys.
+    std::string srtp_keys_check;
   };
 
   // Counters, for logs and tests.
@@ -149,6 +153,22 @@ class Transport {
   const Stats& stats() const { return stats_; }
   const std::string& error() const { return error_; }  // why it failed
 
+  // The SRTP master keys and salts (RFC 5764 §4.2), once Connected with an
+  // agreed SRTP profile; empty() before that. Step 22's SRTP uses them.
+  const SrtpKeys& srtp_keys() const { return srtp_keys_; }
+  // The same, by direction: we encrypt what we send with srtp_outgoing() and
+  // decrypt what the peer sends with srtp_incoming(). For the DTLS client
+  // outgoing = the client half, for the server the server half.
+  const SrtpKeys::Direction& srtp_outgoing() const {
+    return config_.role == Role::Client ? srtp_keys_.client : srtp_keys_.server;
+  }
+  const SrtpKeys::Direction& srtp_incoming() const {
+    return config_.role == Role::Client ? srtp_keys_.server : srtp_keys_.client;
+  }
+  // For tests: true while the master secret is held — from the moment Mbed
+  // TLS makes it until the handshake ends either way (then it is wiped).
+  bool holds_master_secret() const;
+
   static constexpr size_t kMaxEarlyDatagrams = 8;
 
   // Called by Mbed TLS through plain C trampolines (transport.cpp); not for other use.
@@ -157,6 +177,8 @@ class Transport {
   void on_set_timer_for_mbedtls(uint32_t int_ms, uint32_t fin_ms);
   int on_get_timer_for_mbedtls();
   int on_verify_for_mbedtls(const uint8_t* der, size_t len, int depth, uint32_t* flags);
+  void on_export_keys_for_mbedtls(int type, const uint8_t* secret, size_t len, const uint8_t* client_random,
+                                  const uint8_t* server_random, int prf_type);
 
  private:
   struct Impl;  // the Mbed TLS objects, kept out of this header
@@ -164,6 +186,7 @@ class Transport {
   void setup();
   void pump(bool timer_fired);
   void handshake_done();
+  bool export_keys();
   void fail(const std::string& why);
   void set_state(State s);
   void log(const std::string& s) {
@@ -189,6 +212,7 @@ class Transport {
   bool fingerprint_ok_ = false;
   int64_t started_ms_ = 0;
   Result result_;
+  SrtpKeys srtp_keys_;
   Stats stats_;
   std::string error_;
   int datagrams_logged_ = 0;
