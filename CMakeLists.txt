@@ -72,15 +72,36 @@ if(CMAF_RECORDER_ONLY)
   return()
 endif()
 
+# The link protocol, alone (split, 2026-12-05): the messages between the
+# signaling part and the streaming part (pc/messages.h), their byte format
+# (pc/wire), the bridges and the links. Plain data and framing — no WebRTC.
+# Defined before `wr`, so it cannot link the stack by accident: a program that
+# only SPEAKS the protocol (the signaling side, on a small chip) needs this and
+# wr_base, nothing else.
+add_library(wr_link STATIC
+  src/pc/messages.cpp
+  src/pc/wire.cpp
+  src/pc/bridge.cpp
+  src/link/link.cpp
+  src/link/tcp_link.cpp
+)
+target_link_libraries(wr_link PUBLIC wr_base)
+
+# The signaling side over the web: HTTP (Step 10), WebSocket (Step 11), and the
+# WebSocket signaling part (JSON to the page, Messages to the streamer).
+add_library(wr_signaling STATIC
+  src/http/http.cpp
+  src/ws/websocket.cpp
+  src/ws/server.cpp
+  src/harness/ws_signaling.cpp
+)
+target_link_libraries(wr_signaling PUBLIC wr_link)
+
 # The WebRTC stack: one static library that grows step by step.
 add_library(wr STATIC
   # Step 3 — STUN message parsing
   src/stun/message.cpp
-  # Step 10 — HTTP
-  src/http/http.cpp
-  # Step 11 — WebSocket
-  src/ws/websocket.cpp
-  src/ws/server.cpp
+  # Step 10 — HTTP, Step 11 — WebSocket: in wr_signaling (above)
   # Step 13 — SDP parser
   src/sdp/sdp.cpp
   # Step 14 — SDP answer, ICE credentials
@@ -91,15 +112,10 @@ add_library(wr STATIC
   src/ice/gatherer.cpp
   # Step 16 — connectivity checks
   src/ice/agent.cpp
-  # Step 17a — PeerConnection API, the two parts, the WebSocket signaling part
+  # Step 17a — PeerConnection API, the streaming part (the WebSocket signaling
+  # part is in wr_signaling; Step 17b's wire encoding, links, bridges in wr_link)
   src/pc/peer_connection.cpp
   src/pc/local_streamer.cpp
-  src/harness/ws_signaling.cpp
-  # Step 17b — split: wire encoding, links, bridges
-  src/pc/wire.cpp
-  src/pc/bridge.cpp
-  src/link/link.cpp
-  src/link/tcp_link.cpp
   # Step 18 — which packet is which on the one port
   src/ice/demux.cpp
   # Step 19 — the DTLS certificate and its fingerprint
@@ -114,8 +130,9 @@ add_library(wr STATIC
   src/srtp/replay.cpp
   src/srtp/srtp.cpp
 )
-# PUBLIC: whoever links wr also gets wr_base and its include path (src/).
-target_link_libraries(wr PUBLIC wr_base)
+# PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
+# the signaling side and the link protocol (the "together" programs use both).
+target_link_libraries(wr PUBLIC wr_signaling wr_link wr_base)
 
 # Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
 add_executable(tests
@@ -177,6 +194,9 @@ target_link_libraries(dtls_keys wr)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
-target_link_libraries(signaling wr)
+# wr_signaling only: the signaling program speaks the web and the link
+# protocol and links no WebRTC code. If its side starts using the stack, this
+# link fails.
+target_link_libraries(signaling wr_signaling)
 add_executable(streamer apps/streamer.cpp)
 target_link_libraries(streamer wr)

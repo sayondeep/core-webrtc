@@ -22,6 +22,7 @@ idf_component_register(
     ${WR_ROOT}/src/pc/peer_connection.cpp
     ${WR_ROOT}/src/pc/local_streamer.cpp
     ${WR_ROOT}/src/harness/ws_signaling.cpp
+    ${WR_ROOT}/src/pc/messages.cpp
     ${WR_ROOT}/src/pc/wire.cpp
     ${WR_ROOT}/src/pc/bridge.cpp
     ${WR_ROOT}/src/link/link.cpp
