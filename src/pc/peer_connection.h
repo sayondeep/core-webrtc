@@ -68,6 +68,16 @@ struct SrtpStats {
                                        // or after it failed or closed. Dropped.
 };
 
+// Step 31 — what the negotiation agreed for one stream WE send: the numbers
+// every RTP packet of it must carry.
+struct SendParameters {
+  std::string mid;            // a=mid of its m-line (BUNDLE: one transport, several m-lines)
+  uint8_t payload_type = 0;   // the number the ANSWER kept for the codec (the offerer chose it)
+  std::string codec;          // "H264"
+  std::string fmtp;           // e.g. packetization-mode=1;profile-level-id=42e01f
+  uint32_t ssrc = 0;          // the SSRC OUR description announced (a=ssrc): the receiver matches on it
+};
+
 // RTCConfiguration, plus what this device can send and receive.
 struct Configuration {
   ice::GatherConfig ice;                     // ICE servers + transport policy of this session
@@ -106,6 +116,11 @@ class PeerConnection {
   // or if ICE cannot send it.
   bool send_rtp(const uint8_t* packet, size_t len);
   bool send_rtcp(const uint8_t* packet, size_t len);
+
+  // Step 31 — after offer/answer: how to send our stream of this kind
+  // ("video"). nullopt before the negotiation is complete, if the m-line was
+  // rejected, or if the answer leaves us nothing to send.
+  std::optional<SendParameters> send_parameters(const std::string& kind) const;
 
   // ---- events, called from inside the event loop ----------------------------------------------
   // Do not call close() or destroy the PeerConnection from inside one of these:
@@ -157,6 +172,8 @@ class PeerConnection {
   std::optional<sdp::Session> local_offer_;   // have-local-offer: waiting for the answer
   std::optional<sdp::Session> remote_offer_;  // have-remote-offer: to be answered
   std::optional<sdp::Session> remote_;        // the current remote description
+  std::optional<sdp::Session> local_;         // Step 31: the current local description
+  bool we_answered_ = false;                  // which of the two is the answer
   std::unique_ptr<ice::Agent> agent_;
   std::vector<ice::Candidate> early_candidates_;  // remote candidates that came before the agent
   // Step 20. Declared after agent_: destroyed first, while the agent it sends through still exists.

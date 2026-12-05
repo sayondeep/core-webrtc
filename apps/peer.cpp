@@ -1,8 +1,10 @@
 // peer — OUR C++ code takes the place of one browser: a camera a web page can call.
 //
 //   ./build/peer [port] [web root] [--call] [--stun host:port]... [--no-stun] [--relay]
+//                [--video pattern|FILE.h264] [--pace MBIT/S] [--no-pace]
 //                                                  (port 8080, serves ./web,
-//                                                   STUN stun.l.google.com:19302)
+//                                                   STUN stun.l.google.com:19302,
+//                                                   video: the test pattern, paced at 5 Mbit/s)
 //   ESP32-P4: esp32/peer (same code, port 80, page served from flash)
 //   open http://localhost:8080/call.html?role=viewer
 //
@@ -11,6 +13,9 @@
 //   --call                             -> we send an offer as soon as a viewer connects
 //   --stun / --no-stun                 -> the ICE servers of this session (srflx candidates)
 //   --relay                            -> transport policy "relay": no host/srflx at all
+//   --video pattern                    -> Step 31: our encoder (Step 28) in its own thread, 320x180 at 30 fps
+//   --video clip.h264                  -> an .h264 file, looped at its frame rate (Constrained Baseline!)
+//   --pace 4 / --no-pace               -> pacing rate in Mbit/s / send every packet at once
 //
 // Since Step 17a this file holds no WebRTC logic. It only WIRES two parts
 // (pc/parts.h) inside one program — the "together" flavour:
@@ -33,10 +38,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "core/loop.h"
 #include "harness/ws_signaling.h"
+#include "media/encoder_source.h"
+#include "media/file_source.h"
+#include "media/frame_bus.h"
+#include "video/pattern.h"
 #include "http/http.h"
 #include "pc/local_streamer.h"
 #include "pc/parts.h"
@@ -53,6 +65,19 @@ static void print_sdp(const char* title, const std::string& text) {
     std::printf("  | %s\n", text.substr(pos, eol - pos).c_str());
     pos = eol + 2;
   }
+}
+
+// The whole file, or nothing. The buffer is on the heap: a 64 kB array here
+// in peer_main's frame overflowed the ESP32's 16 kB main-task stack at boot
+// (Step 31) — the compiler reserves it even when the --video branch never runs.
+static Bytes read_file(const std::string& path) {
+  Bytes data;
+  if (FILE* f = std::fopen(path.c_str(), "rb")) {
+    std::vector<uint8_t> buf(65536);
+    for (size_t n; (n = std::fread(buf.data(), 1, buf.size(), f)) > 0;) data.insert(data.end(), buf.data(), buf.data() + n);
+    std::fclose(f);
+  }
+  return data;
 }
 
 #ifdef ESP_PLATFORM
@@ -73,10 +98,20 @@ int peer_main(int argc, char** argv) {
   config.ice.stun_servers.push_back({"stun.l.google.com", 19302});
   bool stun_given = false;
   int positional = 0;
+  std::string video = "pattern";  // Step 31
+  rtp::Pacer::Config pacing;
+  // 5 Mbit/s, measured (Step 31, P4 + C5 over Wi-Fi, 14 s calls): unpaced, the
+  // board's socket refused 17-29 packets and Chrome decoded NOTHING (every
+  // keyframe lost a piece); at 10 Mbit/s still 2-51 lost; at 5 and 2.5, none.
+  // Slower costs delay: a 92 kB keyframe waits ~150 ms at 5, ~300 ms at 2.5.
+  pacing.rate_bps = 5'000'000;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--call") == 0) call_on_connect = true;
     else if (std::strcmp(argv[i], "--no-stun") == 0) config.ice.stun_servers.clear();
     else if (std::strcmp(argv[i], "--relay") == 0) config.ice.policy = ice::TransportPolicy::Relay;
+    else if (std::strcmp(argv[i], "--video") == 0 && i + 1 < argc) video = argv[++i];
+    else if (std::strcmp(argv[i], "--pace") == 0 && i + 1 < argc) pacing.rate_bps = uint32_t(std::atof(argv[++i]) * 1e6);
+    else if (std::strcmp(argv[i], "--no-pace") == 0) pacing.enabled = false;
     else if (std::strcmp(argv[i], "--stun") == 0 && i + 1 < argc) {
       if (!stun_given) config.ice.stun_servers.clear();  // the first --stun replaces the default
       stun_given = true;
@@ -102,8 +137,39 @@ int peer_main(int argc, char** argv) {
   });
   signaling.on_log = [](const std::string& s) { std::printf("signaling: %s\n", s.c_str()); };
 
-  // ---- the streaming part: PeerConnection (SDP + ICE; later DTLS, SRTP, media) -----------------
+  // ---- Step 31: the video. A source on a frame bus; the streamer attaches a
+  // sender for the viewer once the connection is up, and the source runs only then.
+  std::unique_ptr<media::MediaSource> source;
+  media::EncoderSource* encoder = nullptr;  // the pattern source, for its timing
+  video::Frame picture;  // the encoder thread's current picture (its "camera buffer")
+  h264::Picture pic{};
+  if (video == "pattern") {
+    media::EncoderSource::Options o;
+    o.encoder.width = 320;
+    o.encoder.height = 180;
+    o.encoder.keyframe_interval = 60;  // a keyframe every 2 s; one on request when a viewer joins
+    o.stack_bytes = 16384;
+    o.core = 1;  // ESP32-P4: away from Wi-Fi and the network loop on CPU 0 (ignored on the desktop)
+    auto es = std::make_unique<media::EncoderSource>(loop, o, [&](uint32_t n) -> const h264::Picture& {
+      picture = video::test_pattern(320, 180, int(n));
+      pic = h264::Picture{picture.width, picture.height, picture.y.data(), picture.u.data(), picture.v.data(),
+                          picture.width, picture.cw()};
+      return pic;
+    });
+    encoder = es.get();
+    source = std::move(es);
+    std::printf("video: the test pattern through our encoder (Step 28), 320x180, 30 fps\n");
+  } else {
+    auto fs = std::make_unique<media::FileSource>(loop, read_file(video));
+    if (!fs->ok()) return std::printf("video %s: %s\n", video.c_str(), fs->error().c_str()), 1;
+    std::printf("video: %s, %zu frames at %.2f fps, looped\n", video.c_str(), fs->frame_count(), fs->fps());
+    source = std::move(fs);
+  }
+  media::FrameBus bus(source.get());
+
+  // ---- the streaming part: PeerConnection (SDP + ICE, DTLS, SRTP, video) -------------------------
   pc::LocalStreamer streamer(loop, config);
+  streamer.set_video(&bus, pacing);
   streamer.on_log = [](const std::string& s) { std::printf("   %s\n", s.c_str()); };
   streamer.on_ice_connection_state = [&](ice::State s) {
     if (s == ice::State::Connected) {
@@ -149,6 +215,27 @@ int peer_main(int argc, char** argv) {
     if (call_on_connect) streamer.call();  // flow 3: the camera starts the session
   };
   signaling.on_viewer_left = [] { std::printf("viewer left\n"); };
+
+  // Once a second while video flows: what left, and what the pacer did.
+  uint64_t last_packets = 0, last_bytes = 0, last_frames = 0;
+  std::function<void()> report = [&] {
+    if (const rtp::VideoSender* vs = streamer.video_sender()) {
+      const rtp::Pacer* pq = streamer.pacer();
+      std::printf("video: %3llu frames/s, %4llu packets/s, %6.0f kbit/s | pacer: queue %zu, longest wait %lld ms, "
+                  "biggest burst %zu packets in %lld ms, %llu refused by the socket\n",
+                  (unsigned long long)(vs->frames() - last_frames), (unsigned long long)(vs->packets() - last_packets),
+                  (vs->bytes() - last_bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
+                  pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures());
+      if (encoder)
+        std::printf("       encoder: %.1f ms to draw + encode the last picture, %u pictures dropped\n",
+                    encoder->last_frame_us() / 1000.0, unsigned(encoder->frames_dropped()));
+      last_frames = vs->frames(), last_packets = vs->packets(), last_bytes = vs->bytes();
+    } else {
+      last_frames = last_packets = last_bytes = 0;
+    }
+    loop.add_timer(1000, report);
+  };
+  loop.add_timer(1000, report);
 
   if (!signaling.listen(port)) return 1;
   std::printf("peer (a camera) on http://localhost:%u/call.html?role=viewer\n", port);

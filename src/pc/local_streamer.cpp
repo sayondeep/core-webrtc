@@ -1,5 +1,8 @@
 #include "pc/local_streamer.h"
 
+#include <cstdio>
+#include <optional>
+
 #include "core/bytes.h"
 #include "platform/platform.h"
 
@@ -32,7 +35,58 @@ sdp::MediaCapability camera_video_capability() {
   return video;
 }
 
+LocalStreamer::~LocalStreamer() { stop_video(); }
+
+void LocalStreamer::start_video() {
+  if (!video_bus_ || video_sender_ || !pc_) return;
+  std::optional<SendParameters> p = pc_->send_parameters("video");
+  if (!p) return log("video: the negotiation left us nothing to send");
+  if (p->codec != "H264") return log("video: the answer chose " + p->codec + ", we only have H264");
+
+  PeerConnection* pc = pc_.get();
+  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [pc](const uint8_t* packet, size_t len) {
+    return pc->send_rtp(packet, len);  // SRTP happens here, as each packet leaves the pacer
+  });
+  rtp::VideoSender::Config vc;
+  vc.payload_type = p->payload_type;
+  vc.ssrc = p->ssrc;  // the receiver matches our packets to the m-line by it
+  rtp::Pacer* pacer = pacer_.get();
+  video_sender_ = std::make_unique<rtp::VideoSender>(
+      vc, [pacer](const uint8_t* packet, size_t len, const media::Frame&, bool) { pacer->enqueue(packet, len); });
+  char line[200];
+  std::snprintf(line, sizeof line, "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s",
+                p->mid.c_str(), unsigned(p->payload_type), p->codec.c_str(), p->fmtp.c_str(), unsigned(p->ssrc),
+                pacing_.rate_bps / 1e6, pacing_.enabled ? "" : " (pacing OFF)");
+  log(line);
+  video_bus_->attach(video_sender_.get());
+  // The viewer can decode nothing before a keyframe. As the FIRST sink we
+  // just started the source, and a source starts with one. Joining a stream
+  // that already runs (other viewers, the recorder), we must ask for one —
+  // asking always would make a file source skip ahead, and an encoder send
+  // two keyframes in a row.
+  if (video_bus_->sink_count() > 1) video_bus_->request_keyframe();
+}
+
+void LocalStreamer::stop_video() {
+  if (!video_sender_) return;
+  if (video_bus_) video_bus_->detach(video_sender_.get());
+  char line[160];
+  std::snprintf(line, sizeof line, "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped)",
+                (unsigned long long)video_sender_->frames(), (unsigned long long)video_sender_->packets(),
+                (long long)pacer_->max_wait_ms(), (unsigned long long)pacer_->dropped());
+  log(line);
+  video_sender_.reset();
+  pacer_.reset();  // cancels its timer; queued packets are dropped
+}
+
+void LocalStreamer::close_peer_connection() {
+  stop_video();  // before the PeerConnection it sends through goes away
+  if (pc_) pc_->close();
+  pc_.reset();
+}
+
 void LocalStreamer::new_peer_connection() {
+  close_peer_connection();
   // Step 19: one certificate for the device, made before the first call and
   // shared by every session after it. (On a microcontroller, making a key pair
   // for each call would only add delay to the call setup.)
@@ -65,6 +119,11 @@ void LocalStreamer::new_peer_connection() {
   };
   pc_->on_connection_state = [this](ConnectionState s) {
     if (on_connection_state) on_connection_state(s);
+    // Step 31: media flows exactly while the connection is up. (Called from
+    // inside the PeerConnection: attaching and detaching are fine here,
+    // destroying the PeerConnection would not be.)
+    if (s == ConnectionState::Connected) start_video();
+    else if (s == ConnectionState::Failed || s == ConnectionState::Closed) stop_video();
   };
 }
 
@@ -113,8 +172,7 @@ void LocalStreamer::handle(const Message& m) {
       if (pc_) pc_->end_of_remote_candidates();
       break;
     case MessageType::Bye:
-      if (pc_) pc_->close();
-      pc_.reset();
+      close_peer_connection();
       break;
     case MessageType::IceServers:
       // For the sessions that START after this; a running one keeps its own.

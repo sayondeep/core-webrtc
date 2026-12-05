@@ -368,7 +368,7 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 |---|---|---|---|
 | **30a** ✅ | `MediaSource` + **frame bus** (ref-counted frames → N sinks), `EventLoop::post()`; file source, our encoder in its own thread | — | Sinks join and leave, the source runs while anyone watches; a stream with dropped pictures still decodes |
 | **30b** ✅ | RTP + H.264 packetizer: single NAL, **FU-A**, **STAP-A**; encrypt-while-copying into packet buffers | RFC 3550 §5, RFC 6184 §5–6 | Wireshark decodes H.264 from a file and from your Step 28 encoder |
-| **31** | 90 kHz timestamps from capture time, marker bit, **pacing** | RFC 3550 §5.1 | 🎉 **Chrome plays video from your peer** |
+| **31** ✅ | 90 kHz timestamps from capture time, marker bit, **pacing** | RFC 3550 §5.1 | 🎉 **Chrome plays video from your peer** |
 | **32** | RTCP: SR, RR, SDES, compound; RTT | RFC 3550 §6 | RTT shown |
 | **33** | PLI/FIR → `request_keyframe()` (rate-limited) | RFC 4585 §6.3, RFC 5104 | Late joiner gets picture fast |
 | **34** | NACK → retransmission buffer | RFC 4585 §6.2 | Clean video under loss |
@@ -1227,3 +1227,22 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **Checked**: packet counts equal Step 29's `count_rtp_packets()` (written separately) on every frame of 4 streams + 300 random frames at 3 limits; round trip packetise → `.pcap` → read → decrypt → depacketise gives identical NAL units for our encoder (90 frames, 596 packets), x264 1080p and the lab's 300-frame clip (9190 packets); one pass = two passes byte for byte and decrypts with Step 22's `Receiver` to the plain packets; sequence and timestamp wrap; loss of first, middle, last FU-A piece and of the marker.
 - **`rtp_pcap`** writes frames as RTP (or SRTP) in a `.pcap` (raw IPv4 + UDP 5004, IP header checksum, UDP checksum 0), reads it back and checks every frame; `--rebuilt` writes the depacketized stream (ffplay plays it). Overhead +1.2 % at 1178-byte payloads, +2.8 % at 500. Wireshark: Decode As UDP 5004 → RTP, H.264 dynamic payload type 96 (not installed here; checked with our own reader and the bytes).
 - 359 tests (Mac with `-Werror` and ASan + UBSan; P4); recorder-only 88.
+
+### Step 31 — Pacing, and Chrome plays our video
+- 🎉 **Chrome plays video from our camera**: from the Mac (our encoder at 30 fps, 0 lost, 0 freezes; an x264 640×360 file) and from the **ESP32-P4 over Wi-Fi**. Both negotiation directions: Chrome offers (we use its payload type, 108) or we offer (ours, 96). Checked with headless Chrome: the page's scripted mode logs Chrome's own inbound stats and a snapshot of the decoded video (Step 23's test pattern with its frame counter, from the Mac and from the P4).
+- **The whole path**: source → frame bus → `VideoSender` → `Pacer` → `PeerConnection::send_rtp` (SRTP as each packet leaves) → ICE pair. `LocalStreamer` starts video when the connection is "connected" (ICE path + DTLS keys) and detaches on failure, close or hang-up; the source stops when no sink is left. `PeerConnection::send_parameters()`: the payload type the ANSWER kept and the SSRC our own SDP announced (a wrong one and the receiver drops everything). Keyframe on join only when joining a running stream: the first sink starts the source, which begins with one (asking anyway made the file source skip ten frames).
+- **`rtp::Pacer`**: a leaky bucket (libwebrtc's IntervalBudget idea). The budget grows with time at the pacing rate, packets leave every 5 ms while it is positive (one may overdraw), and it is capped at one interval so a pause cannot be saved up and spent as a burst. Never holds a packet past 2 s (the rate rises instead); a full 4 MB queue drops and counts. The first version reset the budget for every packet that met an empty queue: the sender hands over a frame packet by packet, so nothing was ever paced, and the burst metric (per call, not per time window) hid it. Bursts are now measured per 5 ms window, paced or not.
+- **Pacing on real Wi-Fi decides whether video appears at all** (P4 + C5 board, 320×180 at ~15 fps, 14 s calls, repeated):
+
+  | Pacing | 2.4 GHz: refused by the socket / lost / frames decoded | 5 GHz |
+  |---|---|---|
+  | off | 17–29 / 35–51 / **0** (every keyframe lost a piece) | 0 / 0 / all |
+  | 10 Mbit/s | 0–5 / 2–51 / ~60, then stuck | 0 / 0 / all |
+  | 5 Mbit/s (default) | 0 / 0–2 / all | 0 / 0 / all |
+  | 2.5 Mbit/s | 0 / 0 / all | — |
+
+  Slower pacing costs delay: a 92 kB keyframe waits ~150 ms at 5, ~300 ms at 2.5. A camera cannot choose its user's band: pace for crowded 2.4 GHz. On the Mac's loopback paced and unpaced looked the same; only the hardware showed it. Even unpaced the P4 sends at most ~8 packets per 5 ms (SRTP costs ~0.5 ms per packet), still too fast for 2.4 GHz.
+- **P4-only bugs**: (1) a 64 kB buffer in a `peer_main` branch that never ran overflowed the 16 kB main task at boot (the compiler reserves it anyway); now on the heap. (2) The encoder thread (priority 5, CPU 0, ~65 ms per picture, never sleeping) starved the loop: nothing was sent, the watchdog fired. Now priority 1, pinned to CPU 1 (`start_thread` takes a core), 1 ms yield per picture. (3) In CMake `if(OFF)` is false: "pacing off" silently ran at the default; compared as a string now. (4) `uint32_t` is `long` on RISC-V: a `%u` the Mac accepted broke the ESP build.
+- **Still missing, visible in the results**: one lost packet freezes the video until the next keyframe (no PLI/NACK yet: Steps 33–34). Our software encoder manages ~15 fps on the P4 (Debug build); the hardware encoder replaces it in Steps 35–37, with a 4 Mbit/s stream that will lean much harder on pacing and on SRTP per packet.
+- `peer`: `--video pattern|FILE.h264`, `--pace MBIT/S`, `--no-pace`, a report every second (frames, packets, kbit/s, pacer queue, longest wait, biggest burst, socket refusals, encoder time). Board: `idf.py -DWR_PEER_PACE=2.5|OFF build`. `call.html`: fps, keyframes, loss, jitter, freezes, codec; snapshot in scripted runs.
+- 365 tests (Mac with `-Werror`, ASan + UBSan, TSan; P4); recorder-only 88. `tests/test_video_send.cpp`: pacer rate and order, pacing off, the 2 s limit, queue full; send parameters both ways; the whole path in one process (file source → streamer → ICE/DTLS/SRTP → viewer → identical frames → hang-up stops the source).

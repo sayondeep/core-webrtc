@@ -14,7 +14,19 @@
 // gathering complete -> EndOfCandidates.
 //
 // One viewer at a time for now: a new Offer or RequestOffer replaces the
-// session. (Several viewers at once: Step 45.)
+// session. (Several viewers at once: Step 42.)
+//
+// Step 31 — VIDEO. Given a frame bus (set_video), the streamer starts sending
+// the moment the connection is "connected" (ICE has a path AND DTLS made the
+// SRTP keys):
+//
+//   frame bus ──> rtp::VideoSender ──> rtp::Pacer ──> PeerConnection::send_rtp
+//                 (packets with the       (spread out      (SRTP, then ICE's
+//                  negotiated PT, SSRC)    in time)          selected pair)
+//
+// The viewer can decode nothing before a keyframe: the first sink starts the
+// source (which begins with one); joining a running stream asks for one. On failure, close or a new session it detaches; the
+// source stops when no sink is left (Step 30a).
 
 #pragma once
 
@@ -23,8 +35,11 @@
 #include <string>
 
 #include "core/loop.h"
+#include "media/frame_bus.h"
 #include "pc/parts.h"
 #include "pc/peer_connection.h"
+#include "rtp/pacer.h"
+#include "rtp/video_sender.h"
 
 namespace wr::pc {
 
@@ -35,6 +50,16 @@ sdp::MediaCapability camera_video_capability();
 class LocalStreamer : public Streamer {
  public:
   LocalStreamer(EventLoop& loop, Configuration config) : loop_(loop), config_(std::move(config)) {}
+  ~LocalStreamer();
+
+  // Step 31: where the video comes from, and how fast to pace it. Call before
+  // the first session; the bus must outlive the streamer.
+  void set_video(media::FrameBus* bus, const rtp::Pacer::Config& pacing = {}) {
+    video_bus_ = bus;
+    pacing_ = pacing;
+  }
+  const rtp::VideoSender* video_sender() const { return video_sender_.get(); }
+  const rtp::Pacer* pacer() const { return pacer_.get(); }
 
   void handle(const Message& m) override;
 
@@ -50,7 +75,10 @@ class LocalStreamer : public Streamer {
 
  private:
   void new_peer_connection();
+  void close_peer_connection();
   void send_offer();
+  void start_video();  // Step 31
+  void stop_video();
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -58,6 +86,11 @@ class LocalStreamer : public Streamer {
   EventLoop& loop_;
   Configuration config_;
   std::unique_ptr<PeerConnection> pc_;
+  // Step 31. Destroyed before pc_ (they send through it): see stop_video().
+  media::FrameBus* video_bus_ = nullptr;
+  rtp::Pacer::Config pacing_;
+  std::unique_ptr<rtp::Pacer> pacer_;
+  std::unique_ptr<rtp::VideoSender> video_sender_;
 };
 
 }  // namespace wr::pc

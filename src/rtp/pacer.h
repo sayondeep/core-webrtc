@@ -1,0 +1,101 @@
+// rtp/pacer.h — spread packets out in time instead of sending them in bursts (Step 31).
+//
+// Step 29 measured it: a 1080p keyframe is ~130 packets, all made at once.
+// Sent at once, they arrive at the first router faster than its link can
+// forward them; its queue overflows and drops the end of the burst — the end
+// of the KEYFRAME, which ruins every frame until the next one. Wi-Fi suffers
+// the same way: the access point's queue is short, and the P4's lwIP queues
+// only a few packets per socket (Step 22's facts: 6 datagrams).
+//
+// A pacer holds the packets in a queue and lets them out at a set RATE, a
+// little faster than the video's own bitrate, so the queue empties between
+// frames but a burst is smoothed:
+//
+//   without pacing   |||||||||||||||                 |   |   |              (keyframe, P, P ...)
+//   with pacing      | | | | | | | | | | | | | | |   |   |   |
+//                    <-------- ~40 ms -------->
+//
+// HOW (a "leaky bucket", libwebrtc's IntervalBudget): every interval (5 ms)
+// the budget grows by rate × interval; packets leave while the budget is
+// positive (one packet may overdraw it). The budget never saves up more than
+// one interval's worth, so an idle period cannot turn into a burst later.
+//
+// The rate: libwebrtc paces at 2.5 × the target bitrate ("pacing factor"):
+// fast enough that a frame's packets are gone well before the next frame,
+// slow enough to smooth a keyframe. Never let the queue grow without limit:
+// if the oldest packet has waited `max_queue_ms`, the rate rises so the
+// queue drains within that time (late video is worse than bursty video).
+//
+// Packets are COPIED in (the sender's buffer is reused for the next packet)
+// and handed to `send` in order. With SRTP, PeerConnection::send_rtp encrypts
+// as they leave, so sequence numbers and SRTP indexes stay in step.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+
+#include "core/bytes.h"
+#include "core/loop.h"
+
+namespace wr::rtp {
+
+class Pacer {
+ public:
+  struct Config {
+    uint32_t rate_bps = 10'000'000;  // 2.5 x a 4 Mbit/s video
+    int64_t interval_ms = 5;         // how often packets are let out
+    int64_t max_queue_ms = 2000;     // never hold a packet longer: speed up instead
+    size_t max_queue_bytes = 4 * 1024 * 1024;  // beyond this, new packets are dropped (counted)
+    bool enabled = true;             // false: send at once (to compare)
+  };
+  using SendFn = std::function<bool(const uint8_t* packet, size_t len)>;
+
+  Pacer(EventLoop& loop, const Config& config, SendFn send);
+  ~Pacer();
+  Pacer(const Pacer&) = delete;
+  Pacer& operator=(const Pacer&) = delete;
+
+  void enqueue(const uint8_t* packet, size_t len);
+  void set_rate(uint32_t bps) { cfg_.rate_bps = bps; }
+  uint32_t rate() const { return cfg_.rate_bps; }
+
+  size_t queued_packets() const { return queue_.size(); }
+  size_t queued_bytes() const { return queued_bytes_; }
+  int64_t oldest_wait_ms() const;  // how long the head of the queue has waited
+
+  uint64_t sent() const { return sent_; }
+  uint64_t send_failures() const { return send_failures_; }
+  uint64_t dropped() const { return dropped_; }   // queue full
+  int64_t max_wait_ms() const { return max_wait_ms_; }  // longest any packet waited
+  // The most packets sent within one interval (5 ms) window: the burst the network saw.
+  size_t max_burst() const { return max_burst_; }
+
+ private:
+  struct Item {
+    Bytes data;
+    int64_t queued_ms;
+  };
+  void process();
+  void arm();
+  void count_sent(int64_t now);
+
+  EventLoop& loop_;
+  Config cfg_;
+  SendFn send_;
+  std::deque<Item> queue_;
+  size_t queued_bytes_ = 0;
+  double budget_bytes_ = 0;
+  int64_t last_ms_ = 0;
+  EventLoop::TimerId timer_ = 0;
+  bool armed_ = false;
+  uint64_t sent_ = 0, send_failures_ = 0, dropped_ = 0;
+  int64_t max_wait_ms_ = 0;
+  size_t max_burst_ = 0;
+  int64_t window_start_ms_ = 0;
+  size_t window_count_ = 0;
+};
+
+}  // namespace wr::rtp

@@ -246,8 +246,16 @@ async function showStatus() {
   let text = `connection: ${pc.connectionState}`;
   const stats = await pc.getStats();
   stats.forEach((s) => {
-    if (s.type === 'inbound-rtp' && s.kind === 'video')
+    if (s.type === 'inbound-rtp' && s.kind === 'video') {
       text += ` · receiving ${s.frameWidth || '?'}x${s.frameHeight || '?'}, ${s.framesDecoded} frames decoded, ${s.packetsReceived} RTP packets`;
+      // Step 31: is the video healthy? Frame rate, keyframes, loss, timing, stalls, who decodes.
+      const codec = s.codecId && stats.get(s.codecId);
+      text += ` · ${s.framesPerSecond ?? 0} fps, ${s.keyFramesDecoded ?? 0} keyframes, ${s.packetsLost ?? 0} lost` +
+              `, jitter ${((s.jitter ?? 0) * 1000).toFixed(1)} ms, ${s.freezeCount ?? 0} freezes` +
+              `${codec ? ', ' + codec.mimeType + ' pt ' + codec.payloadType : ''}` +
+              `${s.decoderImplementation ? ', decoder ' + s.decoderImplementation : ''}`;
+      if (auto && !snapshotTaken && s.framesDecoded > 45) takeSnapshot();
+    }
     if (s.type === 'outbound-rtp' && s.kind === 'video')
       text += ` · sending ${s.framesEncoded} frames, ${s.packetsSent} RTP packets`;
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
@@ -257,6 +265,18 @@ async function showStatus() {
   });
   el.textContent = text;
   if (auto && pc && pc.connectionState === 'connected') console.log(`[${role}] STATUS ${text}`);
+}
+
+// Step 31, scripted runs only: one decoded frame as a PNG in the console, so
+// a script can see what the browser shows (the same pixels as the <video>).
+let snapshotTaken = false;
+function takeSnapshot() {
+  snapshotTaken = true;
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth || 320;
+  c.height = video.videoHeight || 180;
+  c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+  console.log(`[${role}] SNAPSHOT ${c.toDataURL('image/png')}`);
 }
 
 // ---------------------------------------------------------------- buttons

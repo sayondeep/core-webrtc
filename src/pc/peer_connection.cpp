@@ -121,12 +121,16 @@ bool PeerConnection::set_local_description(const SessionDescription& d, std::str
   if (d.type == SdpType::Offer) {
     if (signaling_state_ != SignalingState::Stable) return fail(error, "local offer in the wrong state");
     local_offer_ = *created_;
+    local_ = *created_;
+    we_answered_ = false;
     set_signaling_state(SignalingState::HaveLocalOffer);
     start_ice(*created_, ice::Role::Controlling);  // the offerer is the controlling agent (RFC 8445 §6.1.1)
   } else {
     if (signaling_state_ != SignalingState::HaveRemoteOffer) return fail(error, "local answer in the wrong state");
     remote_ = std::move(remote_offer_);
     remote_offer_.reset();
+    local_ = *created_;
+    we_answered_ = true;
     set_signaling_state(SignalingState::Stable);
     start_ice(*created_, ice::Role::Controlled);
     apply_remote_ice(*remote_);  // we have had the offer all along: checks can start at once
@@ -468,6 +472,29 @@ bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error
   }
   if (!agent_->add_remote_candidate(*cand, &why)) return fail(error, cand->to_string() + " not usable: " + why);
   return true;
+}
+
+std::optional<SendParameters> PeerConnection::send_parameters(const std::string& kind) const {
+  // Complete = stable, with both descriptions. The ANSWER holds the outcome:
+  // the codecs it kept (in the offerer's numbering) and the directions agreed.
+  if (signaling_state_ != SignalingState::Stable || !local_ || !remote_) return std::nullopt;
+  const sdp::Session& answer = we_answered_ ? *local_ : *remote_;
+  for (size_t i = 0; i < answer.media.size() && i < local_->media.size(); i++) {
+    const sdp::Media& a = answer.media[i];
+    const sdp::Media& ours = local_->media[i];
+    if (a.kind != kind || a.rejected() || a.codecs.empty()) continue;
+    // Is sending ours to do? Our own m-line must say send or sendrecv.
+    if (ours.direction != sdp::Direction::SendOnly && ours.direction != sdp::Direction::SendRecv) continue;
+    if (ours.ssrcs.empty()) continue;
+    SendParameters p;
+    p.mid = a.mid;
+    p.payload_type = uint8_t(a.codecs.front().payload_type);  // the first = the one to use
+    p.codec = a.codecs.front().name;
+    p.fmtp = a.codecs.front().fmtp;
+    p.ssrc = ours.ssrcs.front().id;
+    return p;
+  }
+  return std::nullopt;
 }
 
 }  // namespace wr::pc

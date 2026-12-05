@@ -19,3 +19,10 @@ idf_component_register(
 if(WR_PEER_CALL)
   target_compile_definitions(${COMPONENT_LIB} PRIVATE WR_PEER_CALL=1)
 endif()
+
+# Step 31: the video pacing rate in Mbit/s, or OFF (default: 10, as on the desktop).
+#   idf.py -DWR_PEER_PACE=2.5 build        idf.py -DWR_PEER_PACE=OFF build
+# (Tested as a string: in CMake `if(OFF)` is false, which silently dropped the OFF case.)
+if(DEFINED WR_PEER_PACE AND NOT WR_PEER_PACE STREQUAL "")
+  target_compile_definitions(${COMPONENT_LIB} PRIVATE WR_PEER_PACE="${WR_PEER_PACE}")
+endif()

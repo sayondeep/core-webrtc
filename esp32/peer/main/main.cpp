@@ -38,14 +38,19 @@ extern "C" void app_main() {
 
   char prog[] = "peer";
   char port[] = "80";
+  char root[] = "web";  // unused on the board: the page comes from flash
+  char* argv[8] = {prog, port, root};
+  int argc = 3;
 #ifdef WR_PEER_CALL
   // The board places the call: it sends the offer, so Chrome starts DTLS (Step 18).
-  char root[] = "web";  // unused on the board: the page comes from flash
   char call[] = "--call";
-  char* argv[] = {prog, port, root, call, nullptr};
-  peer_main(4, argv);
-#else
-  char* argv[] = {prog, port, nullptr};
-  peer_main(2, argv);
+  argv[argc++] = call;
 #endif
+#ifdef WR_PEER_PACE
+  // Step 31: the pacing rate in Mbit/s (idf.py -DWR_PEER_PACE=2.5 build), or OFF.
+  char pace_flag[] = "--pace", no_pace[] = "--no-pace", pace_value[] = WR_PEER_PACE;
+  if (std::string(pace_value) == "OFF") argv[argc++] = no_pace;
+  else argv[argc++] = pace_flag, argv[argc++] = pace_value;
+#endif
+  peer_main(argc, argv);
 }
