@@ -60,19 +60,19 @@ cmake -B build && cmake --build build -j
 | Requirement | Spec says | Where in plan |
 |---|---|---|
 | Full WebRTC | Implement **all IETF required elements of RFC 8825** and its dependent RFCs, at least as a "WebRTC Non-Browser" | All of Track A **and** Track B |
-| Roles | Camera = **Provider** server + **Requestor** client (mandatory); the reverse roles optional | 12, 48 |
-| Signaling flows | **Normal**: controller `ProvideOffer` → camera answers via `Answer` · **Standby**: `SolicitOffer` → camera sends `Offer` (DeferredOffer, ≤ 30 s) · **Camera-initiated** (camera as Requestor) · trickle ICE both ways · `EndSession`/`End` with **EndReason** | 12, 48 |
+| Roles | Camera = **Provider** server + **Requestor** client (mandatory); the reverse roles optional | 12, 43 |
+| Signaling flows | **Normal**: controller `ProvideOffer` → camera answers via `Answer` · **Standby**: `SolicitOffer` → camera sends `Offer` (DeferredOffer, ≤ 30 s) · **Camera-initiated** (camera as Requestor) · trickle ICE both ways · `EndSession`/`End` with **EndReason** | 12, 43 |
 | Offer *and* answer | Camera must generate both | 14 |
-| Multi-stream | Each Matter audio/video stream = its **own `m=` line with unique SSRC** | 14, 46 |
-| RFC 8851 `a=rid` | Every video `m=` line carries `max-width`, `max-height`, `max-fps`, `max-br` | 14, 46 |
-| RFC 7728 pause/resume | RTCP PAUSE / RESUME / UNPAUSE / REFUSED per SSRC; `a=inactive` = start paused | 46 |
-| ICE servers | `ICEServers` (`stun:`/`stuns:`/`turn:`/`turns:` + TLS root via **CAID**) and `ICETransportPolicy` arrive in the command | 15, 44, B4 |
-| In-home vs out-of-home | In-home: no STUN/TURN, host candidates, signaling over CASE · Out-of-home: STUN/TURN | 50 |
+| Multi-stream | Each Matter audio/video stream = its **own `m=` line with unique SSRC** | 14, 49 |
+| RFC 8851 `a=rid` | Every video `m=` line carries `max-width`, `max-height`, `max-fps`, `max-br` | 14, 49 |
+| RFC 7728 pause/resume | RTCP PAUSE / RESUME / UNPAUSE / REFUSED per SSRC; `a=inactive` = start paused | 49 |
+| ICE servers | `ICEServers` (`stun:`/`stuns:`/`turn:`/`turns:` + TLS root via **CAID**) and `ICETransportPolicy` arrive in the command | 15, 48, 51, B4 |
+| In-home vs out-of-home | In-home: no STUN/TURN, host candidates, signaling over CASE · Out-of-home: STUN/TURN | 45, 51 |
 | Codecs | Video **H.264 mandatory**; HEVC, VVC, AV1 optional · Audio **Opus mandatory**; AAC-LC optional | 27–38 · B7 |
 | Metadata feature (optional) | DataChannel with protocol `urn:csa:matter:av-metadata` | B3 |
 | Provisional (in progress) | SFrame end-to-end encryption (RFC 9605), RFC 9626 key-frame marking, `UpdateSession` | C2 |
 | Push AV (optional cluster) | CMAF ingest over HTTPS/HTTP-2 with TLS client certs | C1 |
-| Shared streams | A video/audio stream has a **ReferenceCount** = number of users (WebRTC sessions, push transports) sharing it; `KeyFrameInterval` 4000 ms recommended with push transports; `MaxEncodedPixelRate` and `MaxConcurrentEncoders` describe the encoder budget | 30, 45, 49, C1 |
+| Shared streams | A video/audio stream has a **ReferenceCount** = number of users (WebRTC sessions, push transports) sharing it; `KeyFrameInterval` 4000 ms recommended with push transports; `MaxEncodedPixelRate` and `MaxConcurrentEncoders` describe the encoder budget | 30, 42, 44, C1 |
 
 ## ESP32-P4 media pipeline facts  *(researched 2026-11-28 from Espressif docs; drives Steps 23–41)*
 
@@ -83,17 +83,17 @@ ESP-WebRTC solution docs, `esp_peer` 1.5.8 readme, `esp_capture` example, KVS po
 | Topic | Fact | Design consequence | Step |
 |---|---|---|---|
 | Capture | `esp_video`, V4L2-style: `/dev/video0` = MIPI-CSI, `/dev/video20` = ISP stats. ISP turns RAW8/RAW10 into RGB/YUV420/YUV422. `REQBUFS`/`QBUF`/`DQBUF`, MMAP or USERPTR, typically 3 buffers ✅ | Capture is a **blocking loop in its own task** → the event loop needs a thread-safe `post()` + wakeup | 30, 37 |
-| Sensor | SC2336 (the verified one): RAW10 1280×720@30 and 1920×1080@30 ✅ | Target stream config: **1080p30** | 37, 49 |
+| Sensor | SC2336 (the verified one): RAW10 1280×720@30 and 1920×1080@30 ✅ | Target stream config: **1080p30** | 37, 44 |
 | Encoder | `esp_h264` hardware encoder, **Baseline profile**, level chosen from Annex A limits; ≤1080p30; width 80–1920, height 80–2032 (docs disagree: 2048) ✅ | SDP `profile-level-id` = Baseline (`42…`), `packetization-mode=1`; exact level byte read from the real SPS ❓ | 14, 27, 35 |
-| Encoder budget | Documented performance is **one 1080p30 stream** (≈ 62 Mpixel/s); fps scales down with total pixels ✅ | Two independent 1080p30 encodes are not available → stream and record **share one encode** | 30, 45, C1 |
+| Encoder budget | Documented performance is **one 1080p30 stream** (≈ 62 Mpixel/s); fps scales down with total pixels ✅ | Two independent 1080p30 encodes are not available → stream and record **share one encode** | 30, 42, C1 |
 | Encoder input | YUV420 (`O_UYY_E_VYY`), also UYVY/VUY/BGR888/RGB565 on chip rev ≥ 3.0 (ours is v3.2) ✅. Buffers must be **DMA-reachable and cache-line aligned** (64 B internal, 128 B PSRAM) ✅ | Camera → ISP (YUV420) → encoder; our code never touches raw frames | 37 |
 | Encoder output | One buffer per frame, with `frame_type` (IDR/I/P), `pts`, `dts` ✅. **SPS + PPS on every IDR** ✅. Annex-B start codes ❓, slices per frame / max NAL size ❓ | `MediaSource` delivers whole frames + type + timestamp. Assume one big slice per frame → **FU-A is the main path**; still cache SPS/PPS (they change when fps changes) | 27, 30 |
 | Keyframe on demand | `esp_h264_enc_force_idr()` since **1.3.7**: next frame is IDR, GOP unchanged, non-blocking, thread-safe ✅. The `/dev/video11` V4L2 encoder exposes only I-period, bitrate, min/max QP — **no force-key-frame control** ✅ | PLI → `MediaSource::request_keyframe()` → `force_idr()`. Use `esp_h264` directly (≥ 1.5.1), not the V4L2 M2M node. esp-matter's camera example pins 1.0.4, which lacks it | 33, 37 |
 | Rate control | `bitrate`, `qp_min`, `qp_max`; `set_bitrate` / `set_fps` / `set_gop` at **runtime** ✅. `set_fps` regenerates SPS/PPS ✅. Blog's ladder: < 1 Mbps → 800 k/15 fps, < 3 Mbps → 2 M/25 fps, else 4 M/30 fps | BWE → `MediaSource::set_bitrate()`; packetizer must accept new SPS/PPS mid-stream | 29, 37, B1 |
 | Overflow | Coded frame larger than the output buffer → `ESP_H264_ERR_OVERFLOW`, encoder **forces the next frame to IDR** ✅ | Size the output buffer for worst-case IDR; treat overflow as "frame lost, keyframe coming" | 37 |
-| Dual stream | Two streams from one source (documented example: 1080p + 480p); **same GOP (and fps) for both**; fps cost of the second stream ❓ | Fits Matter multi-stream (`m=` line per stream); `MaxConcurrentEncoders` = 2 | 35, 46, 49 |
+| Dual stream | Two streams from one source (documented example: 1080p + 480p); **same GOP (and fps) for both**; fps cost of the second stream ❓ | Fits Matter multi-stream (`m=` line per stream); `MaxConcurrentEncoders` = 2 | 35, 44, 49 |
 | Timestamps | Encoder passes through the `pts` we give it ✅; `v4l2_buffer.timestamp` clock ❓ | Stamp frames at `DQBUF` with `platform::now_ms()` (monotonic); RTP timestamp and A/V sync derive from that capture time | 31, 40 |
-| Memory | Hardware encoder ≈ 140 KB at 1080p ✅. `esp_peer` (Espressif's own stack) ≈ 60 KB per connection; its defaults: send pool 400 KB, video jitter cache 400 KB, 3 resends ✅ | Targets for the Step 51 comparison; first sizing for our retransmission buffer | 34, 51 |
+| Memory | Hardware encoder ≈ 140 KB at 1080p ✅. `esp_peer` (Espressif's own stack) ≈ 60 KB per connection; its defaults: send pool 400 KB, video jitter cache 400 KB, 3 resends ✅ | Targets for the Step 52 comparison; first sizing for our retransmission buffer | 34, 52 |
 | DTLS on IDF | `CONFIG_MBEDTLS_SSL_PROTO_DTLS`, `CONFIG_MBEDTLS_SSL_DTLS_SRTP`; on IDF 6 also `CONFIG_MBEDTLS_X509_CREATE_C` ✅ | Add to the board/app defaults when DTLS arrives | 19–21, 36 |
 | Flash encryption | Encoder buffers in PSRAM must come from the unencrypted region (`CONFIG_SPIRAM_ENC_EXEMPT`) ✅ | Product-hardening note | 37 |
 
@@ -259,7 +259,7 @@ if Push AV is wanted.
   together with Matter is unmeasured.
 - An SFU only fits Matter as a **controller** (an ecosystem hub, or any third-party Camera Controller the
   user adds). Then the camera carries one session per ecosystem, not per viewer. No neutral SFU can sit
-  between ecosystems, so the camera still needs a few sessions of its own (Step 45).
+  between ecosystems, so the camera still needs a few sessions of its own (Step 42).
 - The P4 has no hardware H.264 decoder: video playback on the P4 is out of scope.
 
 **Open questions (not answered by reading code):** how much a pre-certified chip shortens Matter
@@ -274,7 +274,7 @@ src/                      generic WebRTC stack — portable C++, no Matter, no E
   platform/               the only OS-specific code (POSIX / ESP-IDF)
   pc/                     Signaling + PeerConnection interfaces, messages, bridge        (Steps 17a–17b)
   link/                   links under the bridge: in-process, local socket               (Step 17b)
-  harness/                WebSocket signaling part for tests (desktop, and the P4 until Step 48)
+  harness/                WebSocket signaling part for tests (desktop, and the P4 until Step 43)
   mp4/ hls/ dash/ http2/    the CMAF recorder (library cmaf_recorder) — no WebRTC, no Matter (track C1)
 examples/matter_push_av/  Matter's Push AV upload rules, as a user of the recorder           (C1.15)
 apps/  web/  tests/       desktop programs, WebSocket harness, test pages, unit tests
@@ -282,8 +282,8 @@ esp32/
   boards/                 board configs (P4 + C6 core board)
   components/wr/          src/ built as an ESP-IDF component
   components/wr_media/    ESP-specific media: camera + hardware encoder, mic, speaker   (Steps 35–41)
-  components/wr_matter/   Matter adapter: cluster delegates → generic PeerConnection API (Step 48)
-  matter_camera/          the camera application                                         (Steps 48–50)
+  components/wr_matter/   Matter adapter: cluster delegates → generic PeerConnection API (Step 43)
+  matter_camera/          the camera application                                         (Steps 43–45, 51)
 ```
 
 Dependencies point one way: the adapter knows Matter and the stack; the stack knows neither Matter nor ESP-IDF.
@@ -311,7 +311,7 @@ Dependencies point one way: the adapter knows Matter and the stack; the stack kn
 | **8** ✅ | Remove exceptions, add `platform/` (socket, time, random, log) | ESP-IDF C++ support docs | Builds with `-fno-exceptions -fno-rtti` |
 | **9** ✅ | 🎯 `stun_probe` as an ESP-IDF app over Wi-Fi | ESP-IDF Wi-Fi station example | ESP32 prints its public IP |
 
-## A3 — Signaling  *(generic; the test harness — desktop, and the P4 until Step 48)*
+## A3 — Signaling  *(generic; the test harness — desktop, and the P4 until Step 43)*
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
@@ -390,30 +390,41 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 | **40** | A/V sync: RTP ↔ NTP in SR | RFC 3550 §6.4.1 | Lips match |
 | **41** | P4 microphone and speaker (Opus), FreeRTOS task split, Wi-Fi power save off | — | Two-way audio with the live camera, stable latency |
 
-## A10 — TURN  *(viewer on cellular, camera at home)*
+## A10 — Several viewers  *(moved before TURN, 2026-12-06: a home camera serves the family before it serves a phone on cellular)*
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **42** | Multiple viewers on one shared stream: frame bus → N sessions, per-session SRTP, stream reference count, IDR on join | 3 viewers of the 1080p30 camera at once |
+
+## A11 — Matter, in the home  *(moved before TURN, 2026-12-06: in-home Matter needs no STUN/TURN — host candidates only)*
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **43** | **Matter adapter** (`esp32/components/wr_matter`, outside the stack): WebRTC Transport **Provider** server + **Requestor** client delegates translate commands to the generic API — `ProvideOffer` → `set_remote_description` + `create_answer` → `Answer`; `SolicitOffer` → `create_offer` → `Offer`, then `ProvideAnswer`; `ProvideICECandidates`/`ICECandidates` ↔ `add_ice_candidate`/`on_ice_candidate`; `EndSession`/`End` ↔ `close(reason)`. Session-ID table, CurrentSessions, EndReason mapping live here | Offer/answer via Matter commands |
+| **44** | **Camera AV Stream Management**: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
+| **45** | End-to-end with `matterjs-camera-viewer`, **in-home** (host candidates, no STUN/TURN) | 🎉 **Your stack, a Matter camera** (in the home) |
+
+## A12 — TURN  *(viewer on cellular, camera at home)*
 
 | # | Build | Read | ✅ Done when |
 |---|---|---|---|
-| **42** | TURN server: Allocate + long-term auth (`md5`), Refresh | RFC 8656 §5–7, RFC 8489 §9.2 | Chrome gets `relay` candidates |
-| **43** | Permissions, Send/Data, ChannelBind/ChannelData | RFC 8656 §9–12 | Two browsers call through YOUR relay |
-| **44** | TURN **client** in your ICE agent | RFC 8656 | 🎉 Your peer ↔ Chrome, relay only |
+| **46** | TURN server: Allocate + long-term auth (`md5`), Refresh | RFC 8656 §5–7, RFC 8489 §9.2 | Chrome gets `relay` candidates |
+| **47** | Permissions, Send/Data, ChannelBind/ChannelData | RFC 8656 §9–12 | Two browsers call through YOUR relay |
+| **48** | TURN **client** in your ICE agent | RFC 8656 | 🎉 Your peer ↔ Chrome, relay only |
 
-## A11 — Camera sessions
-
-| # | Build | ✅ Done when |
-|---|---|---|
-| **45** | Multiple viewers on one shared stream: frame bus → N sessions, per-session SRTP, stream reference count, IDR on join | 3 viewers of the 1080p30 camera at once |
-| **46** | Multi-stream: several video/audio streams per session (own `m=`/SSRC, `a=rid`), dual encoder, **RFC 7728 pause/resume**, `a=inactive` start | Viewer pauses/resumes a stream without renegotiation |
-| **47** | ICE restart (network change), teardown (`EndSession`/`End` + EndReason) | Survives Wi-Fi reconnect |
-
-## A12 — Matter
+## A13 — Camera sessions
 
 | # | Build | ✅ Done when |
 |---|---|---|
-| **48** | **Matter adapter** (`esp32/components/wr_matter`, outside the stack): WebRTC Transport **Provider** server + **Requestor** client delegates translate commands to the generic API — `ProvideOffer` → `set_remote_description` + `create_answer` → `Answer`; `SolicitOffer` → `create_offer` → `Offer`, then `ProvideAnswer`; `ProvideICECandidates`/`ICECandidates` ↔ `add_ice_candidate`/`on_ice_candidate`; `EndSession`/`End` ↔ `close(reason)`. Session-ID table, CurrentSessions, EndReason mapping live here | Offer/answer via Matter commands |
-| **49** | **Camera AV Stream Management**: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
-| **50** | End-to-end with `matterjs-camera-viewer`: **in-home** (host candidates, no STUN/TURN), then **out-of-home** (ICEServers from the command) | 🎉 **Your stack, a Matter camera** |
-| **51** | Compare with esp-matter camera (KVS) on the same P4: module map, flash/RAM/PSRAM, time-to-first-frame | Numbers in Log |
+| **49** | Multi-stream: several video/audio streams per session (own `m=`/SSRC, `a=rid`), dual encoder, **RFC 7728 pause/resume**, `a=inactive` start | Viewer pauses/resumes a stream without renegotiation |
+| **50** | ICE restart (network change), teardown (`EndSession`/`End` + EndReason) | Survives Wi-Fi reconnect |
+
+## A14 — Matter, out of home
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **51** | Matter **out-of-home**: ICEServers and ICETransportPolicy from the command (Step 48's TURN client, `turns:` checked against the CAID root), with `matterjs-camera-viewer` on another network | 🎉 **A Matter camera viewed from outside the home** |
+| **52** | Compare with esp-matter camera (KVS) on the same P4: module map, flash/RAM/PSRAM, time-to-first-frame | Numbers in Log |
 
 ---
 
@@ -523,7 +534,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **C1.22** | Transports and triggers: allocate / modify / deallocate, active / inactive, command, continuous, motion timing, expiry, 5-minute sessions, session number stored | Unit tests with a fake clock for every rule in the spec's command sections |
 | **C1.23** | Upload queue: never blocks the frame bus, bounded memory, what happens when the upload stalls, cancel on Inactive | Upload throttled to half the bitrate: live path unaffected, recording degrades as designed |
 | **C1.24** | On the P4 *(needs Steps 35–37)*: file source, then camera; hardware AES for TLS | **1080p30 live view and 1080p30 recording upload at the same time**, from one encode |
-| **C1.25** | Matter *(needs Steps 48–49)*: Push AV Stream Transport, TLS Client Management, TLS Certificate Management; in the split: the link messages | A controller allocates a transport and the recording arrives |
+| **C1.25** | Matter *(needs Steps 43–44)*: Push AV Stream Transport, TLS Client Management, TLS Certificate Management; in the split: the link messages | A controller allocates a transport and the recording arrives |
 | **C1.26** | Motion trigger and zones (Zone Management) | A motion-triggered clip with pre-roll |
 | **C1.27** | Adapter for the KVS port's `media_stream` (v1.0.0-rc1 or later, *can follow C1.24*): an encoded-frame sink (`video_sink.h`) that copies each frame and calls `push_frame`; keyframe requests → `video_capture_request_keyframe()`; holds the capture pipeline for pre-roll through its reference-counted start / stop. Lives outside the recorder; the recorder gains no dependency | A KVS example records to `push_av_server` while a viewer watches; CPU, memory and live frame rate during an upload measured next to our own stack on the same P4 |
 
@@ -538,7 +549,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **S3** | Steps 30–31: frame type, frame bus, capture time | C1.20 |
 | **S4** | Step 38: Opus frames | C1.13 |
 | **S5** | Steps 35–37: P4 camera | C1.24 |
-| **S6** | Steps 48–49: Matter adapter, Camera AV Stream Management | C1.25 |
+| **S6** | Steps 43–44: Matter adapter, Camera AV Stream Management | C1.25 |
 
 Steps 26–27 depend on nothing in Steps 18–25. If Push AV reaches S1 first, Track A takes them next.
 In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (C1.2).
@@ -719,9 +730,9 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 | Area | Concepts | Where |
 |---|---|---|
 | Transport | UDP, event loop, single-port demux | 1, 18 |
-| NAT traversal | STUN, srflx, TURN (UDP), relay · TURN TCP/TLS, ICE-TCP | 2–7, 42–44 · B4 |
-| ICE | gathering, priorities, checks, roles, nomination, trickle, consent, restart · mDNS | 15–17, 47 · B4 |
-| Signaling | offer/answer (JSEP), SDP, BUNDLE, `a=rid`, generic signaling, Matter adapter · renegotiation | 10–14, 48 · B5 |
+| NAT traversal | STUN, srflx, TURN (UDP), relay · TURN TCP/TLS, ICE-TCP | 2–7, 46–48 · B4 |
+| ICE | gathering, priorities, checks, roles, nomination, trickle, consent, restart · mDNS | 15–17, 50 · B4 |
+| Signaling | offer/answer (JSEP), SDP, BUNDLE, `a=rid`, generic signaling, Matter adapter · renegotiation | 10–14, 43 · B5 |
 | Security | DTLS & roles, certificates, fingerprints, DTLS-SRTP, SRTP/SRTCP, replay · GCM | 19–22 · B5 |
 | Media transport | RTP, RTCP (SR/RR/SDES/compound), SSRC, timestamps · header extensions | 30–32 · B1 |
 | Reliability | NACK retransmit, PLI/FIR · RTX, FEC | 33–34 · B1 |
@@ -730,8 +741,8 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 | Video encoding | YUV, transform + quantisation, motion compensation, I/P/B, GOP, Exp-Golomb, NAL/SPS/PPS, rate control, own I_PCM encoder, P4 hardware encoder | 23–29, 35 |
 | Receive pipeline | audio jitter buffer, A/V sync · video jitter buffer, frame assembly, DTX | 39–40 · B2, B5 |
 | DataChannel | SCTP, TSN/SACK, partial reliability, DCEP, fragmentation, stream reset | B3 |
-| Multi-stream / multi-party | multiple viewers, multi-stream, RFC 7728 pause/resume · SFU, simulcast, SVC | 45–46 · B6 |
-| Embedded + Matter | ESP-IDF port, HW encoder/crypto, Matter camera clusters, split mode | 8–9, 35–37, 41, 48–51 · B7 |
+| Multi-stream / multi-party | multiple viewers, multi-stream, RFC 7728 pause/resume · SFU, simulcast, SVC | 42, 49 · B6 |
+| Embedded + Matter | ESP-IDF port, HW encoder/crypto, Matter camera clusters, split mode | 8–9, 35–37, 41, 43–45, 51–52 · B7 |
 | Recording / upload | frame bus, pre-roll, HTTP/2, TLS client certs, CMAF/fMP4, DASH-IF ingest | 30 · C1 |
 | End-to-end encryption | SFrame | C2 |
 
@@ -747,8 +758,9 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - [ ] Chrome plays H.264 from your peer (Step 31)
 - [ ] Live 1080p30 camera from the ESP32-P4 in Chrome (Step 37)
 - [ ] Two-way audio (Step 39)
-- [ ] Connection through your TURN relay (Step 44)
-- [ ] **Your stack, a Matter camera (Step 50)**
+- [ ] Connection through your TURN relay (Step 48)
+- [ ] **Your stack, a Matter camera, in the home (Step 45)**
+- [ ] A Matter camera viewed from outside the home (Step 51)
 - [ ] B1 Quality · [ ] B2 Video receive · [ ] B3 DataChannel · [ ] B4 Connectivity · [ ] B5 Session · [ ] B6 Multi-party · [ ] B7 Codecs + split mode — **all required**
 - [ ] C1 Push AV: 1080p30 live + recording together · [ ] C2 SFrame — future
 
@@ -875,7 +887,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - "Matter-centric" = the stack has every capability a Matter camera needs, not Matter's names. The desktop WebSocket harness uses neutral JSON messages and exercises the same three flows.
 
 ### Step 11 — WebSocket (handshake, frames, masking)
-- Where it fits: WebRTC does not define how offer, answer and candidates travel. WebSocket is our **test** signaling pipe (desktop, and on the P4 until the Matter adapter of Step 48 replaces it with Matter commands). It is not part of the stack.
+- Where it fits: WebRTC does not define how offer, answer and candidates travel. WebSocket is our **test** signaling pipe (desktop, and on the P4 until the Matter adapter of Step 43 replaces it with Matter commands). It is not part of the stack.
 - Why not plain HTTP: HTTP is request → response, so the server cannot speak first. A WebSocket is one TCP connection that stays open and carries **messages** in both directions at any time — what trickle ICE needs.
 - It starts as HTTP: `GET` with `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, `Sec-WebSocket-Key` (16 random bytes, Base64). The server answers `101 Switching Protocols` with `Sec-WebSocket-Accept = base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`. That proves the server understood WebSocket; it is not security.
 - After the 101 the same TCP connection carries **frames**: byte 0 = FIN + 3 reserved bits + 4-bit opcode; byte 1 = MASK bit + 7-bit length; length 126 → 16 more bits, 127 → 64 more bits; then a 4-byte mask key (if MASK); then the payload. This is the framing answer to "TCP has no boundaries" again.
