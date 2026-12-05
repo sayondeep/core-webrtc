@@ -104,6 +104,9 @@ add_library(wr_video STATIC
   src/video/color.cpp
   src/video/layout.cpp
   src/video/pattern.cpp
+  # Step 24 — the 4x4 integer transform, quantisation, PSNR
+  src/video/transform.cpp
+  src/video/spatial.cpp
 )
 target_link_libraries(wr_video PUBLIC wr_base)
 
@@ -165,6 +168,7 @@ add_executable(tests
   tests/test_dtls_keys.cpp
   tests/test_srtp.cpp
   tests/test_video.cpp
+  tests/test_transform.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -205,6 +209,8 @@ target_link_libraries(dtls_keys wr)
 
 add_executable(yuv_pattern apps/yuv_pattern.cpp) # Step 23: raw YUV 4:2:0 frames of a moving test pattern
 target_link_libraries(yuv_pattern wr_video)
+add_executable(transform_lab apps/transform_lab.cpp) # Step 24: one frame through the 4x4 transform at several QPs
+target_link_libraries(transform_lab wr_video)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)

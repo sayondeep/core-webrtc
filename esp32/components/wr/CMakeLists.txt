@@ -38,6 +38,8 @@ idf_component_register(
     ${WR_ROOT}/src/video/color.cpp
     ${WR_ROOT}/src/video/layout.cpp
     ${WR_ROOT}/src/video/pattern.cpp
+    ${WR_ROOT}/src/video/transform.cpp
+    ${WR_ROOT}/src/video/spatial.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   # REQUIRES (public): whoever requires wr also sees wr_base's headers.

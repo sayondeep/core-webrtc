@@ -32,6 +32,7 @@ idf_component_register(
     ${ROOT}/tests/test_dtls_keys.cpp
     ${ROOT}/tests/test_srtp.cpp
     ${ROOT}/tests/test_video.cpp
+    ${ROOT}/tests/test_transform.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS
