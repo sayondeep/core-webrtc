@@ -97,6 +97,16 @@ add_library(wr_signaling STATIC
 )
 target_link_libraries(wr_signaling PUBLIC wr_link)
 
+# Raw video (Step 23 onwards: YUV frames, test pictures, layouts). Pictures,
+# not networking: links only wr_base, so encoders, analyzers and the CMAF
+# recorder can use it without the stack.
+add_library(wr_video STATIC
+  src/video/color.cpp
+  src/video/layout.cpp
+  src/video/pattern.cpp
+)
+target_link_libraries(wr_video PUBLIC wr_base)
+
 # The WebRTC stack: one static library that grows step by step.
 add_library(wr STATIC
   # Step 3 — STUN message parsing
@@ -132,7 +142,7 @@ add_library(wr STATIC
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
-target_link_libraries(wr PUBLIC wr_signaling wr_link wr_base)
+target_link_libraries(wr PUBLIC wr_signaling wr_link wr_video wr_base)
 
 # Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
 add_executable(tests
@@ -154,6 +164,7 @@ add_executable(tests
   tests/test_dtls.cpp
   tests/test_dtls_keys.cpp
   tests/test_srtp.cpp
+  tests/test_video.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -191,6 +202,9 @@ target_link_libraries(dtls_cert wr)
 
 add_executable(dtls_keys apps/dtls_keys.cpp) # Step 21: one handshake over UDP, the SRTP keys (check against OpenSSL)
 target_link_libraries(dtls_keys wr)
+
+add_executable(yuv_pattern apps/yuv_pattern.cpp) # Step 23: raw YUV 4:2:0 frames of a moving test pattern
+target_link_libraries(yuv_pattern wr_video)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
