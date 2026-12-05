@@ -27,6 +27,7 @@ idf_component_register(
     ${WR_ROOT}/src/h264/pps.cpp
     ${WR_ROOT}/src/h264/slice.cpp
     ${WR_ROOT}/src/h264/access_unit.cpp
+    ${WR_ROOT}/src/h264/pcm_encoder.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   # REQUIRES (public): whoever requires wr_base can use Mbed TLS too (Step 19) —

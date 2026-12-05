@@ -38,6 +38,7 @@ idf_component_register(
     ${ROOT}/tests/test_motion.cpp
     ${ROOT}/tests/test_bits.cpp
     ${ROOT}/tests/test_h264.cpp
+    ${ROOT}/tests/test_pcm_encoder.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS
