@@ -35,6 +35,11 @@ idf_component_register(
     ${WR_ROOT}/src/srtp/session_keys.cpp
     ${WR_ROOT}/src/srtp/replay.cpp
     ${WR_ROOT}/src/srtp/srtp.cpp
+    ${WR_ROOT}/src/rtp/rtp.cpp
+    ${WR_ROOT}/src/rtp/h264_packetizer.cpp
+    ${WR_ROOT}/src/rtp/h264_depacketizer.cpp
+    ${WR_ROOT}/src/rtp/video_sender.cpp
+    ${WR_ROOT}/src/rtp/pcap.cpp
     ${WR_ROOT}/src/video/color.cpp
     ${WR_ROOT}/src/video/layout.cpp
     ${WR_ROOT}/src/video/pattern.cpp

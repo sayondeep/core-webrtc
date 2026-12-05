@@ -173,6 +173,13 @@ add_library(wr STATIC
   src/srtp/session_keys.cpp
   src/srtp/replay.cpp
   src/srtp/srtp.cpp
+  # Step 30b — RTP: header, H.264 packetiser and depacketiser (RFC 6184),
+  # one viewer's video sender (encrypt while copying), .pcap files
+  src/rtp/rtp.cpp
+  src/rtp/h264_packetizer.cpp
+  src/rtp/h264_depacketizer.cpp
+  src/rtp/video_sender.cpp
+  src/rtp/pcap.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
@@ -206,6 +213,7 @@ add_executable(tests
   tests/test_pcm_encoder.cpp
   tests/test_h264_stats.cpp
   tests/test_media.cpp
+  tests/test_rtp.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -260,6 +268,8 @@ add_executable(encoder_lab apps/encoder_lab.cpp) # Step 29: one clip through x26
 target_link_libraries(encoder_lab wr_base)
 add_executable(media_lab apps/media_lab.cpp) # Step 30a: sources, the frame bus, sinks joining and leaving, post()
 target_link_libraries(media_lab wr_media wr_video)
+add_executable(rtp_pcap apps/rtp_pcap.cpp) # Step 30b: frames -> RTP packets -> a .pcap for Wireshark, checked by depacketizing
+target_link_libraries(rtp_pcap wr)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
