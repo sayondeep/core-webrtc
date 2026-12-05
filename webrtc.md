@@ -353,7 +353,7 @@ Split on real hardware (SDIO link P4 ↔ C6, wake from deep sleep, other wires) 
 | # | Build | What you learn | ✅ Done when |
 |---|---|---|---|
 | **23** ✅ | Raw video by hand: a moving test pattern as **YUV 4:2:0** frames in a `.yuv` file | Pixels, RGB ↔ YUV, chroma subsampling, planar vs packed layouts (the P4 encoder's `O_UYY_E_VYY`), raw bitrate maths (1080p30 ≈ 746 Mbit/s → why we compress ~200:1) | `ffplay` shows your pattern |
-| **24** | Spatial compression on one frame: 4×4 integer transform + quantisation + inverse | Why smooth areas compress well, what **QP** does, blockiness, PSNR; "an I-frame is basically a JPEG" | Picture rebuilt at QP 20 / 30 / 40, with size estimate and PSNR |
+| **24** ✅ | Spatial compression on one frame: 4×4 integer transform + quantisation + inverse | Why smooth areas compress well, what **QP** does, blockiness, PSNR; "an I-frame is basically a JPEG" | Picture rebuilt at QP 20 / 30 / 40, with size estimate and PSNR |
 | **25** | Temporal compression: block-matching motion search between two frames, vectors + residual | **I / P / B frames**, motion vectors, GOP, why an **IDR** resets everything, why one lost packet corrupts the picture until the next keyframe (→ NACK, PLI) | Frame 2 rebuilt from frame 1; "drop a block" shows error spreading |
 | **26** | Bit reader + **Exp-Golomb** (`ue(v)`, `se(v)`) | How H.264 packs syntax into bits; CAVLC vs CABAC (Baseline = CAVLC only) | Unit tests against the spec's Exp-Golomb table |
 | **27** | **H.264 analyzer**: Annex-B start codes, NAL header, emulation-prevention bytes, access units; parse **SPS / PPS / slice header** | NAL types (SPS 7, PPS 8, IDR 5, slice 1, SEI 6), `profile_idc` / `level_idc`, resolution and cropping; where SDP's `profile-level-id` comes from | Prints profile, level, resolution and a per-frame table (type, size) for any `.h264` file |
@@ -1103,3 +1103,26 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - In the product our code never touches pixels: sensor (Bayer RAW10) → P4 ISP → YUV 4:2:0 in O_UYY_E_VYY → hardware H.264 encoder, passed by pointer; the browser converts back to RGB.
 - New library `wr_video` (links only `wr_base`): encoders, analyzers and the recorder can use it without the stack.
 - 282 tests (Mac with `-Werror` and ASan + UBSan; P4); recorder-only 88.
+
+### Step 24 — Spatial compression: the 4×4 transform and QP
+- **The transform** (`video/transform.h`): H.264's 4×4 integer core transform, `W = Cf · X · Cfᵀ` with rows (1 1 1 1), (2 1 −1 −2), (1 −1 −1 1), (1 −2 2 −1). The rows are orthogonal but not of equal length (4, 10, 4, 10); that scaling is folded into the quantiser, so the transform needs only adds and shifts. Integer, so encoder and decoder rebuild exactly the same pixels (no drift, unlike floating-point DCT). Implemented as butterflies; a test checks them against the matrix.
+- **What it does**: it moves a block's energy into a few numbers. A flat block becomes one DC value and 15 zeros; smooth blocks keep a few low-frequency values; only edges and texture need high frequencies.
+- **Quantisation is where the information is lost**: `level = sign · ((|W| · MF + f) >> (15 + QP/6))`. The step size doubles every 6 QP (QP 0–51). `f = 2^qbits/3` is a **dead zone**: values up to 2/3 of a step become 0 rather than 1/2, because zeros are cheap to send. Dequantise: `level · V · 2^(QP/6)`; inverse transform per §8.5.12.2 with `(x + 32) >> 6`. MF and V tables from the standard; a test checks that V matches the published Qstep · PF · 64.
+- **The edge block** (x 146, y 146): pixels `146 146 16 16` come back as `144 108 36 0` at QP 51. Too few levels remain to describe a sharp edge, so it rings and smears. The grey ramp bands into 4 steps at QP 51: a smooth gradient becomes a staircase.
+- **Results** (frame 42, 640×360, size estimated from Exp-Golomb lengths, not real CAVLC):
+
+  | QP | estimate | vs raw | PSNR Y |
+  |---|---|---|---|
+  | 10 | 353 kbit | 7.8:1 | 63.5 dB |
+  | 20 | 280 kbit | 9.9:1 | 51.1 dB |
+  | 30 | 220 kbit | 12.6:1 | 41.5 dB |
+  | 40 | 158 kbit | 17.5:1 | 34.3 dB |
+  | 51 | 103 kbit | 26.8:1 | 22.4 dB |
+
+- **Compared with x264** (intra only, baseline, same QPs): 20 / 18 / 16 / 14 kbit at 60.1 / 54.4 / 44.5 / 32.3 dB, i.e. 10–14× fewer bits and ~10 dB better. The difference is **prediction**: x264 codes each block as the difference from its neighbours, which is mostly zero; we code pixel − 128. The transform alone gives ~10:1; prediction (within the frame, then across frames in Step 25) gives the rest.
+- Chroma uses a lower QP from Table 8-15 (chroma_qp): the eye notices colour blur less, but chroma is already subsampled.
+- `./build/transform_lab --qp 20,30,40` writes the rebuilt frames as .yuv and .ppm files, plus 8× zooms of one block, and prints the table; `--block X Y` prints one block through every stage.
+- **On the P4 none of this runs in our code**: the hardware H.264 encoder does transform, quantisation, prediction and entropy coding in silicon. Step 24 explains its settings: QP min/max, rate control (moving along the table above), blockiness at low bitrate, banding in smooth areas.
+- Bugs found: UBSan flagged `level << (QP/6)` for negative levels (left shift of a negative number is undefined before C++20): now a multiplication. The flat-block test first assumed an error of at most half a step; the dead zone allows 2/3.
+- Open: one P4 run stopped after `pc_srtp_media_flows_when_the_camera_is_the_dtls_server`, and one Mac run had 1 failure during a concurrent ASan build; neither reproduced in 6 Mac + 4 P4 runs. Test output is kept from now on, to name the test if it happens again.
+- 294 tests (Mac with `-Werror` and ASan + UBSan; P4); recorder-only 88. `transform_lab` links only `wr_video` and `wr_base`.
