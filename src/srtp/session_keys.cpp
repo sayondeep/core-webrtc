@@ -11,40 +11,52 @@ void secure_wipe(void* p, size_t n) {
 
 // ---------------------------------------------------------------- AES-CM
 
-bool aes_cm_xor(const Aes128& cipher, const uint8_t iv[16], const uint8_t* data_in, uint8_t* data_out, size_t len) {
-  constexpr size_t kMaxBlocks = 65536;  // the 16 zero bits at the end of the IV
-  if (!cipher.has_key() || len > kMaxBlocks * Aes128::kBlockSize) return false;
+// Step 22 made the keystream in chunks for one buffer; Step 30b keeps the
+// chunk between calls, so a payload can arrive in pieces.
+AesCmStream::AesCmStream(const Aes128& cipher, const uint8_t iv[16]) : cipher_(cipher) {
+  std::memcpy(counter_, iv, 16);  // the counter: IV, IV + 1, IV + 2 ... as a 128-bit big-endian number
+  if (!cipher_.has_key()) ok_ = false;
+}
 
-  // The counter: IV, IV + 1, IV + 2 ... as a 128-bit big-endian number.
-  uint8_t counter[16];
-  std::memcpy(counter, iv, 16);
+AesCmStream::~AesCmStream() { secure_wipe(stream_, sizeof stream_); }  // keystream = plaintext XOR ciphertext
 
+bool AesCmStream::refill() {
   // A few blocks per library call: one call per block would spend more time
   // in the call than in AES. 16 blocks = 256 bytes of counters + 256 of
   // keystream on the stack (task stacks on the ESP32 are a few kB).
-  constexpr size_t kChunkBlocks = 16;
+  constexpr size_t kMaxBlocks = 65536;  // the 16 zero bits at the end of the IV
+  if (blocks_made_ + kChunkBlocks > kMaxBlocks) return ok_ = false;
   uint8_t counters[kChunkBlocks * 16];
-  uint8_t stream[kChunkBlocks * 16];
-
-  bool ok = true;
-  size_t done = 0;
-  while (done < len) {
-    size_t n = len - done < sizeof stream ? len - done : sizeof stream;
-    size_t blocks = (n + 15) / 16;  // a last partial block still needs a whole AES block
-    for (size_t b = 0; b < blocks; b++) {
-      std::memcpy(counters + 16 * b, counter, 16);
-      for (int i = 15; i >= 0 && ++counter[i] == 0; i--) {
-      }  // + 1, carrying into the next byte up
-    }
-    if (!cipher.encrypt_blocks(counters, stream, 16 * blocks)) {
-      ok = false;
-      break;
-    }
-    for (size_t i = 0; i < n; i++) data_out[done + i] = uint8_t(data_in[done + i] ^ stream[i]);
-    done += n;  // the unused end of the last keystream block is thrown away
+  for (size_t b = 0; b < kChunkBlocks; b++) {
+    std::memcpy(counters + 16 * b, counter_, 16);
+    for (int i = 15; i >= 0 && ++counter_[i] == 0; i--) {
+    }  // + 1, carrying into the next byte up
   }
-  secure_wipe(stream, sizeof stream);  // keystream = plaintext XOR ciphertext: as good as the key for this packet
-  return ok;
+  if (!cipher_.encrypt_blocks(counters, stream_, sizeof stream_)) return ok_ = false;
+  blocks_made_ += kChunkBlocks;
+  used_ = 0;
+  return true;
+}
+
+bool AesCmStream::xor_into(const uint8_t* in, uint8_t* out, size_t len) {
+  while (ok_ && len > 0) {
+    if (used_ == sizeof stream_ && !refill()) break;
+    size_t n = sizeof stream_ - used_;
+    if (n > len) n = len;
+    for (size_t i = 0; i < n; i++) out[i] = uint8_t(in[i] ^ stream_[used_ + i]);
+    used_ += n;  // what is left of the chunk serves the next piece
+    in += n;
+    out += n;
+    len -= n;
+  }
+  return ok_;
+}
+
+bool aes_cm_xor(const Aes128& cipher, const uint8_t iv[16], const uint8_t* data_in, uint8_t* data_out, size_t len) {
+  constexpr size_t kMaxBlocks = 65536;
+  if (!cipher.has_key() || len > kMaxBlocks * Aes128::kBlockSize) return false;
+  AesCmStream ks(cipher, iv);
+  return ks.xor_into(data_in, data_out, len);
 }
 
 // ---------------------------------------------------------------- KDF (RFC 3711 §4.3.1)

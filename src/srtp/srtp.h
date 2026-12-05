@@ -90,6 +90,12 @@ struct PacketInfo {
   bool encrypted = true;   // RTCP: the E flag (RTP payloads are always encrypted)
 };
 
+// Step 30b — one piece of an RTP payload, wherever it lies in memory.
+struct Piece {
+  const uint8_t* data;
+  size_t size;
+};
+
 // The RTP header length (fixed 12 + CSRCs + extension), or 0 if the packet is
 // too short for what its header claims.
 size_t rtp_header_len(const uint8_t* p, size_t len);
@@ -111,6 +117,15 @@ class Sender {
   Status protect_rtp(Bytes& packet, PacketInfo* info = nullptr);
   Status protect_rtcp(Bytes& packet, PacketInfo* info = nullptr);
 
+  // Step 30b — ENCRYPT WHILE COPYING: build the packet in `out` and protect
+  // it in one pass. The header is copied in the clear; each payload piece is
+  // read once from wherever it lies (the shared frame, the packetiser's own
+  // FU-A / STAP-A bytes) and written encrypted; then the tag. The same bytes
+  // as copying the payload into `out` first and calling protect_rtp() on it,
+  // without the second pass over the payload. The frame is never written to.
+  Status protect_rtp_gather(const uint8_t* header, size_t header_len, const Piece* pieces, size_t count,
+                            uint8_t* out, size_t capacity, size_t& out_len, PacketInfo* info = nullptr);
+
   size_t stream_count() const { return rtp_.size() + rtcp_.size(); }
 
  private:
@@ -118,6 +133,11 @@ class Sender {
     uint32_t ssrc;
     IndexWindow window;
   };
+  // The checks and the index of an RTP packet about to be protected (both
+  // protect_rtp and protect_rtp_gather): the header is parsed, nothing changes yet.
+  Status rtp_index(const uint8_t* header, size_t header_len, size_t total_len, uint32_t& ssrc, uint64_t& index,
+                   Stream*& stream);
+  void rtp_accept(Stream* s, uint32_t ssrc, uint64_t index);
   SessionKeys keys_;
   std::vector<Stream> rtp_, rtcp_;
 };

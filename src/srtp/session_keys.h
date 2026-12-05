@@ -69,6 +69,35 @@ enum Label : uint8_t {
 // False if the cipher has no key, or len is over 65536 blocks.
 bool aes_cm_xor(const Aes128& cipher, const uint8_t iv[16], const uint8_t* data_in, uint8_t* data_out, size_t len);
 
+// Step 30b — the same keystream, used in pieces. An RTP payload is often not
+// one block of memory: a FU-A is 2 header bytes the packetiser made + a slice
+// of the frame; a STAP-A is sizes and NAL units in turn. Each piece is XORed
+// with the next bytes of ONE keystream, from wherever it lies, straight into
+// the packet buffer: encrypting while copying, one pass over the bytes.
+//   AesCmStream ks(cipher, iv);
+//   ks.xor_into(fu_header, out, 2);  ks.xor_into(frame + off, out + 2, n);
+// gives exactly what aes_cm_xor would give for the joined bytes.
+class AesCmStream {
+ public:
+  AesCmStream(const Aes128& cipher, const uint8_t iv[16]);
+  ~AesCmStream();
+  AesCmStream(const AesCmStream&) = delete;
+  AesCmStream& operator=(const AesCmStream&) = delete;
+  // XOR the next len bytes of keystream into in -> out (in == out is fine).
+  // False if the cipher has no key, the 65536-block limit is passed, or AES fails.
+  bool xor_into(const uint8_t* in, uint8_t* out, size_t len);
+
+ private:
+  static constexpr size_t kChunkBlocks = 16;  // AES blocks per library call
+  bool refill();
+  const Aes128& cipher_;
+  uint8_t counter_[16];
+  uint8_t stream_[kChunkBlocks * 16];
+  size_t used_ = sizeof stream_;  // keystream bytes of stream_ already used
+  size_t blocks_made_ = 0;
+  bool ok_ = true;
+};
+
 // The KDF above: out_len bytes of the session value with this label.
 bool derive(const uint8_t master_key[kMasterKeyLen], const uint8_t master_salt[kMasterSaltLen], uint8_t label,
             uint8_t* out, size_t out_len);

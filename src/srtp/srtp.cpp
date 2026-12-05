@@ -98,6 +98,41 @@ void Sender::clear() {
   rtcp_.clear();
 }
 
+Status Sender::rtp_index(const uint8_t* p, size_t header_len, size_t total_len, uint32_t& ssrc, uint64_t& index,
+                         Stream*& s) {
+  if (!ready()) return Status::NoKeys;
+  if (header_len < 12) return Status::TooShort;
+  if (p[0] >> 6 != 2) return Status::NotVersion2;
+  if (rtp_header_len(p, header_len) != header_len) return Status::BadHeader;
+
+  const uint16_t seq = uint16_t(p[2] << 8 | p[3]);
+  ssrc = be32(p + 8);
+  s = find(rtp_, ssrc);
+  IndexWindow fresh;
+  const IndexWindow& w = s ? s->window : fresh;
+  if (!s && rtp_.size() >= kMaxStreams) return Status::TooManyStreams;
+  (void)total_len;
+
+  // The sender works out the index exactly like the receiver will: the
+  // sequence number it chose, and its own count of wraps.
+  if (!w.estimate(seq, index)) return Status::TooOld;
+  if (index > kMaxRtpIndex) return Status::IndexExhausted;
+  switch (w.check(index)) {
+    case IndexWindow::Check::New: break;
+    case IndexWindow::Check::Duplicate: return Status::Replayed;  // would reuse a keystream
+    case IndexWindow::Check::TooOld: return Status::TooOld;
+  }
+  return Status::Ok;
+}
+
+void Sender::rtp_accept(Stream* s, uint32_t ssrc, uint64_t index) {
+  if (!s) {
+    rtp_.push_back({ssrc, IndexWindow()});
+    s = &rtp_.back();
+  }
+  s->window.accept(index);
+}
+
 Status Sender::protect_rtp(uint8_t* p, size_t& len, size_t capacity, PacketInfo* info) {
   if (!ready()) return Status::NoKeys;
   if (len < 12) return Status::TooShort;
@@ -106,23 +141,11 @@ Status Sender::protect_rtp(uint8_t* p, size_t& len, size_t capacity, PacketInfo*
   if (hdr == 0) return Status::BadHeader;
   if (capacity < len + kRtpOverhead) return Status::NoRoom;
 
-  const uint16_t seq = uint16_t(p[2] << 8 | p[3]);
-  const uint32_t ssrc = be32(p + 8);
-  Stream* s = find(rtp_, ssrc);
-  IndexWindow fresh;
-  const IndexWindow& w = s ? s->window : fresh;
-  if (!s && rtp_.size() >= kMaxStreams) return Status::TooManyStreams;
-
-  // The sender works out the index exactly like the receiver will: the
-  // sequence number it chose, and its own count of wraps.
+  uint32_t ssrc;
   uint64_t index;
-  if (!w.estimate(seq, index)) return Status::TooOld;
-  if (index > kMaxRtpIndex) return Status::IndexExhausted;
-  switch (w.check(index)) {
-    case IndexWindow::Check::New: break;
-    case IndexWindow::Check::Duplicate: return Status::Replayed;  // would reuse a keystream
-    case IndexWindow::Check::TooOld: return Status::TooOld;
-  }
+  Stream* s;
+  Status st = rtp_index(p, hdr, len, ssrc, index, s);
+  if (st != Status::Ok) return st;
 
   uint8_t iv[16];
   make_iv(keys_.rtp_salt, ssrc, index, iv);
@@ -134,11 +157,42 @@ Status Sender::protect_rtp(uint8_t* p, size_t& len, size_t capacity, PacketInfo*
   std::memcpy(p + len, tag.data(), kAuthTagLen);
   len += kRtpOverhead;
 
-  if (!s) {
-    rtp_.push_back({ssrc, IndexWindow()});
-    s = &rtp_.back();
+  rtp_accept(s, ssrc, index);
+  if (info) *info = {ssrc, index, true};
+  return Status::Ok;
+}
+
+Status Sender::protect_rtp_gather(const uint8_t* header, size_t header_len, const Piece* pieces, size_t count,
+                                  uint8_t* out, size_t capacity, size_t& out_len, PacketInfo* info) {
+  size_t payload = 0;
+  for (size_t i = 0; i < count; i++) payload += pieces[i].size;
+  const size_t len = header_len + payload;
+  if (capacity < len + kRtpOverhead) return Status::NoRoom;
+
+  uint32_t ssrc;
+  uint64_t index;
+  Stream* s;
+  Status st = rtp_index(header, header_len, len, ssrc, index, s);
+  if (st != Status::Ok) return st;
+
+  std::memcpy(out, header, header_len);  // the header travels in the clear
+  uint8_t iv[16];
+  make_iv(keys_.rtp_salt, ssrc, index, iv);
+  AesCmStream ks(keys_.rtp_cipher, iv);
+  size_t at = header_len;
+  for (size_t i = 0; i < count; i++) {
+    // Read from the piece, write ciphertext into the packet: one pass.
+    if (!ks.xor_into(pieces[i].data, out + at, pieces[i].size)) return Status::CryptoError;
+    at += pieces[i].size;
   }
-  s->window.accept(index);
+
+  uint8_t roc[4];
+  put_be32(roc, uint32_t(index >> 16));
+  Sha1::Digest tag = keys_.rtp_auth.mac(out, len, roc, sizeof roc);
+  std::memcpy(out + len, tag.data(), kAuthTagLen);
+  out_len = len + kRtpOverhead;
+
+  rtp_accept(s, ssrc, index);
   if (info) *info = {ssrc, index, true};
   return Status::Ok;
 }
