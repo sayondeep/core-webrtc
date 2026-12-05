@@ -62,6 +62,8 @@ add_library(wr_base STATIC
   src/h264/access_unit.cpp
   # Step 28 — our own encoder: SPS/PPS writers, I_PCM and skipped macroblocks
   src/h264/pcm_encoder.cpp
+  # Step 29 — stream statistics: bitrate, keyframe spikes, reordering, RTP packets per frame
+  src/h264/stats.cpp
 )
 target_include_directories(wr_base PUBLIC src)
 # PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
@@ -186,6 +188,7 @@ add_executable(tests
   tests/test_bits.cpp
   tests/test_h264.cpp
   tests/test_pcm_encoder.cpp
+  tests/test_h264_stats.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -236,6 +239,8 @@ add_executable(h264_info apps/h264_info.cpp) # Step 27: what is inside an H.264 
 target_link_libraries(h264_info wr_base)
 add_executable(h264_encode apps/h264_encode.cpp) # Step 28: our own H.264 encoder (I_PCM + skipped macroblocks)
 target_link_libraries(h264_encode wr_video)
+add_executable(encoder_lab apps/encoder_lab.cpp) # Step 29: one clip through x264 (ffmpeg) at many settings, measured
+target_link_libraries(encoder_lab wr_base)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
