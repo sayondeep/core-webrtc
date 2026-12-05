@@ -41,4 +41,5 @@ idf_component_register(
     esp_hw_support  # platform::fill_random() -> esp_fill_random()
     lwip        # BSD sockets
     esp_netif   # platform::local_ipv4_addresses()
+    pthread     # platform::start_thread() -> esp_pthread_set_cfg()
 )

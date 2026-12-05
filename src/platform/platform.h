@@ -13,12 +13,15 @@
 //   - secure random bytes (ICE ufrag/pwd, STUN transaction IDs, DTLS, SRTP)
 //   - monotonic clock (timers, RTT, retransmission, pacing)
 //   - the list of network interfaces (ICE host candidates, Step 15)
+//   - threads: stack size, priority and name (Step 30a)
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace wr::platform {
@@ -33,6 +36,21 @@ void fill_random(uint8_t* out, size_t len);
 //   macOS/Linux : std::chrono::steady_clock
 //   ESP32       : esp_timer_get_time() (µs since boot)
 int64_t now_ms();
+
+// Step 30a — the same clock in microseconds. Frames are stamped with it when
+// they are captured: one tick of RTP's 90 kHz video clock is 11 µs, so
+// milliseconds are too coarse.
+int64_t now_us();
+
+// Step 30a — start a thread (the camera / encoder task, later the audio task).
+// On the desktop a plain std::thread. On ESP-IDF std::thread is a FreeRTOS
+// task underneath, created with the pthread component's defaults (3 KB of
+// stack, priority 5): far too little stack for an encoder. So the stack size,
+// priority and name are set first (esp_pthread_set_cfg) — the task shows up
+// under that name in the FreeRTOS task list. Join it as usual.
+//   stack_bytes  ignored on the desktop (threads get megabytes there)
+//   priority     FreeRTOS priority (higher runs first); ignored on the desktop
+std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn);
 
 // Step 15 — one usable IPv4 address of this machine: an ICE host candidate.
 struct LocalAddress {

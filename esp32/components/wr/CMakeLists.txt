@@ -46,6 +46,7 @@ idf_component_register(
   # REQUIRES (public): whoever requires wr also sees wr_base's headers.
   REQUIRES
     wr_base
+    wr_media    # Step 30: frames and the frame bus (30b packetises them)
   PRIV_REQUIRES
     lwip        # src/stun/message.cpp uses the socket address headers
 )

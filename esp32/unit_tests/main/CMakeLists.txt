@@ -40,12 +40,14 @@ idf_component_register(
     ${ROOT}/tests/test_h264.cpp
     ${ROOT}/tests/test_pcm_encoder.cpp
     ${ROOT}/tests/test_h264_stats.cpp
+    ${ROOT}/tests/test_media.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS
     ${ROOT}/tests
   PRIV_REQUIRES
     wr
+    wr_media
     cmaf_recorder
     esp_netif   # starts lwIP for the loopback ICE tests
     esp_event

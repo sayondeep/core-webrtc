@@ -69,6 +69,22 @@ target_include_directories(wr_base PUBLIC src)
 # PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
 # CMAF recorder for its TLS client).
 target_link_libraries(wr_base PUBLIC ${WR_MBEDTLS_LIBS})
+# Step 30a — platform::start_thread(): std::thread needs -pthread on Linux
+# (macOS has it built in).
+find_package(Threads REQUIRED)
+target_link_libraries(wr_base PUBLIC Threads::Threads)
+
+# Step 30a — the media library: encoded frames, the frame bus, media sources
+# (file, our encoder in its own thread; the P4 camera in Step 37). Below `wr`
+# and needing only wr_base, so the CMAF recorder can take frames from the same
+# bus without linking any WebRTC code.
+add_library(wr_media STATIC
+  src/media/frame.cpp
+  src/media/frame_bus.cpp
+  src/media/file_source.cpp
+  src/media/encoder_source.cpp
+)
+target_link_libraries(wr_media PUBLIC wr_base)
 
 # The CMAF recorder's targets (library, tools, tests; the Push AV line). They are defined
 # before `wr` exists, so they cannot link it by accident.
@@ -160,7 +176,7 @@ add_library(wr STATIC
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
-target_link_libraries(wr PUBLIC wr_signaling wr_link wr_video wr_base)
+target_link_libraries(wr PUBLIC wr_signaling wr_link wr_video wr_media wr_base)
 
 # Unit tests (tiny home-made framework in tests/test.h). Run: ./build/tests
 add_executable(tests
@@ -189,6 +205,7 @@ add_executable(tests
   tests/test_h264.cpp
   tests/test_pcm_encoder.cpp
   tests/test_h264_stats.cpp
+  tests/test_media.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -241,6 +258,8 @@ add_executable(h264_encode apps/h264_encode.cpp) # Step 28: our own H.264 encode
 target_link_libraries(h264_encode wr_video)
 add_executable(encoder_lab apps/encoder_lab.cpp) # Step 29: one clip through x264 (ffmpeg) at many settings, measured
 target_link_libraries(encoder_lab wr_base)
+add_executable(media_lab apps/media_lab.cpp) # Step 30a: sources, the frame bus, sinks joining and leaving, post()
+target_link_libraries(media_lab wr_media wr_video)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)

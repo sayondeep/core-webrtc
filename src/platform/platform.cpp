@@ -3,6 +3,7 @@
 #ifdef ESP_PLATFORM
 // ---------------------------------------------------------------- ESP32 ----
 #include "esp_netif.h"
+#include "esp_pthread.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 
@@ -11,6 +12,22 @@ namespace wr::platform {
 void fill_random(uint8_t* out, size_t len) { esp_fill_random(out, len); }
 
 int64_t now_ms() { return esp_timer_get_time() / 1000; }
+
+int64_t now_us() { return esp_timer_get_time(); }
+
+std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn) {
+  // The settings apply to the next thread THIS thread creates; put the
+  // defaults back afterwards so other std::threads are not affected.
+  esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+  cfg.stack_size = stack_bytes;
+  cfg.prio = priority;
+  cfg.thread_name = name;
+  esp_pthread_set_cfg(&cfg);
+  std::thread t(std::move(fn));
+  esp_pthread_cfg_t defaults = esp_pthread_get_default_config();
+  esp_pthread_set_cfg(&defaults);
+  return t;
+}
 
 // Walk the esp_netif list (Wi-Fi station, Ethernet, ...). The list belongs to the
 // TCP/IP task, so the walk runs there via esp_netif_tcpip_exec().
@@ -54,6 +71,13 @@ int64_t now_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+
+int64_t now_us() {
+  using namespace std::chrono;
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::thread start_thread(const char*, size_t, int, std::function<void()> fn) { return std::thread(std::move(fn)); }
 
 std::vector<LocalAddress> local_ipv4_addresses() {
   std::vector<LocalAddress> out;
