@@ -51,6 +51,9 @@ add_library(wr_base STATIC
   src/crypto/sha256.cpp
   # Step 22 — the AES-128 block cipher (SRTP builds counter mode on it)
   src/crypto/aes.cpp
+  # Step 26 — H.264's bit-level syntax: u(n), Exp-Golomb ue/se/te (the CMAF
+  # recorder reads SPS fields with it too, so it lives here, below wr)
+  src/h264/bits.cpp
 )
 target_include_directories(wr_base PUBLIC src)
 # PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
@@ -172,6 +175,7 @@ add_executable(tests
   tests/test_video.cpp
   tests/test_transform.cpp
   tests/test_motion.cpp
+  tests/test_bits.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -216,6 +220,8 @@ add_executable(transform_lab apps/transform_lab.cpp) # Step 24: one frame throug
 target_link_libraries(transform_lab wr_video)
 add_executable(motion_lab apps/motion_lab.cpp) # Step 25: motion search, a GOP of I and P frames, a lost macroblock
 target_link_libraries(motion_lab wr_video)
+add_executable(bits_lab apps/bits_lab.cpp) # Step 26: Exp-Golomb codes bit by bit; the first fields of a real SPS
+target_link_libraries(bits_lab wr_base)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
