@@ -49,7 +49,12 @@ class EncoderSource : public MediaSource {
     h264::EncoderConfig encoder;  // size, frame rate (fps_num / fps_den), keyframe interval
     int max_in_flight = 4;        // frames posted but not yet published
     size_t stack_bytes = 8192;    // the encoder thread's stack (ESP32)
-    int priority = 5;             // its FreeRTOS priority (ESP32)
+    // Its FreeRTOS priority and CPU (ESP32). A SOFTWARE encoder is busy all
+    // the time it works; above the network loop's priority on the loop's core
+    // it would starve the loop (nothing gets sent). The P4 camera's hardware
+    // encoder waits for the hardware instead, and can run higher.
+    int priority = 1;
+    int core = -1;                // -1: any
   };
 
   EncoderSource(EventLoop& loop, Options options, PictureProvider provider);
@@ -65,6 +70,9 @@ class EncoderSource : public MediaSource {
 
   uint32_t frames_encoded() const { return encoded_; }
   uint32_t frames_dropped() const { return dropped_; }
+  // Time to take (draw) and encode the last picture, µs: must stay under the
+  // frame period (33 333 µs at 30 fps), or the frame rate drops.
+  uint32_t last_frame_us() const { return last_frame_us_; }
 
  private:
   // What the posted callbacks need. They may still be queued after stop(),
@@ -86,6 +94,7 @@ class EncoderSource : public MediaSource {
   std::atomic<bool> keyframe_wanted_{false};
   std::atomic<uint32_t> encoded_{0};
   std::atomic<uint32_t> dropped_{0};
+  std::atomic<uint32_t> last_frame_us_{0};
 };
 
 }  // namespace wr::media

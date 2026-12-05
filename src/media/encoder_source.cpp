@@ -31,7 +31,7 @@ bool EncoderSource::start(FrameBus& bus) {
   dropped_ = 0;
   std::shared_ptr<Shared> shared = shared_;
   thread_ = platform::start_thread("encoder", options_.stack_bytes, options_.priority,
-                                   [this, shared] { run_thread(shared); });
+                                   [this, shared] { run_thread(shared); }, options_.core);
   return true;
 }
 
@@ -74,6 +74,7 @@ void EncoderSource::run_thread(std::shared_ptr<Shared> shared) {
     } else {
       Bytes bytes = enc.encode(pic, force);
       encoded_++;
+      last_frame_us_ = uint32_t(platform::now_us() - capture_us);
       FramePtr f = make_h264_frame(std::move(bytes), capture_us, n);
       shared->in_flight++;
       loop_.post([shared, f] {
@@ -81,6 +82,10 @@ void EncoderSource::run_thread(std::shared_ptr<Shared> shared) {
         if (shared->bus) shared->bus->publish(f);
       });
     }
+    // Let lower-priority tasks on this core run, even when we are behind: on
+    // the ESP32 the idle task must get the CPU now and then, or the task
+    // watchdog fires (seen in Step 31 with the encoder pinned to CPU 1).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
     n++;
     next_us += period_us;
     // Fell more than a frame behind (a slow provider)? Do not race to catch

@@ -50,7 +50,11 @@ int64_t now_us();
 // under that name in the FreeRTOS task list. Join it as usual.
 //   stack_bytes  ignored on the desktop (threads get megabytes there)
 //   priority     FreeRTOS priority (higher runs first); ignored on the desktop
-std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn);
+//   core         Step 31: the CPU to run on (the P4 has two), -1 = any; ignored on the desktop.
+//                A busy thread with a HIGHER priority than the network loop on
+//                the same core starves the loop completely (found in Step 31:
+//                the encoder thread at priority 5 on CPU 0 stopped all sending).
+std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn, int core = -1);
 
 // Step 15 — one usable IPv4 address of this machine: an ICE host candidate.
 struct LocalAddress {

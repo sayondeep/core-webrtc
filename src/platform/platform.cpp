@@ -4,6 +4,7 @@
 // ---------------------------------------------------------------- ESP32 ----
 #include "esp_netif.h"
 #include "esp_pthread.h"
+#include "freertos/FreeRTOS.h"  // tskNO_AFFINITY
 #include "esp_random.h"
 #include "esp_timer.h"
 
@@ -15,13 +16,14 @@ int64_t now_ms() { return esp_timer_get_time() / 1000; }
 
 int64_t now_us() { return esp_timer_get_time(); }
 
-std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn) {
+std::thread start_thread(const char* name, size_t stack_bytes, int priority, std::function<void()> fn, int core) {
   // The settings apply to the next thread THIS thread creates; put the
   // defaults back afterwards so other std::threads are not affected.
   esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
   cfg.stack_size = stack_bytes;
   cfg.prio = priority;
   cfg.thread_name = name;
+  cfg.pin_to_core = core < 0 ? tskNO_AFFINITY : core;
   esp_pthread_set_cfg(&cfg);
   std::thread t(std::move(fn));
   esp_pthread_cfg_t defaults = esp_pthread_get_default_config();
@@ -77,7 +79,7 @@ int64_t now_us() {
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-std::thread start_thread(const char*, size_t, int, std::function<void()> fn) { return std::thread(std::move(fn)); }
+std::thread start_thread(const char*, size_t, int, std::function<void()> fn, int) { return std::thread(std::move(fn)); }
 
 std::vector<LocalAddress> local_ipv4_addresses() {
   std::vector<LocalAddress> out;

@@ -180,6 +180,8 @@ add_library(wr STATIC
   src/rtp/h264_depacketizer.cpp
   src/rtp/video_sender.cpp
   src/rtp/pcap.cpp
+  # Step 31 — pacing
+  src/rtp/pacer.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
@@ -214,6 +216,7 @@ add_executable(tests
   tests/test_h264_stats.cpp
   tests/test_media.cpp
   tests/test_rtp.cpp
+  tests/test_video_send.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
