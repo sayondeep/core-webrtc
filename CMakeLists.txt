@@ -54,6 +54,12 @@ add_library(wr_base STATIC
   # Step 26 — H.264's bit-level syntax: u(n), Exp-Golomb ue/se/te (the CMAF
   # recorder reads SPS fields with it too, so it lives here, below wr)
   src/h264/bits.cpp
+  # Step 27 — NAL units, emulation prevention, SPS, PPS, slice headers, access units
+  src/h264/nal.cpp
+  src/h264/sps.cpp
+  src/h264/pps.cpp
+  src/h264/slice.cpp
+  src/h264/access_unit.cpp
 )
 target_include_directories(wr_base PUBLIC src)
 # PUBLIC: every library of ours can use Mbed TLS (wr for DTLS and SRTP, the
@@ -176,6 +182,7 @@ add_executable(tests
   tests/test_transform.cpp
   tests/test_motion.cpp
   tests/test_bits.cpp
+  tests/test_h264.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
@@ -222,6 +229,8 @@ add_executable(motion_lab apps/motion_lab.cpp) # Step 25: motion search, a GOP o
 target_link_libraries(motion_lab wr_video)
 add_executable(bits_lab apps/bits_lab.cpp) # Step 26: Exp-Golomb codes bit by bit; the first fields of a real SPS
 target_link_libraries(bits_lab wr_base)
+add_executable(h264_info apps/h264_info.cpp) # Step 27: what is inside an H.264 file, frame by frame
+target_link_libraries(h264_info wr_base)
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)

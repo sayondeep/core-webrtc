@@ -6,7 +6,9 @@ include(${ROOT}/cmake/cmaf_recorder_sources.cmake)
 list(TRANSFORM CMAF_RECORDER_TEST_SOURCES PREPEND ${ROOT}/)
 
 # Files in tests/data the tests read. Track A adds its own here.
-set(TEST_DATA chrome_offer.sdp ${CMAF_RECORDER_TEST_DATA})
+set(TEST_DATA chrome_offer.sdp
+    h264_baseline_320x180.h264 h264_main_bframes.h264 h264_high_1080p.h264 h264_high422_10bit_1080p.h264
+    ${CMAF_RECORDER_TEST_DATA})
 set(TEST_DATA_PATHS ${TEST_DATA})
 list(TRANSFORM TEST_DATA_PATHS PREPEND ${ROOT}/tests/data/)
 
@@ -35,6 +37,7 @@ idf_component_register(
     ${ROOT}/tests/test_transform.cpp
     ${ROOT}/tests/test_motion.cpp
     ${ROOT}/tests/test_bits.cpp
+    ${ROOT}/tests/test_h264.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS
