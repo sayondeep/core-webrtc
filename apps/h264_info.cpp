@@ -2,6 +2,8 @@
 //
 //   ./build/h264_info clip.h264            stream summary + one line per frame
 //   ./build/h264_info --nals clip.h264     also every NAL unit
+//   ./build/h264_info --payload 500 clip.h264   RTP packets counted for another payload limit
+//                                          (Step 29; default 1178 = 1200-byte packets)
 //
 // Try it on files of different profiles:
 //   ffmpeg -f lavfi -i testsrc=size=640x360:rate=30 -frames:v 30 -pix_fmt yuv420p \
@@ -11,12 +13,14 @@
 // and compare with: ffprobe -show_frames -show_packets clip.h264
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
 
 #include "core/bytes.h"
 #include "h264/access_unit.h"
+#include "h264/stats.h"
 
 using namespace wr;
 using namespace wr::h264;
@@ -65,12 +69,14 @@ void print_pps(const Pps& p) {
 int main(int argc, char** argv) {
   bool list_nals = false;
   const char* path = nullptr;
+  long payload = long(kDefaultRtpPayload);
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--nals") == 0) list_nals = true;
+    else if (std::strcmp(argv[i], "--payload") == 0 && i + 1 < argc) payload = std::strtol(argv[++i], nullptr, 10);
     else path = argv[i];
   }
-  if (!path) {
-    std::printf("usage: h264_info [--nals] file.h264\n");
+  if (!path || payload < 3) {
+    std::printf("usage: h264_info [--nals] [--payload BYTES] file.h264\n");
     return 1;
   }
   FILE* f = std::fopen(path, "rb");
@@ -100,7 +106,7 @@ int main(int argc, char** argv) {
       }
   }
 
-  std::printf("\n  decode  display  type    bytes   QP  frame_num   POC  units\n");
+  std::printf("\n  decode  display  type    bytes   QP  frame_num   POC  RTP packets  units\n");
   std::map<std::string, std::pair<int, size_t>> by_type;  // count, bytes
   int last_idr = -1, gop = 0;
   bool reordered = false;
@@ -111,12 +117,13 @@ int main(int argc, char** argv) {
     std::string units;
     for (const NalUnit& n : au.nals) units += std::string(units.empty() ? "" : " ") + nal_type_name(n.type());
     if (!au.has_picture()) {
-      std::printf("  %6zu        -  -     %6zu    -          -     -  %s\n", i, au.size, units.c_str());
+      std::printf("  %6zu        -  -     %6zu    -          -     -            -  %s\n", i, au.size, units.c_str());
       continue;
     }
     std::string type = au.idr ? "IDR" : slice_type_name(au.type);
-    std::printf("  %6zu  %7d  %-4s  %6zu   %2d  %9d  %4d  %s\n", i, au.display_index, type.c_str(), au.size, au.qp,
-                au.first_slice.frame_num, au.poc, units.c_str());
+    Packets pk = count_rtp_packets(au, size_t(payload));
+    std::printf("  %6zu  %7d  %-4s  %6zu   %2d  %9d  %4d  %11d  %s\n", i, au.display_index, type.c_str(), au.size,
+                au.qp, au.first_slice.frame_num, au.poc, pk.total(), units.c_str());
     by_type[type].first++;
     by_type[type].second += au.size;
     picture_bytes += au.size;
@@ -144,6 +151,17 @@ int main(int argc, char** argv) {
     if (fps > 0)
       std::printf("%d frames = %.2f s at %.3f frames/s, %.0f kbit/s\n", pictures, pictures / fps, fps,
                   double(picture_bytes) * 8 / (pictures / fps) / 1000);
+  }
+  // Step 29: what the stream asks of the network.
+  StreamStats st = stream_stats(s, size_t(payload));
+  if (!st.frames.empty()) {
+    std::printf("busiest second %.0f kbit/s; largest frame %zu bytes", st.peak_kbps, st.largest_frame);
+    if (st.keyframe_ratio() > 0) std::printf("; keyframe = %.1f x the other frames", st.keyframe_ratio());
+    std::printf("\nRTP (payload <= %ld bytes): %.1f packets per frame, %d in the biggest burst\n", payload,
+                st.avg_packets, st.max_packets);
+    if (st.reorder_frames)
+      std::printf("the decoder holds back up to %d frame%s (%.0f ms) before showing\n", st.reorder_frames,
+                  st.reorder_frames > 1 ? "s" : "", st.reorder_frames * 1000 / st.fps);
   }
   for (const std::string& e : s.errors) std::printf("error: %s\n", e.c_str());
   return s.errors.empty() ? 0 : 2;
