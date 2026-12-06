@@ -1,0 +1,12 @@
+# Hardware drivers only (the one exception to "Mbed TLS is the only library").
+# esp_video 2.6 pins esp_h264 to 1.4.*, which has force_idr() (Step 35).
+dependencies:
+  idf: ">=6.0"
+  espressif/esp_video:
+    version: "2.6.*"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_h264:
+    version: "1.4.*"
+    rules:
+      - if: "target in [esp32p4]"

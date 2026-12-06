@@ -13,6 +13,7 @@ idf_component_register(
     ${WR_ROOT}/src/media/frame_bus.cpp
     ${WR_ROOT}/src/media/file_source.cpp
     ${WR_ROOT}/src/media/encoder_source.cpp
+    ${WR_ROOT}/src/media/camera_source.cpp
   INCLUDE_DIRS
     ${WR_ROOT}/src
   REQUIRES

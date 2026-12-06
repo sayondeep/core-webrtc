@@ -83,6 +83,7 @@ add_library(wr_media STATIC
   src/media/frame_bus.cpp
   src/media/file_source.cpp
   src/media/encoder_source.cpp
+  src/media/camera_source.cpp   # Step 37: a camera with a hardware encoder
 )
 target_link_libraries(wr_media PUBLIC wr_base)
 
@@ -229,6 +230,7 @@ add_executable(tests
   tests/test_rtcp.cpp
   tests/test_keyframes.cpp
   tests/test_nack.cpp
+  tests/test_camera_source.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
