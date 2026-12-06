@@ -1,0 +1,11 @@
+# Step 35: Espressif's hardware drivers — the one exception to "Mbed TLS is
+# the only library". They drive hardware only; no WebRTC code comes from here.
+#   esp_video   V4L2-style capture: MIPI-CSI -> ISP -> YUV (pulls in esp_cam_sensor,
+#               the SC2336 driver, and esp_ipa, the ISP's auto exposure/white balance)
+#   esp_h264    the hardware H.264 encoder (esp_video pins it to 1.4.*)
+dependencies:
+  idf: ">=6.0"
+  espressif/esp_video:
+    version: "2.6.*"
+  espressif/esp_h264:
+    version: "1.4.*"

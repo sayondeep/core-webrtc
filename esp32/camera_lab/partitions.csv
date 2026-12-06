@@ -1,0 +1,12 @@
+# The peer app's flash layout: ESP-IDF's single-app table
+# (components/partition_table/partitions_singleapp.csv) with a 4 MB app
+# instead of 1 MB. With Mbed TLS's DTLS code (Step 20) the app no longer fits
+# in 1 MB (it was at 89 % after Step 19). The flash is 16 MB; flashing writes
+# only the binary, so the larger partition costs no flashing time.
+#
+# nvs and phy_init keep their place: the Wi-Fi settings stored in nvs survive.
+#
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     ,        0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        4M,
