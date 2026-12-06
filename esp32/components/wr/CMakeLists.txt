@@ -45,6 +45,8 @@ idf_component_register(
     ${WR_ROOT}/src/rtp/receive_stats.cpp
     ${WR_ROOT}/src/rtp/rtcp_reporter.cpp
     ${WR_ROOT}/src/rtp/keyframe_requests.cpp
+    ${WR_ROOT}/src/rtp/packet_history.cpp
+    ${WR_ROOT}/src/rtp/nack_tracker.cpp
     ${WR_ROOT}/src/video/color.cpp
     ${WR_ROOT}/src/video/layout.cpp
     ${WR_ROOT}/src/video/pattern.cpp
