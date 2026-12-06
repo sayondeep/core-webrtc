@@ -186,6 +186,8 @@ add_library(wr STATIC
   src/rtp/rtcp.cpp
   src/rtp/receive_stats.cpp
   src/rtp/rtcp_reporter.cpp
+  # Step 33 — keyframe requests (PLI, FIR), rate-limited
+  src/rtp/keyframe_requests.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
@@ -222,6 +224,7 @@ add_executable(tests
   tests/test_rtp.cpp
   tests/test_video_send.cpp
   tests/test_rtcp.cpp
+  tests/test_keyframes.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )

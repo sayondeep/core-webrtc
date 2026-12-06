@@ -44,6 +44,7 @@ idf_component_register(
     ${ROOT}/tests/test_rtp.cpp
     ${ROOT}/tests/test_video_send.cpp
     ${ROOT}/tests/test_rtcp.cpp
+    ${ROOT}/tests/test_keyframes.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS

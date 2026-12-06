@@ -16,8 +16,10 @@
 //   - The source runs while at least one sink is attached: the first attach
 //     starts it, the last detach stops it. The number of sinks is what Matter
 //     calls a stream's ReferenceCount.
-//   - Keyframe requests from all sinks go through the bus to the one source
-//     (Steps 31–33 rate-limit them in one place, here).
+//   - Keyframe requests from all sinks go through the bus to the one source.
+//     Each viewer limits its own first (Step 33, rtp/keyframe_requests.h: it
+//     knows its RTT and its pacer); two requests before the source's next
+//     picture give one keyframe, which every sink then sees.
 //   - Not thread-safe: loop thread only. A source in another thread posts.
 
 #pragma once
