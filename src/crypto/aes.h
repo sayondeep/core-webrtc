@@ -19,6 +19,14 @@
 // block encrypted on its own: exactly the raw block function, many blocks per
 // call. Never use ECB on data directly — equal blocks give equal output —
 // only as the building block of a mode.
+//
+// Step 36 — COUNTER MODE FROM THE LIBRARY TOO (Aes128Ctr below). Counter mode
+// is: keystream block i = AES(counter + i), XORed onto the data. Step 22
+// built it by hand on encrypt_blocks(), 16 blocks per call. Measured on the
+// P4, every call into the library costs ~23 us whatever it does (finding the
+// key, setting up the hardware), so a 1200-byte packet paid for 5 calls:
+// 236 us. The library's own CTR does the whole payload in one go: 90-107 us,
+// the same bytes. The hand-built one stays in the tests, as the reference.
 
 #pragma once
 
@@ -51,7 +59,30 @@ class Aes128 {
   bool encrypt_blocks(const uint8_t* in, uint8_t* out, size_t len) const;
 
  private:
+  friend class Aes128Ctr;
   uint32_t id_ = 0;  // psa_key_id_t; 0 = no key
+};
+
+// One counter-mode keystream: starts at `counter` (a 128-bit big-endian
+// number, + 1 per block) and continues across update() calls, so data may
+// come in pieces of any length. One object per packet; it holds no key, only
+// the library's cipher state (on the stack: no allocation per packet).
+class Aes128Ctr {
+ public:
+  Aes128Ctr(const Aes128& key, const uint8_t counter[Aes128::kBlockSize]);
+  ~Aes128Ctr();
+  Aes128Ctr(const Aes128Ctr&) = delete;
+  Aes128Ctr& operator=(const Aes128Ctr&) = delete;
+
+  bool ok() const { return ok_; }
+  // out = in XOR the next len keystream bytes (in == out is fine).
+  bool update(const uint8_t* in, uint8_t* out, size_t len);
+
+ private:
+  // The library's psa_cipher_operation_t, kept out of this header (aes.cpp
+  // checks that it fits).
+  alignas(8) unsigned char op_[512];
+  bool ok_ = false;
 };
 
 }  // namespace wr
