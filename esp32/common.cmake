@@ -3,8 +3,9 @@
 # sdkconfig defaults, in order (later files override earlier ones):
 #   1. ../boards/<WR_BOARD>.defaults               the board (esp-hosted SDIO pins, ...)
 #   2. esp32/mbedtls.defaults                      Mbed TLS: certificates, DTLS (Step 19 onwards)
-#   3. <app>/sdkconfig.defaults                    the app
-#   4. esp32/sdkconfig.defaults.local              Wi-Fi SSID/password (git-ignored, shared by all apps)
+#   3. esp32/psram.defaults                        what lives in PSRAM instead of internal RAM
+#   4. <app>/sdkconfig.defaults                    the app
+#   5. esp32/sdkconfig.defaults.local              Wi-Fi SSID/password (git-ignored, shared by all apps)
 #
 # Note: these only seed a NEW sdkconfig. After changing them: idf.py fullclean
 # (or delete <app>/sdkconfig) so they are applied.
@@ -31,6 +32,7 @@ message(STATUS "WR board: ${WR_BOARD}")
 set(SDKCONFIG_DEFAULTS
   "${CMAKE_CURRENT_LIST_DIR}/boards/${WR_BOARD}.defaults"
   "${CMAKE_CURRENT_LIST_DIR}/mbedtls.defaults"
+  "${CMAKE_CURRENT_LIST_DIR}/psram.defaults"
   "sdkconfig.defaults")
 if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.local)
   list(APPEND SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.local")

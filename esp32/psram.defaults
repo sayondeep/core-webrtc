@@ -1,0 +1,45 @@
+# psram.defaults — keep internal RAM for what can only live there (all ESP apps).
+#
+# The P4 boards have 32 MB of PSRAM and well under 1 MB of internal RAM.
+# Some things can ONLY come from internal RAM: interrupt handlers' data, some
+# drivers' DMA buffers, the stack of any task that writes or maps flash.
+# Everything else is better off in PSRAM: Step 36 showed what happens
+# otherwise — the NACK history filled the internal heap, and the AES hardware
+# and the Wi-Fi link failed for want of a few kB.
+#
+# Measured on the peer (1080p, 4 Mbit/s call): internal RAM free at start
+# 371 -> 551 kB, lowest ever during a call 219 -> 397 kB; CPU, SRTP time and
+# packet loss unchanged. Each line was added on its own and checked with 16-40
+# reset-and-call cycles.
+
+# malloc / new: by default anything under 16 kB comes from internal RAM.
+# 0 = every allocation tries PSRAM first (internal RAM is the fallback, and
+# code that needs it asks for it explicitly: MALLOC_CAP_INTERNAL / _DMA).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+# ... and this much internal RAM is kept back from ordinary allocations, for
+# the ones that ask for internal or DMA memory.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=131072
+
+# lwIP's packet buffers and the Wi-Fi library's own allocations.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# esp-hosted, the P4's Wi-Fi link to the C5/C6 over SDIO: its transport
+# buffers (on the P4 the DMA reaches PSRAM) and its tasks' stacks. The
+# biggest single gain: ~170 kB of internal RAM.
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+CONFIG_ESP_HOSTED_DFLT_TASK_FROM_SPIRAM=y
+
+# NOT moved:
+#  - Mbed TLS's allocations (CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC). With it the
+#    board crashed at start-up now and then, inside the IDF before our code
+#    runs ("Store access fault" while the main task is being created): 3 of
+#    24 reset-and-call cycles, and 9 of 40 in earlier runs; without it, 0 of
+#    128. The DTLS handshake's buffers are short-lived; not worth the risk.
+#  - Zero-initialised data of the libraries (CONFIG_SPIRAM_ALLOW_BSS_SEG_
+#    EXTERNAL_MEMORY): ~1 kB here. Not isolated in the crash hunt (it was
+#    switched off together with other things), so left out until tested alone.
+#
+# Task stacks are chosen in code, not here: platform::start_thread() and the
+# peer's tasks put theirs in PSRAM. The rule that comes with it: a task with
+# its stack in PSRAM must never write or map flash (the flash driver switches
+# the cache off, PSRAM with it, and asserts).

@@ -3,7 +3,9 @@
 #ifdef ESP_PLATFORM
 // ---------------------------------------------------------------- ESP32 ----
 #include "esp_netif.h"
+#include "esp_heap_caps.h"
 #include "esp_pthread.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"  // tskNO_AFFINITY
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -24,6 +26,15 @@ std::thread start_thread(const char* name, size_t stack_bytes, int priority, std
   cfg.prio = priority;
   cfg.thread_name = name;
   cfg.pin_to_core = core < 0 ? tskNO_AFFINITY : core;
+#if CONFIG_SPIRAM
+  // The stack in PSRAM: internal RAM is scarce (esp32/psram.defaults), and a
+  // worker's stack is plain data. ONE RULE comes with it: a task whose stack
+  // is in PSRAM must never write flash (NVS, OTA, a file system) NOR map it
+  // (esp_partition_mmap) — the flash driver switches the cache off, PSRAM
+  // with it, and asserts first. Threads started here compute and post
+  // results to the loop; they do not store.
+  cfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#endif
   esp_pthread_set_cfg(&cfg);
   std::thread t(std::move(fn));
   esp_pthread_cfg_t defaults = esp_pthread_get_default_config();
