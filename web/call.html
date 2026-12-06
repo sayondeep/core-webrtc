@@ -256,6 +256,11 @@ async function showStatus() {
               `${s.decoderImplementation ? ', decoder ' + s.decoderImplementation : ''}`;
       if (auto && !snapshotTaken && s.framesDecoded > 45) takeSnapshot();
     }
+    // Step 32: the camera's Sender Reports, as Chrome read them (RTCRemoteOutboundRtpStreamStats).
+    // packetsSent/bytesSent are the SR's counts; remoteTimestamp its NTP time, in ms since 1970.
+    if (s.type === 'remote-outbound-rtp' && s.kind === 'video')
+      text += ` · camera's SR #${s.reportsSent}: ${s.packetsSent} packets, ${s.bytesSent} payload bytes` +
+              `, clock ${s.remoteTimestamp ? new Date(s.remoteTimestamp).toISOString() : '?'}`;
     if (s.type === 'outbound-rtp' && s.kind === 'video')
       text += ` · sending ${s.framesEncoded} frames, ${s.packetsSent} RTP packets`;
     if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {

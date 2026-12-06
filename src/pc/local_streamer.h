@@ -25,8 +25,17 @@
 //                  negotiated PT, SSRC)    in time)          selected pair)
 //
 // The viewer can decode nothing before a keyframe: the first sink starts the
-// source (which begins with one); joining a running stream asks for one. On failure, close or a new session it detaches; the
-// source stops when no sink is left (Step 30a).
+// source (which begins with one); joining a running stream asks for one. On
+// failure, close or a new session it detaches; the source stops when no sink
+// is left (Step 30a).
+//
+// Step 32 — RTCP. Next to the sender, an rtp::RtcpReporter for the same SSRC:
+//
+//   pacer ──packet left──> reporter counts it     (packets and bytes for the SR)
+//   reporter ──SR + SDES, ~1/s──> PeerConnection::send_rtcp (SRTCP)
+//   PeerConnection::on_rtcp ──the viewer's RR──> reporter: loss, jitter, RTT
+//
+// and when the stream stops while the connection is still up: SR + SDES + BYE.
 
 #pragma once
 
@@ -39,6 +48,7 @@
 #include "pc/parts.h"
 #include "pc/peer_connection.h"
 #include "rtp/pacer.h"
+#include "rtp/rtcp_reporter.h"
 #include "rtp/video_sender.h"
 
 namespace wr::pc {
@@ -60,6 +70,9 @@ class LocalStreamer : public Streamer {
   }
   const rtp::VideoSender* video_sender() const { return video_sender_.get(); }
   const rtp::Pacer* pacer() const { return pacer_.get(); }
+  const rtp::RtcpReporter* rtcp() const { return rtcp_.get(); }  // Step 32
+  // Step 32: how often to send SR (1 s, randomised 0.5-1.5x). Tests use less.
+  void set_rtcp_interval_ms(int64_t ms) { rtcp_interval_ms_ = ms; }
 
   void handle(const Message& m) override;
 
@@ -89,6 +102,8 @@ class LocalStreamer : public Streamer {
   // Step 31. Destroyed before pc_ (they send through it): see stop_video().
   media::FrameBus* video_bus_ = nullptr;
   rtp::Pacer::Config pacing_;
+  int64_t rtcp_interval_ms_ = 1000;
+  std::unique_ptr<rtp::RtcpReporter> rtcp_;  // Step 32. Before pacer_: the pacer counts into it
   std::unique_ptr<rtp::Pacer> pacer_;
   std::unique_ptr<rtp::VideoSender> video_sender_;
 };

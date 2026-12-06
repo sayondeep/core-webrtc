@@ -16,6 +16,7 @@
 //   --video pattern                    -> Step 31: our encoder (Step 28) in its own thread, 320x180 at 30 fps
 //   --video clip.h264                  -> an .h264 file, looped at its frame rate (Constrained Baseline!)
 //   --pace 4 / --no-pace               -> pacing rate in Mbit/s / send every packet at once
+//   (Step 32: once a second, also what the viewer's RTCP reports say: RTT, loss, jitter)
 //
 // Since Step 17a this file holds no WebRTC logic. It only WIRES two parts
 // (pc/parts.h) inside one program — the "together" flavour:
@@ -226,6 +227,23 @@ int peer_main(int argc, char** argv) {
                   (unsigned long long)(vs->frames() - last_frames), (unsigned long long)(vs->packets() - last_packets),
                   (vs->bytes() - last_bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
                   pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures());
+      // Step 32: what the viewer's receiver reports say about our stream.
+      if (const rtp::RtcpReporter* rc = streamer.rtcp()) {
+        const rtp::RtcpReporter::Remote& r = rc->remote();
+        const rtp::RtcpReporter::Counters& n = rc->counters();
+        if (r.valid)
+          std::printf("       rtcp: viewer says RTT %s ms (min %s), lost %.1f%% (total %d), jitter %.2f ms, "
+                      "highest seq %u | SR sent %llu, RTCP in %llu (PLI %llu, NACK %llu, TWCC %llu, REMB %llu)\n",
+                      r.rtt_us >= 0 ? std::to_string(r.rtt_us / 1000.0).substr(0, 5).c_str() : "?",
+                      rc->min_rtt_us() >= 0 ? std::to_string(rc->min_rtt_us() / 1000.0).substr(0, 5).c_str() : "?",
+                      r.fraction_lost * 100, int(r.cumulative_lost), r.jitter_ms,
+                      unsigned(r.highest_seq), (unsigned long long)n.sender_reports, (unsigned long long)n.received,
+                      (unsigned long long)n.pli, (unsigned long long)n.nack_messages, (unsigned long long)n.twcc,
+                      (unsigned long long)n.remb);
+        else
+          std::printf("       rtcp: SR sent %llu, no report about our stream yet (RTCP in %llu)\n",
+                      (unsigned long long)n.sender_reports, (unsigned long long)n.received);
+      }
       if (encoder)
         std::printf("       encoder: %.1f ms to draw + encode the last picture, %u pictures dropped\n",
                     encoder->last_frame_us() / 1000.0, unsigned(encoder->frames_dropped()));

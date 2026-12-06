@@ -5,6 +5,7 @@
 
 #include "ice/credentials.h"
 #include "platform/platform.h"
+#include "rtp/rtcp.h"
 
 namespace wr::pc {
 
@@ -248,7 +249,7 @@ void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data
     case ice::PacketKind::Rtp:  // SRTP -> RTP (audio from the viewer, Step 39)
       receive_srtp(false, data, len);
       break;
-    case ice::PacketKind::Rtcp:  // SRTCP -> RTCP (reports, PLI, NACK: Steps 31-33)
+    case ice::PacketKind::Rtcp:  // SRTCP -> RTCP (reports: Step 32; PLI, NACK: Steps 33-34)
       receive_srtp(true, data, len);
       break;
     case ice::PacketKind::Stun:     // never delivered: the agent keeps STUN
@@ -326,40 +327,7 @@ void PeerConnection::update_connection_state() {
 
 // ---------------------------------------------------------------- SRTP (Step 22)
 
-namespace {
-
-// The packets inside a (decrypted) compound RTCP packet, for the log:
-// "RR from 0x00000001 (0 reports)". RTCP itself is Steps 31-33.
-std::string describe_rtcp(const uint8_t* p, size_t len) {
-  std::string out;
-  size_t at = 0;
-  while (at + 8 <= len) {
-    uint8_t count = p[at] & 0x1f, type = p[at + 1];
-    size_t n = 4 * (size_t(p[at + 2] << 8 | p[at + 3]) + 1);  // length field: 32-bit words minus one
-    uint32_t ssrc = uint32_t(p[at + 4]) << 24 | uint32_t(p[at + 5]) << 16 | uint32_t(p[at + 6]) << 8 | p[at + 7];
-    const char* name = type == 200   ? "SR"
-                       : type == 201 ? "RR"
-                       : type == 202 ? "SDES"
-                       : type == 203 ? "BYE"
-                       : type == 205 ? (count == 1 ? "NACK" : "RTPFB")
-                       : type == 206 ? (count == 1 ? "PLI" : count == 15 ? "REMB/AFB" : "PSFB")
-                                     : nullptr;
-    char buf[80];
-    if (name) std::snprintf(buf, sizeof buf, "%s from 0x%08x", name, unsigned(ssrc));
-    else std::snprintf(buf, sizeof buf, "type %u from 0x%08x", unsigned(type), unsigned(ssrc));
-    if (!out.empty()) out += " + ";
-    out += buf;
-    if (type == 200 || type == 201) out += " (" + std::to_string(count) + (count == 1 ? " report)" : " reports)");
-    if (n > len - at) {
-      out += " [length runs past the packet]";
-      break;
-    }
-    at += n;
-  }
-  return out.empty() ? "empty" : out;
-}
-
-}  // namespace
+// (What the log says about an RTCP packet comes from rtp::rtcp::describe, Step 32.)
 
 void PeerConnection::start_srtp() {
   if (!dtls_ || srtp_out_.ready()) return;
@@ -422,7 +390,7 @@ void PeerConnection::receive_srtp(bool rtcp, const uint8_t* data, size_t len) {
       char head[160];
       std::snprintf(head, sizeof head, "srtcp: packet %llu %s (%zu -> %zu bytes, index %llu): ",
                     (unsigned long long)srtp_stats_.rtcp_in, what, len, n, (unsigned long long)info.index);
-      log(head + describe_rtcp(srtp_rx_buf_.data(), n) + (srtp_stats_.rtcp_in == 3 ? "; the rest quietly" : ""));
+      log(head + rtp::rtcp::describe(srtp_rx_buf_.data(), n) + (srtp_stats_.rtcp_in == 3 ? "; the rest quietly" : ""));
     }
     if (on_rtcp) on_rtcp(srtp_rx_buf_.data(), n);
   } else {
@@ -492,6 +460,7 @@ std::optional<SendParameters> PeerConnection::send_parameters(const std::string&
     p.codec = a.codecs.front().name;
     p.fmtp = a.codecs.front().fmtp;
     p.ssrc = ours.ssrcs.front().id;
+    p.cname = ours.ssrcs.front().cname;
     return p;
   }
   return std::nullopt;

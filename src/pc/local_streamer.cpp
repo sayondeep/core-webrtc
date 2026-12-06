@@ -44,8 +44,21 @@ void LocalStreamer::start_video() {
   if (p->codec != "H264") return log("video: the answer chose " + p->codec + ", we only have H264");
 
   PeerConnection* pc = pc_.get();
-  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [pc](const uint8_t* packet, size_t len) {
-    return pc->send_rtp(packet, len);  // SRTP happens here, as each packet leaves the pacer
+  // Step 32: our RTCP for this stream. Its RTP clock is the sender's (the
+  // same capture-time mapping as the packets' timestamps).
+  rtp::RtcpReporter::Config rc;
+  rc.ssrc = p->ssrc;
+  rc.cname = p->cname;
+  rc.interval_ms = rtcp_interval_ms_;
+  rtcp_ = std::make_unique<rtp::RtcpReporter>(
+      loop_, rc, [pc](const uint8_t* packet, size_t len) { return pc->send_rtcp(packet, len); },
+      [this](int64_t now_us) { return video_sender_ ? video_sender_->timestamp_for(now_us) : 0; });
+  rtcp_->on_log = [this](const std::string& s) { log(s); };
+  rtp::RtcpReporter* rtcp = rtcp_.get();
+  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [pc, rtcp](const uint8_t* packet, size_t len) {
+    bool ok = pc->send_rtp(packet, len);  // SRTP happens here, as each packet leaves the pacer
+    if (ok) rtcp->on_rtp_sent(packet, len);
+    return ok;
   });
   rtp::VideoSender::Config vc;
   vc.payload_type = p->payload_type;
@@ -59,6 +72,7 @@ void LocalStreamer::start_video() {
                 pacing_.rate_bps / 1e6, pacing_.enabled ? "" : " (pacing OFF)");
   log(line);
   video_bus_->attach(video_sender_.get());
+  rtcp_->start();
   // The viewer can decode nothing before a keyframe. As the FIRST sink we
   // just started the source, and a source starts with one. Joining a stream
   // that already runs (other viewers, the recorder), we must ask for one —
@@ -75,8 +89,17 @@ void LocalStreamer::stop_video() {
                 (unsigned long long)video_sender_->frames(), (unsigned long long)video_sender_->packets(),
                 (long long)pacer_->max_wait_ms(), (unsigned long long)pacer_->dropped());
   log(line);
+  // Step 32: last words while the connection is still up (on failure or
+  // close the send just fails): SR + SDES + BYE.
+  bool bye = rtcp_->send_bye();
+  const rtp::RtcpReporter::Counters& rc = rtcp_->counters();
+  std::snprintf(line, sizeof line, "rtcp: %llu reports sent (%llu SR), %llu received (%llu blocks about us), BYE %s",
+                (unsigned long long)rc.sent, (unsigned long long)rc.sender_reports, (unsigned long long)rc.received,
+                (unsigned long long)rc.report_blocks, bye ? "sent" : "not sent (no connection)");
+  log(line);
   video_sender_.reset();
   pacer_.reset();  // cancels its timer; queued packets are dropped
+  rtcp_.reset();   // after the pacer, which counts into it
 }
 
 void LocalStreamer::close_peer_connection() {
@@ -113,6 +136,10 @@ void LocalStreamer::new_peer_connection() {
     Message m;
     m.type = MessageType::EndOfCandidates;
     if (on_message) on_message(m);
+  };
+  // Step 32: the viewer's RTCP, decrypted, to this stream's reporter.
+  pc_->on_rtcp = [this](const uint8_t* p, size_t n) {
+    if (rtcp_) rtcp_->on_rtcp(p, n);
   };
   pc_->on_ice_connection_state = [this](ice::State s) {
     if (on_ice_connection_state) on_ice_connection_state(s);

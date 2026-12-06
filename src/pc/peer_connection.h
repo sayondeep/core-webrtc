@@ -76,6 +76,7 @@ struct SendParameters {
   std::string codec;          // "H264"
   std::string fmtp;           // e.g. packetization-mode=1;profile-level-id=42e01f
   uint32_t ssrc = 0;          // the SSRC OUR description announced (a=ssrc): the receiver matches on it
+  std::string cname;          // Step 32: a=ssrc:<ssrc> cname:<name>, repeated in our RTCP SDES
 };
 
 // RTCConfiguration, plus what this device can send and receive.
