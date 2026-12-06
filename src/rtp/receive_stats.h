@@ -3,7 +3,7 @@
 // The other end of rtcp_reporter.h: what Chrome does for our video, done by
 // us. Used now by the tests (a viewer that reports, so the camera has
 // something to compute RTT and loss from), later for the streams WE receive:
-// talk-back audio (Step 39), received video (B2).
+// talk-back audio (Step 43), received video (B2).
 //
 // The rules are RFC 3550's appendix, in three parts:
 //

@@ -30,7 +30,7 @@
 // clock (rtcp::ntp_from_steady_us), RTP time from the same clock through the
 // stream's own mapping (VideoSender::timestamp_for: capture time -> 90 kHz).
 // The receiver uses the pair to place every packet's RTP timestamp in real
-// time — audio and video, each with its own SR, line up (lip sync, Step 40).
+// time — audio and video, each with its own SR, line up (lip sync, Step 44).
 //
 // The packet and byte counts are of packets that really LEFT (after the
 // pacer): the receiver compares them with what it got.

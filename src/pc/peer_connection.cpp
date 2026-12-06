@@ -246,7 +246,7 @@ void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data
         early_dtls_.emplace_back(data, data + len);
       }
       break;
-    case ice::PacketKind::Rtp:  // SRTP -> RTP (audio from the viewer, Step 39)
+    case ice::PacketKind::Rtp:  // SRTP -> RTP (audio from the viewer, Step 43)
       receive_srtp(false, data, len);
       break;
     case ice::PacketKind::Rtcp:  // SRTCP -> RTCP (reports: Step 32; PLI, NACK: Steps 33-34)

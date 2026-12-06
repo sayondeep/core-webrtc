@@ -42,7 +42,7 @@
 //      time is not dropped but DEFERRED to the end of the interval — unless a
 //      keyframe went out meanwhile, which answers it.
 //
-// One object per viewer. Several viewers share one source (Step 42): each
+// One object per viewer. Several viewers share one source (Step 38): each
 // limits its own requests; the source turns two requests before its next
 // picture into one keyframe, and every viewer sees that keyframe pass.
 

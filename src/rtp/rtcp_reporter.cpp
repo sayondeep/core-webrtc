@@ -58,7 +58,7 @@ bool RtcpReporter::send_report(bool bye) {
     si.rtp_timestamp = rtp_clock_ ? rtp_clock_(now) : 0;
     si.packets = packets_;
     si.octets = octets_;
-    rtcp::write_sr(buf_, cfg_.ssrc, si);  // no report blocks: we receive nothing (yet: Step 39)
+    rtcp::write_sr(buf_, cfg_.ssrc, si);  // no report blocks: we receive nothing (yet: Step 43)
     if (counters_.sender_reports == 0) {
       char line[200];
       std::snprintf(line, sizeof line,

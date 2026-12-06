@@ -26,7 +26,7 @@
 //   200 SR    Sender Report. "At wall-clock time T my RTP clock read X; I have
 //             sent N packets, B payload bytes." T is an NTP timestamp:
 //             64 bits, seconds since 1900 + a binary fraction (RFC 5905).
-//             It ties the media's own clock to real time (lip sync: Step 40)
+//             It ties the media's own clock to real time (lip sync: Step 44)
 //             and is echoed back to measure the round trip (below).
 //   201 RR    Receiver Report: only report blocks, from a source that sends nothing
 //             (Chrome as a viewer sends RRs from SSRC 1).

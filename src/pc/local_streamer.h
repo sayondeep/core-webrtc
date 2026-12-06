@@ -14,7 +14,7 @@
 // gathering complete -> EndOfCandidates.
 //
 // One viewer at a time for now: a new Offer or RequestOffer replaces the
-// session. (Several viewers at once: Step 42.)
+// session. (Several viewers at once: Step 38.)
 //
 // Step 31 — VIDEO. Given a frame bus (set_video), the streamer starts sending
 // the moment the connection is "connected" (ICE has a path AND DTLS made the
