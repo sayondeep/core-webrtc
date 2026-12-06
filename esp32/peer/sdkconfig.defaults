@@ -15,3 +15,14 @@ CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 # (Step 36's "packets out of internal RAM" settings moved to esp32/psram.defaults, for every app.)
+# Step 37: the camera (esp32/components/wr_camera). The SC2336 on MIPI-CSI;
+# the three modes the peer can switch between at run time (RAW10: 1080p25 and
+# 720p30 for streaming, 1080p30 for comparison); the ISP's pipeline controller
+# runs auto exposure and white balance. No DVP camera on these boards.
+CONFIG_CAMERA_SC2336=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y

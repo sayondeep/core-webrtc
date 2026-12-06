@@ -9,6 +9,7 @@ idf_component_register(
     wr_board
     esp_system
     esp_partition
+    wr_camera
   # The test page, served from flash (the board has no web/ folder).
   EMBED_FILES
     ${ROOT}/web/call.html

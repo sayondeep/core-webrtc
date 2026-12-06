@@ -15,6 +15,9 @@
 //   --relay                            -> transport policy "relay": no host/srflx at all
 //   --video pattern                    -> Step 31: our encoder (Step 28) in its own thread, 320x180 at 30 fps
 //   --video clip.h264                  -> an .h264 file, looped at its frame rate (Constrained Baseline!)
+//   --video camera [--camera 1080p25|720p30] [--bitrate MBIT/S] [--qp MIN-MAX]
+//                                      -> Step 37, on the board: the SC2336 through the hardware encoder;
+//                                         pacing defaults to 5 x the bitrate
 //   --video flash                      -> Step 36, on the board: the clip in the "clip" flash partition
 //                                         (esp32/peer/make_clip.py); the SDP takes its level from the file's SPS
 //   --pace 4 / --no-pace               -> pacing rate in Mbit/s / send every packet at once
@@ -53,6 +56,7 @@
 
 #include "core/loop.h"
 #include "harness/ws_signaling.h"
+#include "media/camera_source.h"
 #include "media/encoder_source.h"
 #include "media/file_source.h"
 #include "media/frame_bus.h"
@@ -93,6 +97,12 @@ static Bytes read_file(const std::string& path) {
 http::Response embedded_file(const std::string& path);
 // Step 36: the clip in the "clip" flash partition, memory-mapped (esp32/peer/main/main.cpp).
 bool flash_clip(const uint8_t** data, size_t* len);
+// Step 37: the board's camera with its hardware encoder (esp32/peer/main/main.cpp,
+// esp32/components/wr_camera). mode "1080p25" or "720p30". *plid: the SPS's
+// profile-level-id; *what: a line for the log.
+std::unique_ptr<media::Camera> open_board_camera(const std::string& mode, uint32_t bitrate, int qp_min, int qp_max,
+                                                 std::string* plid, std::string* what, std::string* error);
+std::string board_camera_status();  // encode time, picture colour: for the per-second report
 #endif
 
 int peer_main(int argc, char** argv) {
@@ -109,6 +119,10 @@ int peer_main(int argc, char** argv) {
   bool stun_given = false;
   int positional = 0;
   std::string video = "pattern";  // Step 31
+  std::string camera_mode = "1080p25";  // Step 37
+  uint32_t camera_bitrate = 4'000'000;
+  int qp_min = 0, qp_max = 0;  // 0: the camera's default
+  bool pace_given = false;
   rtp::Pacer::Config pacing;
   // 5 Mbit/s, measured (Step 31, P4 + C5 over Wi-Fi, 14 s calls): unpaced, the
   // board's socket refused 17-29 packets and Chrome decoded NOTHING (every
@@ -124,7 +138,10 @@ int peer_main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--no-stun") == 0) config.ice.stun_servers.clear();
     else if (std::strcmp(argv[i], "--relay") == 0) config.ice.policy = ice::TransportPolicy::Relay;
     else if (std::strcmp(argv[i], "--video") == 0 && i + 1 < argc) video = argv[++i];
-    else if (std::strcmp(argv[i], "--pace") == 0 && i + 1 < argc) pacing.rate_bps = uint32_t(std::atof(argv[++i]) * 1e6);
+    else if (std::strcmp(argv[i], "--pace") == 0 && i + 1 < argc) pacing.rate_bps = uint32_t(std::atof(argv[++i]) * 1e6), pace_given = true;
+    else if (std::strcmp(argv[i], "--camera") == 0 && i + 1 < argc) camera_mode = argv[++i];
+    else if (std::strcmp(argv[i], "--bitrate") == 0 && i + 1 < argc) camera_bitrate = uint32_t(std::atof(argv[++i]) * 1e6);
+    else if (std::strcmp(argv[i], "--qp") == 0 && i + 1 < argc) std::sscanf(argv[++i], "%d-%d", &qp_min, &qp_max);
     else if (std::strcmp(argv[i], "--no-pace") == 0) pacing.enabled = false;
     else if (std::strcmp(argv[i], "--gop") == 0 && i + 1 < argc) gop = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--drop") == 0 && i + 1 < argc) drop_one_in = uint32_t(std::atoi(argv[++i]));
@@ -164,11 +181,43 @@ int peer_main(int argc, char** argv) {
 
   // ---- Step 31: the video. A source on a frame bus; the streamer attaches a
   // sender for the viewer once the connection is up, and the source runs only then.
+  // Step 37: declared BEFORE the source, so it is destroyed after it (the
+  // source's destructor stops the camera).
+  std::unique_ptr<media::Camera> camera;
+  media::CameraSource* camera_source = nullptr;
   std::unique_ptr<media::MediaSource> source;
   media::EncoderSource* encoder = nullptr;  // the pattern source, for its timing
   video::Frame picture;  // the encoder thread's current picture (its "camera buffer")
   h264::Picture pic{};
-  if (video == "pattern") {
+  if (video == "camera") {
+#ifdef ESP_PLATFORM
+    std::string plid, what, why;
+    camera = open_board_camera(camera_mode, camera_bitrate, qp_min, qp_max, &plid, &what, &why);
+    if (!camera) return std::printf("video camera: %s\n", why.c_str()), 1;
+    // The SDP says what the encoder writes (its SPS), before any viewer comes.
+    for (sdp::Codec& c : config.media[0].codecs) {
+      size_t at = c.fmtp.find("profile-level-id=");
+      if (c.is("H264") && at != std::string::npos) c.fmtp.replace(at + 17, 6, plid);
+    }
+    // Pace at 5 x the bitrate. Measured on the live camera (1080p25, 4 Mbit/s,
+    // 5 GHz): at 2.5 x (libwebrtc's factor) keyframes waited up to ~0.6-1 s
+    // in the pacer and Chrome froze 1-4 times in 20 s; at 5 x the longest
+    // wait was 2 ms, Chrome's jitter buffer 87 ms, no freezes. (The rate
+    // control overshoots by ~20 % and a camera IDR is 5-6 P-frames: the
+    // pacer must clear one well inside a frame time.) Not measured on 2.4 GHz.
+    if (!pace_given) pacing.rate_bps = camera_bitrate * 5;
+    media::CameraSource::Options co;
+    co.core = 1;  // away from Wi-Fi and the network loop on CPU 0
+    auto cs = std::make_unique<media::CameraSource>(loop, *camera, co);
+    camera_source = cs.get();
+    source = std::move(cs);
+    std::printf("video: %s, %.1f Mbit/s, profile-level-id %s, paced at %.1f Mbit/s\n", what.c_str(), camera_bitrate / 1e6,
+                plid.c_str(), pacing.rate_bps / 1e6);
+#else
+    (void)camera_bitrate, (void)pace_given, (void)qp_min, (void)qp_max;
+    return std::printf("--video camera: only on the board\n"), 1;
+#endif
+  } else if (video == "pattern") {
     media::EncoderSource::Options o;
     o.encoder.width = 320;
     o.encoder.height = 180;
@@ -307,6 +356,18 @@ int peer_main(int argc, char** argv) {
           std::printf("       rtcp: SR sent %llu, no report about our stream yet (RTCP in %llu)\n",
                       (unsigned long long)n.sender_reports, (unsigned long long)n.received);
       }
+      if (camera_source)
+        std::printf("       camera: %u frames, %u pictures dropped (loop behind), %u misses, %u keyframe requests, "
+                    "%.1f ms dequeue -> frame%s\n",
+                    unsigned(camera_source->frames_posted()), unsigned(camera_source->pictures_dropped()),
+                    unsigned(camera_source->misses()), unsigned(camera_source->keyframe_requests()),
+                    camera_source->last_frame_us() / 1000.0,
+#ifdef ESP_PLATFORM
+                    board_camera_status().c_str()
+#else
+                    ""
+#endif
+        );
       if (encoder)
         std::printf("       encoder: %.1f ms to draw + encode the last picture, %u pictures dropped\n",
                     encoder->last_frame_us() / 1000.0, unsigned(encoder->frames_dropped()));

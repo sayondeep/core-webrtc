@@ -42,12 +42,16 @@
   #log div { white-space: pre-wrap; word-break: break-all; }
   .in { color: #0a7d24; } .out { color: #0645ad; } .sys { color: #666; } .bad { color: #b00020; } .state { color: #8a5a00; }
   details { margin: 2px 0 6px 18px; } details pre { margin: 4px 0; font-size: 11px; white-space: pre-wrap; }
+  /* Step 37: ?clock=1 — a big clock next to a big video, for measuring glass-to-glass latency */
+  body.clock video { width: 640px; height: 360px; }
+  #clock { font: bold 64px ui-monospace, Menlo, monospace; margin: 4px 0 8px; }
 </style>
 </head>
 <body>
 <h3 id="title"></h3>
 <canvas id="canvas" width="640" height="360" hidden></canvas>
 <video id="video" autoplay playsinline muted hidden></video>
+<div id="clock" hidden></div>
 <div id="buttons"></div>
 <div id="status">not connected</div>
 <div id="log"></div>
@@ -58,6 +62,24 @@ const role = params.get('role') === 'camera' ? 'camera' : 'viewer';
 const room = params.get('room') || 'demo';
 const auto = params.get('auto');          // scripted run, for automated checks
 document.getElementById('title').textContent = `${role.toUpperCase()}  (room "${room}")`;
+
+// Step 37 — glass-to-glass latency. With ?clock=1 the page shows a clock in
+// milliseconds above the video. Point the camera at this screen: the video
+// then shows the clock as it was when the camera saw it. A photo of the whole
+// screen holds both numbers; their difference is the latency from light
+// entering the lens to the picture on this screen (capture, encode, packets,
+// network, jitter buffer, decode, display).
+if (params.get('clock')) {
+  document.body.classList.add('clock');
+  const el = document.getElementById('clock');
+  el.hidden = false;
+  const tick = () => {
+    const ms = Date.now() % 100000;  // seconds.milliseconds, two digits of seconds
+    el.textContent = (ms / 1000).toFixed(3).padStart(6, '0');
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
 
 // ---------------------------------------------------------------- logging
 const logEl = document.getElementById('log');
@@ -256,6 +278,7 @@ async function showStatus() {
               `, ${s.pliCount ?? 0} PLI ${s.firCount ?? 0} FIR ${s.nackCount ?? 0} NACK sent` +  // Step 33
               `, ${s.retransmittedPacketsReceived ?? 0} resent packets received` +  // Step 34
               `, jitter buffer ${s.jitterBufferEmittedCount ? (1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount).toFixed(0) : '?'} ms` +
+              `${s.qpSum && s.framesDecoded ? ', QP ' + (s.qpSum / s.framesDecoded).toFixed(1) + ' average' : ''}` +  // Step 37
               `${codec ? ', ' + codec.mimeType + ' pt ' + codec.payloadType : ''}` +
               `${s.decoderImplementation ? ', decoder ' + s.decoderImplementation : ''}`;
       if (auto && !snapshotTaken && s.framesDecoded > 45) takeSnapshot();

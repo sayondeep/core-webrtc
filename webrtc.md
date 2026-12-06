@@ -379,7 +379,7 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 |---|---|---|
 | **35** ✅ | Camera experiment, no WebRTC: `esp_video` capture → `esp_h264` hardware encoder (1080p30) → `.h264` → Step 27 analyzer. Try `force_idr`, runtime bitrate, dual stream | The ❓ rows in "P4 media pipeline facts" are answered |
 | **36** ✅ | The stack on the P4: ICE + DTLS (mbedTLS, hardware crypto) + SRTP as an ESP-IDF component, streaming a **file** from flash | File stream from the P4 plays in Chrome |
-| **37** | `CameraSource`: capture task → encoder → frame bus → loop; PLI → `force_idr()`; PSRAM buffers; measure throughput, CPU and latency at 1080p30 | 🎉 **Live 1080p30 camera in Chrome** |
+| **37** ✅ | `CameraSource`: capture task → encoder → frame bus → loop; PLI → `force_idr()`; PSRAM buffers; measure throughput, CPU and latency at 1080p30 | 🎉 **Live 1080p30 camera in Chrome** |
 
 ## A9 — Several viewers  *(moved before TURN, 2026-12-06: a home camera serves the family before it serves a phone on cellular)*
 
@@ -756,7 +756,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - [x] DTLS connected (Step 20)
 - [x] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [x] Chrome plays H.264 from your peer (Step 31)
-- [ ] Live 1080p30 camera from the ESP32-P4 in Chrome (Step 37)
+- [x] Live camera from the ESP32-P4 in Chrome, 1080p25 (Step 37; 1080p30 is out of reach with the camera running)
 - [ ] **Your stack, a Matter camera, in the home (Step 41)**
 - [ ] Two-way audio (Step 43)
 - [ ] Connection through your TURN relay (Step 48)
@@ -1322,3 +1322,14 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **The rule that comes with PSRAM stacks**: such a task must never write or MAP flash; the flash driver switches the cache off (PSRAM with it) and asserts. Found at once: mapping the clip partition from the new PSRAM stack asserted. Flash work (Wi-Fi start-up's NVS, mapping the clip) happens in `app_main` on its internal stack, before the PSRAM tasks start.
 - **Bisected, not guessed**: with everything moved, the board crashed now and then at start-up inside the IDF ("Store access fault" while the main task is created). Adding the settings back one at a time, 16–40 reset-and-call cycles each, found it: Mbed TLS's allocations in PSRAM (3 of 24 cycles; 0 of 128 without). Left out. The first guess (libraries' `.bss`) was wrong; it stays out only because it was never tested alone.
 - A cost: the unit test's SRTP round trip, whose buffers moved from internal RAM to PSRAM, fell 2013 → 1290 packets/s. The app's packet buffers were in PSRAM since Step 36 already. Hot per-packet buffers are faster in internal RAM: a candidate if SRTP becomes the limit.
+
+### Step 37 — The P4's camera live in Chrome
+- 🎉 **The SC2336 camera, live in Chrome from the P4, 1920×1080 at 25 fps**: 0 lost, 0 freezes, Chrome's jitter buffer 40–47 ms; ~2.9 Mbit/s at QP 28; encode 35–36 ms of the 40 ms frame budget; CPU core 0 ~40 %, core 1 ~10 %; internal RAM 358 kB free. 720p30 works too (30 fps, encode 15 ms of 33, 0 freezes). Both directions of negotiation, on 5 GHz and on 2.4 GHz alike. 1080p30 is out (Step 35: ~27 fps with the camera running).
+- **`media::CameraSource`** (`src/media`): the camera as a frame-bus source behind a small `Camera` interface, so the logic — a thread, start/stop by the bus, keyframe requests, dropping when the loop is behind — runs on the Mac with a fake camera (3 tests) and on the board with the real one. Capture and encode on ONE thread (the encoder is hardware; the CPU waits). When the loop falls behind, a PICTURE is handed back unencoded, never an encoded frame dropped (the stream stays decodable).
+- **`esp32/components/wr_camera`**: the SC2336 + esp_h264. Step 35's lessons built in: everything big allocated when the camera opens (start/stop only switch streaming); frames stamped at dequeue (the driver's stamp is 0); the sensor mode switched at run time (`VIDIOC_ENUM_SENSOR_FMT` / `VIDIOC_S_SENSOR_FMT`, by name); the SDP's `profile-level-id` learned from one frame encoded at open (`42c029` at 1080p, `42c01f` at 720p); keyframe and bitrate requests only set flags, the capture thread applies them, so ONE thread touches the encoder. `peer --video camera [--camera 1080p25|720p30] [--bitrate] [--qp MIN-MAX]`; per-second report: encode time, QP range per second, the picture's average colour.
+- **Pacing at 5× the bitrate, not 2.5×** (libwebrtc's factor): at 2.5× a 1080p keyframe waited up to ~0.6–1 s in the pacer and Chrome froze 1–5 times in 20 s; at 5× (20 Mbit/s for 4) the longest wait is 2 ms. Same on the 2.4 GHz network (0 lost, 0 refused; 10 Mbit/s also clean there).
+- **The quality pulsing explained**: per-frame QP (read from each frame's slice header, with the SPS/PPS kept from the last IDR — the first version parsed frames alone and so saw only IDRs) shows esp_h264's rate control swinging over the WHOLE allowed range every second (10–45 → 20–45; 20–40 → 20–40, IDRs stuck at 40). A narrow range makes it near constant quality: **28–34** stayed at 28, sharp, 2.75 Mbit/s for a 4 Mbit/s target; the bitrate then follows the scene (measured on a mostly still scene only).
+- **Measured, not assumed**: a PLI's keyframe arrives 89–172 ms later, not within one frame (the request acts on the next frame STARTED, captured up to a frame earlier, plus 36 ms of encoding). SRTP ~345 µs per packet with the camera running against 240 µs without: the ISP's memory traffic shares the PSRAM. The camera stack takes ~170 kB of internal RAM. The green tint of Step 35's recordings did not reappear: average colour U ≈ 120, V ≈ 132 (128 = neutral), a slightly warm cast, and the right tuning file (eco5) for this chip; cause not found.
+- **A stale build setting**: `WR_PEER_PACE=5`, left in the board's CMake cache since Step 31, silently overrode the pacing (a 4–4.8 Mbit/s stream paced at 5: the queue grew to 1.7 s). Cleared; when numbers disagree with the configuration, check what the build received.
+- `call.html`: Chrome's average QP; `?clock=1` shows a millisecond clock for a glass-to-glass photo (latency not yet measured).
+- 401 tests (Mac with `-Werror`, ASan + UBSan, TSan; P4); recorder-only 88.

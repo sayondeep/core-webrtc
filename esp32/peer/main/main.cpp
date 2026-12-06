@@ -17,6 +17,7 @@
 #include "freertos/idf_additions.h"
 #include "http/http.h"
 #include "wr_board.h"
+#include "wr_camera.h"
 
 int peer_main(int argc, char** argv);  // apps/peer.cpp
 
@@ -67,6 +68,39 @@ bool flash_clip(const uint8_t** data, size_t* len) {
   if (!clip_data) return false;
   *data = clip_data, *len = clip_len;
   return true;
+}
+
+// Step 37 — the camera for apps/peer.cpp's --video camera.
+static wr_camera::P4Camera* g_camera = nullptr;  // for the status line (owned by peer_main)
+
+std::unique_ptr<wr::media::Camera> open_board_camera(const std::string& mode, uint32_t bitrate, int qp_min, int qp_max,
+                                                     std::string* plid, std::string* what, std::string* error) {
+  wr_camera::Config c;
+  if (qp_min > 0) c.qp_min = qp_min;
+  if (qp_max > 0) c.qp_max = qp_max;
+  if (mode == "720p30") c.width = 1280, c.height = 720, c.fps = 30;
+  else if (mode != "1080p25") return (*error = "camera mode " + mode + ": use 1080p25 or 720p30"), nullptr;
+  c.bitrate = bitrate;
+  std::unique_ptr<wr_camera::P4Camera> cam = wr_camera::P4Camera::open(c, error);
+  if (!cam) return nullptr;
+  *plid = cam->profile_level_id();
+  char line[160];
+  std::snprintf(line, sizeof line, "camera %dx%d at %d fps (sensor mode %s), QP %d..%d, an IDR every %d frames", c.width,
+                c.height, c.fps, cam->sensor_mode().c_str(), cam->config().qp_min, cam->config().qp_max, cam->config().gop);
+  *what = line;
+  g_camera = cam.get();
+  return cam;
+}
+
+std::string board_camera_status() {
+  if (!g_camera) return "";
+  wr_camera::ColorStats col = g_camera->color();
+  char s[192];
+  // A neutral (white, grey) scene has U = V = 128; below in both = green.
+  wr_camera::P4Camera::QpWindow q = g_camera->take_qp();
+  std::snprintf(s, sizeof s, " | encode %.1f ms | QP %d..%d (avg %.1f, last IDR %d) | picture Y %.0f U %.1f V %.1f",
+                g_camera->last_encode_us() / 1000.0, q.min, q.max, q.avg, q.idr_qp, col.y, col.u, col.v);
+  return s;
 }
 
 // Step 36 — how busy each core is, once a second, from FreeRTOS's run-time
