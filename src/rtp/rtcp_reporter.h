@@ -10,7 +10,8 @@
 //   IN, every compound packet from the viewer (PeerConnection::on_rtcp):
 //       report blocks about our SSRC  -> loss, jitter, highest sequence, RTT
 //       PLI, FIR about our SSRC       -> on_keyframe_request (Step 33)
-//       NACK, TWCC, REMB              -> counted (acted on in Steps 34, B1)
+//       NACK about our SSRC           -> on_nack (Step 34)
+//       TWCC, REMB                    -> counted (bandwidth estimation, B1)
 //       BYE                           -> counted
 //
 // WHEN TO SEND (RFC 3550 §6.2-6.3). The RFC sizes the interval so RTCP uses
@@ -40,6 +41,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "core/loop.h"
 #include "rtp/rtcp.h"
@@ -102,6 +104,8 @@ class RtcpReporter {
   std::function<void(const std::string&)> on_log;  // the first SR, the first report about us
   // Step 33: the viewer wants a keyframe ("PLI" or "FIR"). Repeated FIRs are filtered out here.
   std::function<void(const char* what)> on_keyframe_request;
+  // Step 34: the sequence numbers the viewer is missing (one NACK message).
+  std::function<void(const std::vector<uint16_t>& seqs)> on_nack;
 
  private:
   void schedule(int64_t base_ms);

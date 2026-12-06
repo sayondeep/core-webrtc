@@ -147,7 +147,12 @@ void RtcpReporter::on_rtcp(const uint8_t* packet, size_t len) {
       }
     }
     else if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtAfb) counters_.remb++;
-    else if (f.type == rtcp::kRTPFB && f.fmt == rtcp::kFmtNack) counters_.nack_messages++, counters_.nacked_packets += f.nack.size();
+    else if (f.type == rtcp::kRTPFB && f.fmt == rtcp::kFmtNack) {
+      counters_.nack_messages++;
+      counters_.nacked_packets += f.nack.size();
+      if (f.media_ssrc != cfg_.ssrc) counters_.not_about_us++;
+      else if (on_nack && !f.nack.empty()) on_nack(f.nack);
+    }
     else if (f.type == rtcp::kRTPFB && f.fmt == rtcp::kFmtTwcc) counters_.twcc++;
     else counters_.other++;
   }

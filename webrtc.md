@@ -371,7 +371,7 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 | **31** ✅ | 90 kHz timestamps from capture time, marker bit, **pacing** | RFC 3550 §5.1 | 🎉 **Chrome plays video from your peer** |
 | **32** ✅ | RTCP: SR, RR, SDES, compound; RTT | RFC 3550 §6 | RTT shown |
 | **33** ✅ | PLI/FIR → `request_keyframe()` (rate-limited) | RFC 4585 §6.3, RFC 5104 | Late joiner gets picture fast |
-| **34** | NACK → retransmission buffer | RFC 4585 §6.2 | Clean video under loss |
+| **34** ✅ | NACK → retransmission buffer | RFC 4585 §6.2 | Clean video under loss |
 
 ## A8 — ESP32-P4 camera  *(hardware early, so its limits shape everything after)*
 
@@ -1279,3 +1279,21 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **A test that lied**: loss "every 200th packet" with a GOP of ~196 packets (80-packet keyframe + 29 P-frames) hit every keyframe in a row; nothing ever decoded and it looked like a Chrome bug (x264's small keyframes slipped through). Simulated loss is random now (xorshift, fixed seed: the same losses every run). Also fixed in the tests: `run_until` left its timers armed (the next call ran a dead `check`), and a log vector died before the streamer that writes to it (ASan). On the P4 one loop doing both ends' SRTP at 8 Mbit/s fell behind, sped up and overflowed lwIP's 6-datagram socket queue: no keyframe arrived whole; the tests pace at 3 Mbit/s.
 - `peer --gop N --drop N --no-pli`; board `idf.py -DWR_PEER_ARGS="--gop 300 --drop 200" build` (back: `-DWR_PEER_ARGS=`). `call.html`: Chrome's PLI/FIR/NACK counts and total frozen time.
 - 387 tests (Mac with `-Werror`, ASan + UBSan, TSan; P4); recorder-only 88. `tests/test_keyframes.cpp`: FIR byte for byte; PLI/FIR to requests, repeated FIR numbers and other SSRCs ignored; the answer to Chrome's real offer keeps exactly `nack pli` and `ccm fir`; the three rules with timings; give-up; loss → PLI → keyframe → recovery through ICE/DTLS/SRTP (recoveries 36–680 ms); the late joiner.
+
+### Step 34 — NACK: resending what was lost
+- **Two ways to repair loss**: a new keyframe (PLI, Step 33: a whole picture, after Chrome's ~3 s wait, a freeze) or the one missing packet again (**NACK**, RFC 4585 §6.2.1, RTPFB FMT 1: a lost sequence number + a 16-bit mask for the next 16), about one RTT after the loss. NACK is the first line; PLI the fallback when a resend cannot help (too old, too much loss). We list `a=rtcp-fb:<pt> nack` now (with `nack pli`, `ccm fir`).
+- **`rtp::PacketHistory`** (sender): every packet as it LEFT, already SRTP-encrypted: a resend is the same bytes, no crypto (~0.5 ms saved per packet on the P4), same SRTP index (the receiver never saw it; a late original would be dropped by its replay check). Bounded by age (1 s) and bytes (1 MB); consecutive sequence numbers, so a lookup is one 16-bit subtraction. Rules: not in the history → nothing (the receiver falls back to PLI); resent less than one RTT ago → ignored (asked before our resend could arrive); resends limited to half the pacing rate (a token bucket: loss often means congestion). `PeerConnection::protect_rtp` + `send_srtp_packet` split `send_rtp`, so a packet is encrypted once, kept, and sent again unchanged. The **pacer** puts resends ahead of waiting media, in order among themselves: a frame is waiting for them.
+- **`rtp::NackTracker`** (receiver, for the tests now and B2 later): skipped numbers are missing; asked again once per RTT, at most 10 times, for at most 1 s; sending order kept across the 16-bit wrap; a jump of thousands is not loss to repair. (Chrome also waits a moment before the first NACK in case of reordering.)
+- **Plain resend vs RTX** (RFC 4588: a stream of its own, own PT/SSRC/sequence numbers, the original number inside): plain needs no SDP. Its cost showed in Chrome's stats: `retransmittedPacketsReceived` stayed 0 though every resend arrived; a plain resend looks like the original, so the receiver cannot tell late from repaired (loss statistics, bandwidth estimation: RTX for B1).
+- **Measured**, 20 s, 1 loss in 200 packets, a keyframe every 10 s:
+
+  | | frames decoded | frozen | PLI | Chrome "lost" |
+  |---|---|---|---|---|
+  | Mac, resending on | 564–597 | 0.2 s | 0 | 0 |
+  | Mac, `--no-nack` | 180–182 | 12.8 s | 5 | 16 |
+  | P4 over 5 GHz Wi-Fi, resending on | 268 (all, 15 fps) | 0 s | 0 | 0 |
+  | P4, `--no-nack` | 43 | 9.4 s | 6 | 14 |
+
+  Every NACK answered (P4: 11 of 11, RTT ~20 ms); no keyframe needed at all. History peak 137–202 packets, 150–220 kB. Chrome's jitter buffer 21–37 ms with resends, 35–54 ms without: waiting one RTT for a packet is cheaper than a keyframe burst. Limits: a long RTT (resends too late: FEC), a lost LAST packet (no later packet shows the gap), a link too slow (only a lower bitrate helps: B1).
+- `peer --no-nack` (not listed, no history, nothing resent); a NACK line every second; `call.html`: resent packets and jitter buffer delay.
+- 394 tests (Mac with `-Werror`, ASan + UBSan, TSan; P4); recorder-only 88. `tests/test_nack.cpp`: history across the wrap, the same bytes back, age and byte limits, the RTT and budget rules; tracker gaps, retries, giving up, wrap order; resends ahead of media in the pacer; through ICE/DTLS/SRTP with one packet in 40 lost and keyframe requests OFF: all 120 frames whole and identical, slowest repair 11 ms (Mac) / 13 ms (P4).

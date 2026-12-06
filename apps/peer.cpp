@@ -20,6 +20,7 @@
 //   --gop N                            -> Step 33: the pattern's keyframe interval in frames (default 60)
 //   --drop N                           -> Step 33: lose one RTP packet in N on purpose, at random (recovery test)
 //   --no-pli                           -> Step 33: do not list PLI/FIR in the SDP and ignore them (to compare)
+//   --no-nack                          -> Step 34: do not list NACK in the SDP, keep no history, resend nothing
 //
 // Since Step 17a this file holds no WebRTC logic. It only WIRES two parts
 // (pc/parts.h) inside one program — the "together" flavour:
@@ -39,6 +40,7 @@
 //     nobody answers: connectionState stays "connecting", then "failed".
 //     The DTLS fingerprint in our SDP is a random placeholder (certificate: A5)
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -112,6 +114,7 @@ int peer_main(int argc, char** argv) {
   int gop = 60;            // Step 33
   uint32_t drop_one_in = 0;
   bool keyframe_requests = true;
+  bool retransmission = true;  // Step 34
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--call") == 0) call_on_connect = true;
     else if (std::strcmp(argv[i], "--no-stun") == 0) config.ice.stun_servers.clear();
@@ -121,7 +124,15 @@ int peer_main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--no-pace") == 0) pacing.enabled = false;
     else if (std::strcmp(argv[i], "--gop") == 0 && i + 1 < argc) gop = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--drop") == 0 && i + 1 < argc) drop_one_in = uint32_t(std::atoi(argv[++i]));
-    else if (std::strcmp(argv[i], "--no-pli") == 0) config.media[0].codecs[0].rtcp_fb.clear(), keyframe_requests = false;
+    else if (std::strcmp(argv[i], "--no-pli") == 0) {
+      auto& fb = config.media[0].codecs[0].rtcp_fb;
+      fb.erase(std::remove_if(fb.begin(), fb.end(), [](const std::string& f) { return f != "nack"; }), fb.end());
+      keyframe_requests = false;
+    } else if (std::strcmp(argv[i], "--no-nack") == 0) {
+      auto& fb = config.media[0].codecs[0].rtcp_fb;
+      fb.erase(std::remove(fb.begin(), fb.end(), std::string("nack")), fb.end());
+      retransmission = false;
+    }
     else if (std::strcmp(argv[i], "--stun") == 0 && i + 1 < argc) {
       if (!stun_given) config.ice.stun_servers.clear();  // the first --stun replaces the default
       stun_given = true;
@@ -182,6 +193,7 @@ int peer_main(int argc, char** argv) {
   pc::LocalStreamer streamer(loop, config);
   streamer.set_video(&bus, pacing);
   streamer.set_keyframe_requests(keyframe_requests);
+  streamer.set_retransmission(retransmission);
   if (drop_one_in) {
     streamer.set_loss_simulation(drop_one_in);
     std::printf("video: losing one RTP packet in %u on purpose, at random (--drop)\n", unsigned(drop_one_in));
@@ -263,6 +275,13 @@ int peer_main(int argc, char** argv) {
                       (unsigned long long)k->counters().stale, (unsigned long long)k->counters().keyframes,
                       (long long)k->counters().last_response_ms,
                       (unsigned long long)streamer.dropped_on_purpose());
+        if (const rtp::PacketHistory* h = streamer.packet_history())
+          std::printf("       nack: %llu NACKs, %llu packets asked for -> %llu resent, %llu not in the history, "
+                      "%llu too soon, %llu over budget | history %zu packets, %zu kB\n",
+                      (unsigned long long)streamer.nack_messages(), (unsigned long long)h->counters().requested,
+                      (unsigned long long)h->counters().resent, (unsigned long long)h->counters().not_found,
+                      (unsigned long long)h->counters().too_soon, (unsigned long long)h->counters().rate_limited,
+                      h->packets(), h->bytes() / 1024);
         else
           std::printf("       rtcp: SR sent %llu, no report about our stream yet (RTCP in %llu)\n",
                       (unsigned long long)n.sender_reports, (unsigned long long)n.received);

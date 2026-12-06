@@ -30,10 +30,10 @@ int64_t Pacer::oldest_wait_ms() const {
   return queue_.empty() ? 0 : EventLoop::now_ms() - queue_.front().queued_ms;
 }
 
-void Pacer::enqueue(const uint8_t* packet, size_t len) {
+void Pacer::enqueue(const uint8_t* packet, size_t len, bool resend) {
   if (!cfg_.enabled) {
     // No pacing: straight out, the way Step 30b's packets would go.
-    if (send_(packet, len)) sent_++;
+    if (send_(packet, len, resend)) sent_++;
     else send_failures_++;
     count_sent(EventLoop::now_ms());
     return;
@@ -42,7 +42,13 @@ void Pacer::enqueue(const uint8_t* packet, size_t len) {
     dropped_++;
     return;
   }
-  queue_.push_back({Bytes(packet, packet + len), EventLoop::now_ms()});
+  if (resend) {
+    // After the resends already waiting, before every media packet.
+    queue_.insert(queue_.begin() + long(resends_queued_), {Bytes(packet, packet + len), EventLoop::now_ms(), true});
+    resends_queued_++;
+  } else {
+    queue_.push_back({Bytes(packet, packet + len), EventLoop::now_ms(), false});
+  }
   queued_bytes_ += len;
   // No timer running = nothing is waiting: see at once what the budget allows.
   // (NOT a fresh budget: the sender hands over a frame packet by packet, each
@@ -90,8 +96,9 @@ void Pacer::process() {
     Item& it = queue_.front();
     int64_t waited = now - it.queued_ms;
     if (waited > max_wait_ms_) max_wait_ms_ = waited;
-    if (send_(it.data.data(), it.data.size())) sent_++;
+    if (send_(it.data.data(), it.data.size(), it.resend)) sent_++;
     else send_failures_++;
+    if (it.resend) resends_queued_--;
     budget_bytes_ -= double(it.data.size());
     queued_bytes_ -= it.data.size();
     queue_.pop_front();

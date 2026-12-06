@@ -27,7 +27,9 @@
 // queue drains within that time (late video is worse than bursty video).
 //
 // Packets are COPIED in (the sender's buffer is reused for the next packet)
-// and handed to `send` in order. With SRTP, PeerConnection::send_rtp encrypts
+// and handed to `send` in order — except RESENDS (Step 34, after a NACK):
+// they jump ahead of the media waiting in the queue (in order among
+// themselves), because a frame on the viewer's side is waiting for them. With SRTP, PeerConnection::send_rtp encrypts
 // as they leave, so sequence numbers and SRTP indexes stay in step.
 
 #pragma once
@@ -51,14 +53,15 @@ class Pacer {
     size_t max_queue_bytes = 4 * 1024 * 1024;  // beyond this, new packets are dropped (counted)
     bool enabled = true;             // false: send at once (to compare)
   };
-  using SendFn = std::function<bool(const uint8_t* packet, size_t len)>;
+  // `resend`: the packet was queued with resend = true (Step 34).
+  using SendFn = std::function<bool(const uint8_t* packet, size_t len, bool resend)>;
 
   Pacer(EventLoop& loop, const Config& config, SendFn send);
   ~Pacer();
   Pacer(const Pacer&) = delete;
   Pacer& operator=(const Pacer&) = delete;
 
-  void enqueue(const uint8_t* packet, size_t len);
+  void enqueue(const uint8_t* packet, size_t len, bool resend = false);
   void set_rate(uint32_t bps) { cfg_.rate_bps = bps; }
   uint32_t rate() const { return cfg_.rate_bps; }
 
@@ -77,6 +80,7 @@ class Pacer {
   struct Item {
     Bytes data;
     int64_t queued_ms;
+    bool resend;
   };
   void process();
   void arm();
@@ -87,6 +91,7 @@ class Pacer {
   SendFn send_;
   std::deque<Item> queue_;
   size_t queued_bytes_ = 0;
+  size_t resends_queued_ = 0;  // they are all at the front
   double budget_bytes_ = 0;
   int64_t last_ms_ = 0;
   EventLoop::TimerId timer_ = 0;

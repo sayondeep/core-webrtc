@@ -117,6 +117,14 @@ class PeerConnection {
   // or if ICE cannot send it.
   bool send_rtp(const uint8_t* packet, size_t len);
   bool send_rtcp(const uint8_t* packet, size_t len);
+  // Step 34: the two halves of send_rtp, for a sender that keeps what it
+  // sent (to resend it after a NACK without encrypting it again):
+  //   protect_rtp       plain RTP -> SRTP in `out` (nothing is sent)
+  //   send_srtp_packet  an SRTP packet made by protect_rtp, as it is, through ICE
+  // Resending the same bytes is safe: the receiver never saw that SRTP index
+  // (the packet was lost), and if it did, its replay check drops the copy.
+  bool protect_rtp(const uint8_t* packet, size_t len, Bytes& out);
+  bool send_srtp_packet(const uint8_t* packet, size_t len);
 
   // Step 31 — after offer/answer: how to send our stream of this kind
   // ("video"). nullopt before the negotiation is complete, if the m-line was

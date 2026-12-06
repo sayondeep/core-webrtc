@@ -254,6 +254,8 @@ async function showStatus() {
               `, jitter ${((s.jitter ?? 0) * 1000).toFixed(1)} ms, ${s.freezeCount ?? 0} freezes` +
               ` (${(s.totalFreezesDuration ?? 0).toFixed(1)} s frozen)` +
               `, ${s.pliCount ?? 0} PLI ${s.firCount ?? 0} FIR ${s.nackCount ?? 0} NACK sent` +  // Step 33
+              `, ${s.retransmittedPacketsReceived ?? 0} resent packets received` +  // Step 34
+              `, jitter buffer ${s.jitterBufferEmittedCount ? (1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount).toFixed(0) : '?'} ms` +
               `${codec ? ', ' + codec.mimeType + ' pt ' + codec.payloadType : ''}` +
               `${s.decoderImplementation ? ', decoder ' + s.decoderImplementation : ''}`;
       if (auto && !snapshotTaken && s.framesDecoded > 45) takeSnapshot();

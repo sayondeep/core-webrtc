@@ -427,6 +427,31 @@ bool PeerConnection::send_srtp(bool rtcp, const uint8_t* packet, size_t len) {
 }
 
 bool PeerConnection::send_rtp(const uint8_t* packet, size_t len) { return send_srtp(false, packet, len); }
+
+bool PeerConnection::protect_rtp(const uint8_t* packet, size_t len, Bytes& out) {
+  if (!srtp_out_.ready()) return false;
+  out.resize(len + srtp::kRtpOverhead);
+  std::copy(packet, packet + len, out.begin());
+  size_t n = len;
+  srtp::Status st = srtp_out_.protect_rtp(out.data(), n, out.size());
+  if (st != srtp::Status::Ok) {
+    uint16_t bit = uint16_t(1u << int(st));
+    if (!(srtp_tx_refusals_logged_ & bit)) {
+      srtp_tx_refusals_logged_ |= bit;
+      log(std::string("srtp: not sent: ") + srtp::status_name(st));
+    }
+    return false;
+  }
+  out.resize(n);
+  return true;
+}
+
+bool PeerConnection::send_srtp_packet(const uint8_t* packet, size_t len) {
+  if (!srtp_out_.ready() || !agent_) return false;  // keys gone: the session is over
+  if (agent_->send(packet, len) != ice::SendResult::Ok) return false;
+  srtp_stats_.rtp_out++;
+  return true;
+}
 bool PeerConnection::send_rtcp(const uint8_t* packet, size_t len) { return send_srtp(true, packet, len); }
 
 bool PeerConnection::add_ice_candidate(const IceCandidate& c, std::string* error) {

@@ -65,7 +65,7 @@ TEST(pacer_spreads_a_burst_at_its_rate_in_order) {
   int64_t first = 0, last = 0;
   rtp::Pacer::Config cfg;
   cfg.rate_bps = 4'800'000;
-  rtp::Pacer p(loop, cfg, [&](const uint8_t* d, size_t) {
+  rtp::Pacer p(loop, cfg, [&](const uint8_t* d, size_t, bool) {
     int64_t now = platform::now_ms();
     if (order.empty()) first = now;
     last = now;
@@ -96,7 +96,7 @@ TEST(pacer_off_sends_everything_at_once) {
   int sent = 0;
   rtp::Pacer::Config cfg;
   cfg.enabled = false;
-  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t) { return ++sent, true; });
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) { return ++sent, true; });
   Bytes pkt(1200, 0);
   for (int i = 0; i < 80; i++) p.enqueue(pkt.data(), pkt.size());
   CHECK_EQ(sent, 80);           // no loop needed: gone before enqueue returns
@@ -111,7 +111,7 @@ TEST(pacer_never_holds_a_packet_longer_than_max_queue_ms) {
   rtp::Pacer::Config cfg;
   cfg.rate_bps = 100'000;
   cfg.max_queue_ms = 300;
-  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t) { return ++sent, true; });
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) { return ++sent, true; });
   Bytes pkt(1200, 0);
   for (int i = 0; i < 100; i++) p.enqueue(pkt.data(), pkt.size());
   int64_t t0 = platform::now_ms();
@@ -127,7 +127,7 @@ TEST(pacer_drops_when_its_queue_is_full_and_an_idle_pacer_sends_at_once) {
   rtp::Pacer::Config cfg;
   cfg.rate_bps = 1'000'000;
   cfg.max_queue_bytes = 10 * 1200;
-  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t) { return ++sent, true; });
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) { return ++sent, true; });
   Bytes pkt(1200, 0);
   p.enqueue(pkt.data(), pkt.size());
   CHECK_EQ(sent, 1);  // idle: the first packet does not wait for a timer

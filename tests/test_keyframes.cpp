@@ -91,7 +91,7 @@ TEST(rtcp_reporter_turns_pli_and_new_firs_into_requests) {
 
 // ---- SDP: we say we accept them, the answer keeps what both list -------------------------------------
 
-TEST(sdp_answer_to_chrome_accepts_pli_and_fir_but_not_nack_yet) {
+TEST(sdp_answer_to_chrome_accepts_nack_pli_and_fir) {
   EventLoop loop;
   pc::Configuration c;
   c.media.push_back(pc::camera_video_capability());
@@ -103,13 +103,13 @@ TEST(sdp_answer_to_chrome_accepts_pli_and_fir_but_not_nack_yet) {
   CHECK(answer.has_value());
   if (!answer) return;
   // Chrome offered goog-remb, transport-cc, ccm fir, nack, nack pli for H.264:
-  // only the two we act on come back.
+  // only the three we act on come back (nack since Step 34).
   std::vector<std::string> fb;
   for (size_t at = 0; (at = answer->sdp.find("a=rtcp-fb:", at)) != std::string::npos; at++) {
     size_t sp = answer->sdp.find(' ', at), eol = answer->sdp.find("\r\n", at);
     fb.push_back(answer->sdp.substr(sp + 1, eol - sp - 1));
   }
-  CHECK(fb == std::vector<std::string>({"nack pli", "ccm fir"}));
+  CHECK(fb == std::vector<std::string>({"nack", "nack pli", "ccm fir"}));
 
   // A viewer that does not list them gets none (it would not send them anyway).
   pc::Configuration v = c;

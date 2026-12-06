@@ -43,12 +43,19 @@
 //
 //   reporter ──PLI/FIR──> KeyframeRequests ──> FrameBus::request_keyframe
 //   sender ──every keyframe handed to the pacer──> KeyframeRequests
+//
+// Step 34 — RESENDING. Every packet is encrypted as it leaves the pacer and
+// kept (encrypted) in an rtp::PacketHistory for about a second:
+//
+//   reporter ──NACK: seqs──> PacketHistory ──found, allowed──> Pacer (front of the queue)
+//            ──> PeerConnection::send_srtp_packet (the same bytes again: no crypto)
 
 #pragma once
 
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "core/loop.h"
 #include "media/frame_bus.h"
@@ -56,6 +63,7 @@
 #include "pc/peer_connection.h"
 #include "rtp/keyframe_requests.h"
 #include "rtp/pacer.h"
+#include "rtp/packet_history.h"
 #include "rtp/rtcp_reporter.h"
 #include "rtp/video_sender.h"
 
@@ -88,6 +96,11 @@ class LocalStreamer : public Streamer {
   // of the SDP is not enough to switch them off.
   void set_keyframe_requests(bool on) { keyframe_requests_on_ = on; }
   const rtp::KeyframeRequests* keyframe_requests() const { return keyframes_.get(); }
+  // Step 34: false = no history, NACKs ignored (to compare). Before the session.
+  void set_retransmission(bool on) { retransmission_on_ = on; }
+  const rtp::PacketHistory* packet_history() const { return history_.get(); }
+  uint64_t nack_messages() const { return nack_messages_; }
+  uint64_t resends_sent() const { return resends_sent_; }
   uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
 
   void handle(const Message& m) override;
@@ -109,6 +122,7 @@ class LocalStreamer : public Streamer {
   void start_video();  // Step 31
   void stop_video();
   void keyframe_request(const char* what);  // Step 33
+  void nack(const std::vector<uint16_t>& seqs);  // Step 34
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -122,6 +136,10 @@ class LocalStreamer : public Streamer {
   int64_t rtcp_interval_ms_ = 1000;
   std::unique_ptr<rtp::RtcpReporter> rtcp_;  // Step 32. Before pacer_: the pacer counts into it
   std::unique_ptr<rtp::KeyframeRequests> keyframes_;  // Step 33
+  std::unique_ptr<rtp::PacketHistory> history_;       // Step 34. Before pacer_: the pacer stores into it
+  bool retransmission_on_ = true;
+  Bytes srtp_buf_;  // the packet being sent, encrypted
+  uint64_t nack_messages_ = 0, resends_sent_ = 0;
   uint32_t drop_one_in_ = 0;
   uint32_t drop_rng_ = 0x2545f491;  // xorshift32 state
   bool keyframe_requests_on_ = true;
