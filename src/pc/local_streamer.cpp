@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "core/bytes.h"
+#include "h264/nal.h"
 #include "platform/platform.h"
 
 namespace wr::pc {
@@ -40,6 +41,30 @@ sdp::MediaCapability camera_video_capability() {
   return video;
 }
 
+std::string h264_profile_level_id(const uint8_t* annex_b, size_t len) {
+  // The SPS comes first in a stream; no need to walk megabytes for it.
+  for (const h264::NalUnit& n : h264::split_annex_b(annex_b, len < 65536 ? len : 65536)) {
+    if (n.type() != 7 || n.size < 4) continue;
+    // Right after the NAL header byte: profile_idc, constraint flags, level_idc.
+    char id[8];
+    std::snprintf(id, sizeof id, "%02x%02x%02x", unsigned(n.data[1]), unsigned(n.data[2]), unsigned(n.data[3]));
+    return id;
+  }
+  return "";
+}
+
+bool use_profile_level_of(sdp::MediaCapability& video, const uint8_t* annex_b, size_t len) {
+  std::string id = h264_profile_level_id(annex_b, len);
+  if (id.empty()) return false;
+  for (sdp::Codec& c : video.codecs) {
+    if (!c.is("H264")) continue;
+    size_t at = c.fmtp.find("profile-level-id=");
+    if (at == std::string::npos) c.fmtp += (c.fmtp.empty() ? "" : ";") + std::string("profile-level-id=") + id;
+    else c.fmtp.replace(at + 17, 6, id);
+  }
+  return true;
+}
+
 LocalStreamer::~LocalStreamer() { stop_video(); }
 
 void LocalStreamer::start_video() {
@@ -74,7 +99,9 @@ void LocalStreamer::start_video() {
     const uint8_t* out = packet;
     size_t out_len = len;
     if (!resend) {
+      const int64_t t0 = platform::now_us();
       if (!pc->protect_rtp(packet, len, srtp_buf_)) return false;
+      srtp_us_ += uint64_t(platform::now_us() - t0), srtp_packets_++;
       rtcp->on_rtp_sent(packet, len);
       if (history_) history_->store(uint16_t(packet[2] << 8 | packet[3]), srtp_buf_.data(), srtp_buf_.size(), EventLoop::now_ms());
       out = srtp_buf_.data();
@@ -223,6 +250,7 @@ void LocalStreamer::stop_video() {
   keyframes_.reset();
   history_.reset();  // after the pacer, which stores into it
   nack_messages_ = resends_sent_ = 0;
+  srtp_us_ = srtp_packets_ = 0;
 }
 
 void LocalStreamer::close_peer_connection() {

@@ -20,6 +20,10 @@ bool tls12_prf_sha256(const uint8_t* secret, size_t secret_len, const char* labe
 
   // seed' = label + seed
   const size_t label_len = std::strlen(label);
+  // Labels are a few words, seeds two 32-byte randoms. A bound keeps
+  // label_len + seed_len from ever wrapping (and at -O2 the compiler insists:
+  // without it, it warns that the copy below could be 2 GB long).
+  if (label_len > 256 || seed_len > 4096) return false;
   std::vector<uint8_t> seed2(label_len + seed_len);
   std::memcpy(seed2.data(), label, label_len);
   if (seed_len > 0) std::memcpy(seed2.data() + label_len, seed, seed_len);

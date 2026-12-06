@@ -80,6 +80,7 @@ class PacketHistory {
     int resends = 0;
   };
   void evict(int64_t now_ms);
+  static constexpr uint16_t kMaxGap = 64;  // missing numbers filled with empty entries; more = a new sequence
 
   Config cfg_;
   std::deque<Entry> entries_;  // consecutive sequence numbers, oldest first

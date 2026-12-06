@@ -15,6 +15,8 @@
 //   --relay                            -> transport policy "relay": no host/srflx at all
 //   --video pattern                    -> Step 31: our encoder (Step 28) in its own thread, 320x180 at 30 fps
 //   --video clip.h264                  -> an .h264 file, looped at its frame rate (Constrained Baseline!)
+//   --video flash                      -> Step 36, on the board: the clip in the "clip" flash partition
+//                                         (esp32/peer/make_clip.py); the SDP takes its level from the file's SPS
 //   --pace 4 / --no-pace               -> pacing rate in Mbit/s / send every packet at once
 //   (Step 32: once a second, also what the viewer's RTCP reports say: RTT, loss, jitter)
 //   --gop N                            -> Step 33: the pattern's keyframe interval in frames (default 60)
@@ -89,6 +91,8 @@ static Bytes read_file(const std::string& path) {
 #ifdef ESP_PLATFORM
 // The board has no web/ folder: esp32/peer/main/main.cpp serves the page from flash.
 http::Response embedded_file(const std::string& path);
+// Step 36: the clip in the "clip" flash partition, memory-mapped (esp32/peer/main/main.cpp).
+bool flash_clip(const uint8_t** data, size_t* len);
 #endif
 
 int peer_main(int argc, char** argv) {
@@ -182,7 +186,23 @@ int peer_main(int argc, char** argv) {
     std::printf("video: the test pattern through our encoder (Step 28), 320x180, 30 fps, a keyframe every %d frames\n",
                 o.encoder.keyframe_interval);
   } else {
-    auto fs = std::make_unique<media::FileSource>(loop, read_file(video));
+    Bytes clip;
+    if (video == "flash") {
+#ifdef ESP_PLATFORM
+      const uint8_t* p = nullptr;
+      size_t n = 0;
+      if (!flash_clip(&p, &n)) return std::printf("video flash: no clip in the \"clip\" partition (esp32/peer/make_clip.py)\n"), 1;
+      clip.assign(p, p + n);  // into RAM (PSRAM): FileSource owns its bytes
+#else
+      return std::printf("--video flash: only on the board\n"), 1;
+#endif
+    } else {
+      clip = read_file(video);
+    }
+    // Step 36: the SDP says what this stream is (its SPS's profile and level).
+    if (pc::use_profile_level_of(config.media[0], clip.data(), clip.size()))
+      std::printf("video: profile-level-id %s, from the stream's SPS\n", pc::h264_profile_level_id(clip.data(), clip.size()).c_str());
+    auto fs = std::make_unique<media::FileSource>(loop, std::move(clip));
     if (!fs->ok()) return std::printf("video %s: %s\n", video.c_str(), fs->error().c_str()), 1;
     std::printf("video: %s, %zu frames at %.2f fps, looped\n", video.c_str(), fs->frame_count(), fs->fps());
     source = std::move(fs);
@@ -250,10 +270,11 @@ int peer_main(int argc, char** argv) {
     if (const rtp::VideoSender* vs = streamer.video_sender()) {
       const rtp::Pacer* pq = streamer.pacer();
       std::printf("video: %3llu frames/s, %4llu packets/s, %6.0f kbit/s | pacer: queue %zu, longest wait %lld ms, "
-                  "biggest burst %zu packets in %lld ms, %llu refused by the socket\n",
+                  "biggest burst %zu packets in %lld ms, %llu refused by the socket | SRTP %.0f us per packet\n",
                   (unsigned long long)(vs->frames() - last_frames), (unsigned long long)(vs->packets() - last_packets),
                   (vs->bytes() - last_bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
-                  pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures());
+                  pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures(),
+                  streamer.srtp_us_per_packet());
       // Step 32: what the viewer's receiver reports say about our stream.
       if (const rtp::RtcpReporter* rc = streamer.rtcp()) {
         const rtp::RtcpReporter::Remote& r = rc->remote();

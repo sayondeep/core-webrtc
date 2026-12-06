@@ -98,6 +98,28 @@ TEST(packet_history_forgets_by_age_and_by_bytes) {
   CHECK_EQ(h.packets(), size_t(1));
 }
 
+TEST(packet_history_keeps_its_packets_across_a_small_gap) {
+  // Step 36, found on the P4: one packet could not be encrypted (no memory),
+  // so it was never stored; the next store must not throw the history away.
+  PacketHistory h({});
+  for (uint16_t s : {uint16_t(65534), uint16_t(65535), uint16_t(0), /* 1 and 2 never stored */ uint16_t(3), uint16_t(4)}) {
+    Bytes p = packet_of(s);
+    h.store(s, p.data(), p.size(), 0);
+  }
+  const Bytes* p = nullptr;
+  for (uint16_t s : {uint16_t(65534), uint16_t(0), uint16_t(3), uint16_t(4)}) {
+    CHECK(h.request(s, -1, 0, &p) == Verdict::Resend);
+    CHECK(p && *p == packet_of(s));
+  }
+  CHECK(h.request(1, -1, 0, &p) == Verdict::NotFound);  // the gap itself: nothing to resend
+  CHECK(h.request(2, -1, 0, &p) == Verdict::NotFound);
+  CHECK_EQ(h.bytes(), size_t(500));  // the gap holds no bytes
+  // A step backwards is a new sequence.
+  Bytes q = packet_of(2);
+  h.store(2, q.data(), q.size(), 0);
+  CHECK_EQ(h.packets(), size_t(1));
+}
+
 TEST(packet_history_resends_once_per_rtt_and_within_its_budget) {
   PacketHistory::Config cfg;
   cfg.max_resend_bps = 80'000;  // 10 bytes per ms; at most 100 ms = 1000 bytes saved up

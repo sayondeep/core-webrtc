@@ -10,3 +10,6 @@
 nvs,      data, nvs,     ,        0x6000,
 phy_init, data, phy,     ,        0x1000,
 factory,  app,  factory, ,        4M,
+# Step 36: a video clip for --video flash (esp32/peer/make_clip.py writes it):
+# raw flash, read through a memory map. 6 MB = ~12 s of 1080p at 4 Mbit/s.
+clip,     data, 0x40,    ,        6M,

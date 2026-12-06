@@ -73,6 +73,21 @@ namespace wr::pc {
 // packetization-mode 1, sendonly, with a fresh SSRC and CNAME.
 sdp::MediaCapability camera_video_capability();
 
+// Step 36 — say what the stream REALLY is. profile-level-id is three bytes
+// copied from the SPS: profile_idc, the constraint flags, level_idc. The
+// capability above says 42e01f (Constrained Baseline, level 3.1: 720p30 at
+// most); the P4's encoder writes 42c029 (level 4.1) into its 1080p stream.
+// The PROFILE decides whether the two sides match (sdp/negotiate.cpp); the
+// LEVEL says how much a decoder must manage: picture size x frame rate, and
+// bitrate. (With level-asymmetry-allowed=1 each side's level formally states
+// what it can RECEIVE; a send-only camera has nothing to receive, and
+// browsers decode above the level they list. We still announce the truth.)
+//
+// Returns e.g. "42c029" from the first SPS of an Annex B stream, "" if it has none.
+std::string h264_profile_level_id(const uint8_t* annex_b, size_t len);
+// Puts that into the capability's H.264 fmtp. False if the stream has no SPS.
+bool use_profile_level_of(sdp::MediaCapability& video, const uint8_t* annex_b, size_t len);
+
 class LocalStreamer : public Streamer {
  public:
   LocalStreamer(EventLoop& loop, Configuration config) : loop_(loop), config_(std::move(config)) {}
@@ -101,6 +116,9 @@ class LocalStreamer : public Streamer {
   const rtp::PacketHistory* packet_history() const { return history_.get(); }
   uint64_t nack_messages() const { return nack_messages_; }
   uint64_t resends_sent() const { return resends_sent_; }
+  // Step 36: what SRTP costs here, measured where it happens: the average
+  // time to encrypt + sign one packet (microseconds), since the session began.
+  double srtp_us_per_packet() const { return srtp_packets_ ? double(srtp_us_) / double(srtp_packets_) : 0; }
   uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
 
   void handle(const Message& m) override;
@@ -140,6 +158,7 @@ class LocalStreamer : public Streamer {
   bool retransmission_on_ = true;
   Bytes srtp_buf_;  // the packet being sent, encrypted
   uint64_t nack_messages_ = 0, resends_sent_ = 0;
+  uint64_t srtp_us_ = 0, srtp_packets_ = 0;  // Step 36
   uint32_t drop_one_in_ = 0;
   uint32_t drop_rng_ = 0x2545f491;  // xorshift32 state
   bool keyframe_requests_on_ = true;

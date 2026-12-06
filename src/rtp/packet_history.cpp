@@ -22,11 +22,21 @@ void PacketHistory::evict(int64_t now_ms) {
 }
 
 void PacketHistory::store(uint16_t seq, const uint8_t* packet, size_t len, int64_t now_ms) {
-  // The deque holds CONSECUTIVE numbers, so a lookup is one subtraction. A
-  // jump (a sender that skipped numbers) starts the history afresh.
-  if (!entries_.empty() && uint16_t(entries_.back().seq + 1) != seq) {
-    entries_.clear();
-    bytes_ = 0;
+  // The deque holds CONSECUTIVE numbers, so a lookup is one subtraction.
+  // A packet that never got here (Step 36: on the P4, encryption failed for
+  // want of memory, so there was nothing to store) leaves a small gap: it is
+  // filled with empty entries, which a NACK finds as "not here". The first
+  // version started the history afresh on ANY gap — one failed packet threw
+  // away everything a NACK could have asked for. Only a real jump (a sender
+  // that restarted its numbers) or a step backwards starts afresh.
+  if (!entries_.empty()) {
+    uint16_t gap = uint16_t(seq - entries_.back().seq - 1);
+    if (gap > 0 && gap <= kMaxGap) {
+      for (uint16_t s = uint16_t(entries_.back().seq + 1); s != seq; s++) entries_.push_back({s, Bytes(), now_ms});
+    } else if (gap != 0) {
+      entries_.clear();
+      bytes_ = 0;
+    }
   }
   entries_.push_back({seq, Bytes(packet, packet + len), now_ms});
   bytes_ += len;
@@ -45,6 +55,10 @@ PacketHistory::Verdict PacketHistory::request(uint16_t seq, int64_t rtt_ms, int6
     return Verdict::NotFound;
   }
   Entry& e = entries_[at];
+  if (e.data.empty()) {  // a gap: the packet was never stored
+    counters_.not_found++;
+    return Verdict::NotFound;
+  }
   if (e.resends > 0 && now_ms - e.resent_ms < (rtt_ms > 0 ? rtt_ms : 0)) {
     counters_.too_soon++;
     return Verdict::TooSoon;

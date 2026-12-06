@@ -77,10 +77,17 @@ bool aes_cm_xor(const Aes128& cipher, const uint8_t iv[16], const uint8_t* data_
 //   AesCmStream ks(cipher, iv);
 //   ks.xor_into(fu_header, out, 2);  ks.xor_into(frame + off, out + 2, n);
 // gives exactly what aes_cm_xor would give for the joined bytes.
+//
+// Step 36: the keystream itself now comes from the library's counter mode
+// (crypto/aes.h, Aes128Ctr): one cipher operation per packet instead of one
+// library call per 16 blocks — 236 us -> ~100 us per 1200 bytes on the P4,
+// identical bytes. SRTP's AES-CM IS standard counter mode: the IV's last 16
+// bits are zero and a packet is far below 65536 blocks, so "IV + block
+// number" never carries past them. aes_cm_xor_by_hand() below is Step 22's
+// own construction, kept as the reference the tests compare against.
 class AesCmStream {
  public:
-  AesCmStream(const Aes128& cipher, const uint8_t iv[16]);
-  ~AesCmStream();
+  AesCmStream(const Aes128& cipher, const uint8_t iv[16]) : ctr_(cipher, iv) {}
   AesCmStream(const AesCmStream&) = delete;
   AesCmStream& operator=(const AesCmStream&) = delete;
   // XOR the next len bytes of keystream into in -> out (in == out is fine).
@@ -88,15 +95,15 @@ class AesCmStream {
   bool xor_into(const uint8_t* in, uint8_t* out, size_t len);
 
  private:
-  static constexpr size_t kChunkBlocks = 16;  // AES blocks per library call
-  bool refill();
-  const Aes128& cipher_;
-  uint8_t counter_[16];
-  uint8_t stream_[kChunkBlocks * 16];
-  size_t used_ = sizeof stream_;  // keystream bytes of stream_ already used
-  size_t blocks_made_ = 0;
-  bool ok_ = true;
+  static constexpr size_t kMaxBytes = 65536 * 16;  // the 16 zero bits at the end of the IV
+  Aes128Ctr ctr_;
+  size_t bytes_ = 0;
 };
+
+// Step 22's AES-CM, built by hand on the raw block function: counters IV,
+// IV + 1, ... encrypted 16 blocks per library call, XORed onto the data.
+// Slower (see above); the tests check the library's counter mode against it.
+bool aes_cm_xor_by_hand(const Aes128& cipher, const uint8_t iv[16], const uint8_t* data_in, uint8_t* data_out, size_t len);
 
 // The KDF above: out_len bytes of the session value with this label.
 bool derive(const uint8_t master_key[kMasterKeyLen], const uint8_t master_salt[kMasterSaltLen], uint8_t label,
@@ -110,8 +117,8 @@ bool derive(const uint8_t master_key[kMasterKeyLen], const uint8_t master_salt[k
 // SHA-1 blocks of a small packet.
 class HmacSha1 {
  public:
-  HmacSha1() = default;
-  ~HmacSha1() { wipe(); }
+  HmacSha1();
+  ~HmacSha1();
   HmacSha1(const HmacSha1&) = delete;
   HmacSha1& operator=(const HmacSha1&) = delete;
 
@@ -122,9 +129,19 @@ class HmacSha1 {
   // HMAC over a || b (b may be empty): the packet, then the 4-byte ROC that
   // SRTP authenticates but never sends.
   Sha1::Digest mac(const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len) const;
+  // The same with our own SHA-1 (Step 22's), whatever the library offers:
+  // the reference for the tests, and the fallback inside mac().
+  Sha1::Digest mac_by_hand(const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len) const;
+  bool uses_library_sha1() const { return lib_ != nullptr; }
 
  private:
-  Sha1 inner_, outer_;  // after (key ^ ipad) and (key ^ opad)
+  Sha1 inner_, outer_;  // after (key ^ ipad) and (key ^ opad): our SHA-1
+  // Step 36: the same two prepared states inside the LIBRARY's SHA-1, which
+  // on the P4 runs on the chip's SHA hardware: 1280 bytes in 33 us against
+  // 227 us for ours. Each packet's HMAC starts from clones of them. Null if
+  // the library has no SHA-1: mac() then uses ours.
+  struct LibraryStates;
+  LibraryStates* lib_ = nullptr;
   bool keyed_ = false;
 };
 

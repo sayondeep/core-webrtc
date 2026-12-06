@@ -661,8 +661,18 @@ void serve_forever() {
   for (;;) {
     int c = accept(ls, nullptr, nullptr);
     if (c < 0) continue;
+    // One connection at a time, so never wait on it for ever: a browser opens
+    // spare connections and sends nothing on them (the first version hung on
+    // one, and every download after it stalled), and a client may vanish
+    // mid-download.
+    timeval rx = {2, 0}, tx = {10, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rx, sizeof rx);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tx, sizeof tx);
     char req[512] = {};
-    recv(c, req, sizeof req - 1, 0);
+    if (recv(c, req, sizeof req - 1, 0) <= 0) {
+      close(c);
+      continue;
+    }
     std::string path;
     if (std::strncmp(req, "GET ", 4) == 0) path.assign(req + 4, strcspn(req + 4, " \r\n"));
     const uint8_t* body = nullptr;

@@ -615,6 +615,67 @@ TEST(srtp_new_keys_start_every_stream_anew) {
 
 // ---- how fast -----------------------------------------------------------------------------------
 
+// ---- Step 36: the library's counter mode and SHA-1 give what the hand-built ones give ----------------
+
+TEST(srtp_library_counter_mode_equals_the_one_built_by_hand) {
+  Aes128 aes;
+  CHECK(aes.set_key(kMasterKey.data()));
+  // An IV whose low bytes are about to carry: 00 .. ff ff 00 00 (the last 16 bits are always zero).
+  uint8_t iv[16] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x02, 0x03, 0xff, 0xff, 0xff, 0x00, 0x00};
+  Bytes plain(1500);
+  for (size_t i = 0; i < plain.size(); i++) plain[i] = uint8_t(i * 7 + 3);
+  // Every length from nothing to a few blocks, then typical packet sizes.
+  for (size_t len : {size_t(0), size_t(1), size_t(15), size_t(16), size_t(17), size_t(31), size_t(32), size_t(33),
+                     size_t(255), size_t(256), size_t(257), size_t(1178), size_t(1200), size_t(1500)}) {
+    Bytes a(len), b(len);
+    CHECK(aes_cm_xor(aes, iv, plain.data(), a.data(), len));
+    CHECK(aes_cm_xor_by_hand(aes, iv, plain.data(), b.data(), len));
+    CHECK(a == b);
+  }
+  // In pieces of odd sizes (encrypt-while-copying, Step 30b): one stream.
+  Bytes whole(1200), pieces(1200);
+  CHECK(aes_cm_xor_by_hand(aes, iv, plain.data(), whole.data(), 1200));
+  {
+    AesCmStream ks(aes, iv);
+    size_t at = 0;
+    for (size_t n : {size_t(2), size_t(1), size_t(13), size_t(16), size_t(300), size_t(7), size_t(861)}) {
+      CHECK(ks.xor_into(plain.data() + at, pieces.data() + at, n));
+      at += n;
+    }
+    CHECK_EQ(at, size_t(1200));
+  }
+  CHECK(pieces == whole);
+  // In place, and twice gives the plaintext back.
+  Bytes buf(plain.begin(), plain.begin() + 1200);
+  CHECK(aes_cm_xor(aes, iv, buf.data(), buf.data(), buf.size()));
+  CHECK(buf == whole);
+  CHECK(aes_cm_xor(aes, iv, buf.data(), buf.data(), buf.size()));
+  CHECK(std::equal(buf.begin(), buf.end(), plain.begin()));
+  // No key: refused.
+  Aes128 none;
+  CHECK(!aes_cm_xor(none, iv, buf.data(), buf.data(), 16));
+}
+
+TEST(srtp_library_sha1_hmac_equals_ours) {
+  HmacSha1 mac;
+  mac.set_key(kMasterKey.data(), 16);
+  CHECK(mac.uses_library_sha1());  // Mbed TLS has SHA-1 on the desktop and on the P4 (hardware)
+  Bytes msg(1300);
+  for (size_t i = 0; i < msg.size(); i++) msg[i] = uint8_t(i * 11 + 5);
+  uint8_t roc[4] = {0, 0, 0, 7};
+  for (size_t len : {size_t(0), size_t(1), size_t(55), size_t(56), size_t(63), size_t(64), size_t(65), size_t(119),
+                     size_t(120), size_t(1212), size_t(1300)}) {
+    CHECK(mac.mac(msg.data(), len, roc, 4) == mac.mac_by_hand(msg.data(), len, roc, 4));
+    CHECK(mac.mac(msg.data(), len, nullptr, 0) == mac.mac_by_hand(msg.data(), len, nullptr, 0));
+  }
+  // A new key replaces both sets of states; a long key is hashed first.
+  Bytes long_key(100, 0x42);
+  mac.set_key(long_key.data(), long_key.size());
+  CHECK(mac.mac(msg.data(), 200, roc, 4) == mac.mac_by_hand(msg.data(), 200, roc, 4));
+  mac.wipe();
+  CHECK(!mac.has_key() && !mac.uses_library_sha1());
+}
+
 TEST(srtp_speed) {
   // Not a pass/fail limit: a number to watch (Step 37 needs ~4 Mbit/s of
   // 1200-byte packets, about 400 a second, plus RTCP).

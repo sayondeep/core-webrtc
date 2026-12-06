@@ -21,6 +21,7 @@
 #include "rtp/h264_depacketizer.h"
 #include "rtp/pacer.h"
 #include "rtp/rtp.h"
+#include "sdp/negotiate.h"
 #include "test.h"
 #include "test_data.h"
 
@@ -167,6 +168,32 @@ TEST(pc_send_parameters_come_from_the_answer_and_our_ssrc) {
     CHECK(!viewer.send_parameters("video"));  // a recvonly viewer sends nothing
     CHECK(!camera.send_parameters("audio"));  // no audio m-line
   }
+}
+
+TEST(sdp_profile_level_id_comes_from_the_streams_sps) {
+  // Step 36: the capability says 42e01f; a stream's SPS says what it really is.
+  Bytes clip = file("h264_baseline_320x180.h264");
+  h264::Stream s = h264::analyze(clip.data(), clip.size());
+  CHECK(!s.params.sps.empty());
+  if (s.params.sps.empty()) return;
+  const h264::Sps& sps = s.params.sps.begin()->second;
+  char want[8];
+  std::snprintf(want, sizeof want, "%02x%02x%02x", unsigned(sps.profile_idc), unsigned(sps.constraint_flags), unsigned(sps.level_idc));
+  CHECK_EQ(pc::h264_profile_level_id(clip.data(), clip.size()), std::string(want));
+  CHECK_EQ(pc::h264_profile_level_id(clip.data(), 3), std::string(""));  // no SPS in three bytes
+
+  sdp::MediaCapability video = pc::camera_video_capability();
+  CHECK(video.codecs[0].fmtp.find("profile-level-id=42e01f") != std::string::npos);
+  CHECK(pc::use_profile_level_of(video, clip.data(), clip.size()));
+  CHECK(video.codecs[0].fmtp.find(std::string("profile-level-id=") + want) != std::string::npos);
+  CHECK(video.codecs[0].fmtp.find("packetization-mode=1") != std::string::npos);  // the rest untouched
+  // The P4 encoder's level 4.1 against a browser's level 3.1: the PROFILE matches, so they agree.
+  sdp::Codec ours = video.codecs[0], browser = video.codecs[0];
+  ours.fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42c029";
+  browser.fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+  CHECK(sdp::codecs_match(browser, ours));
+  browser.fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640029";  // High: not ours
+  CHECK(!sdp::codecs_match(browser, ours));
 }
 
 TEST(video_flows_from_a_streamer_to_a_viewer_through_ice_dtls_srtp) {

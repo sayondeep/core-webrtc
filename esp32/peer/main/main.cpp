@@ -8,8 +8,12 @@
 #include <cstring>
 #include <string>
 
+#include "crypto/crc32.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "http/http.h"
 #include "wr_board.h"
 
@@ -27,6 +31,58 @@ wr::http::Response embedded_file(const std::string& path) {
     return r;
   }
   return wr::http::text_response(404, "Not Found", "only /call.html lives on this board\n");
+}
+
+// Step 36 — the clip in the "clip" flash partition (make_clip.py), for
+// apps/peer.cpp's --video flash. Memory-mapped: flash appears as ordinary
+// read-only memory, nothing is copied to find it.
+bool flash_clip(const uint8_t** data, size_t* len) {
+  const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, static_cast<esp_partition_subtype_t>(0x40), "clip");
+  if (!part) return false;
+  const void* map = nullptr;
+  esp_partition_mmap_handle_t handle;
+  if (esp_partition_mmap(part, 0, part->size, ESP_PARTITION_MMAP_DATA, &map, &handle) != ESP_OK) return false;
+  const uint8_t* p = static_cast<const uint8_t*>(map);
+  if (std::memcmp(p, "WRCLIP01", 8) != 0) return false;  // empty (ff ff ...) or something else
+  uint32_t n = uint32_t(p[8]) | uint32_t(p[9]) << 8 | uint32_t(p[10]) << 16 | uint32_t(p[11]) << 24;
+  uint32_t crc = uint32_t(p[12]) | uint32_t(p[13]) << 8 | uint32_t(p[14]) << 16 | uint32_t(p[15]) << 24;
+  if (n == 0 || n > part->size - 16) return false;
+  if (wr::crc32(p + 16, n) != crc) {
+    std::printf("clip partition: CRC mismatch (half-written?): not played\n");
+    return false;
+  }
+  *data = p + 16;
+  *len = n;
+  return true;  // the mapping stays for the life of the program
+}
+
+// Step 36 — how busy each core is, once a second, from FreeRTOS's run-time
+// counters (the share of time NOT spent in the two IDLE tasks). Printed only
+// while it is worth reading: above 10 % on either core.
+static void cpu_report_task(void*) {
+  uint32_t last_idle[2] = {0, 0}, last_total = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    TaskStatus_t tasks[40];
+    configRUN_TIME_COUNTER_TYPE total = 0;
+    UBaseType_t n = uxTaskGetSystemState(tasks, 40, &total);
+    uint32_t idle[2] = {last_idle[0], last_idle[1]};
+    for (UBaseType_t i = 0; i < n; i++) {
+      if (std::strcmp(tasks[i].pcTaskName, "IDLE0") == 0) idle[0] = uint32_t(tasks[i].ulRunTimeCounter);
+      if (std::strcmp(tasks[i].pcTaskName, "IDLE1") == 0) idle[1] = uint32_t(tasks[i].ulRunTimeCounter);
+    }
+    double dt = double(uint32_t(total) - last_total);
+    if (dt > 0 && last_total != 0) {
+      double b0 = 100.0 * (1 - (idle[0] - last_idle[0]) / dt), b1 = 100.0 * (1 - (idle[1] - last_idle[1]) / dt);
+      // Internal RAM matters apart from the total: DMA buffers (AES, Wi-Fi link)
+      // can only come from there, and the 32 MB of PSRAM do not help them.
+      if (b0 > 10 || b1 > 10)
+        std::printf("       cpu: core 0 %.0f %% busy, core 1 %.0f %% busy | internal RAM free %u kB (lowest ever %u kB)\n", b0, b1,
+                    unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                    unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    }
+    last_idle[0] = idle[0], last_idle[1] = idle[1], last_total = uint32_t(total);
+  }
 }
 
 extern "C" void app_main() {
@@ -58,5 +114,6 @@ extern "C" void app_main() {
   static char extra[] = WR_PEER_ARGS;
   for (char* t = std::strtok(extra, " "); t && argc < 23; t = std::strtok(nullptr, " ")) argv[argc++] = t;
 #endif
+  xTaskCreatePinnedToCore(cpu_report_task, "cpu_report", 4096, nullptr, 1, nullptr, 1);
   peer_main(argc, argv);
 }

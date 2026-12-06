@@ -1,0 +1,3 @@
+# The optimised build: -O2 for our code and for Mbed TLS (the default is -Og / -Os).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y

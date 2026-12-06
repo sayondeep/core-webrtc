@@ -7,3 +7,19 @@ CONFIG_LWIP_SO_REUSE=y
 # A 4 MB app partition instead of 1 MB (see partitions.csv).
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# Step 36: an optimised build (-O2 for our code and for Mbed TLS; the default
+# is -Og / -Os): SRTP per packet 179 -> 152 us. And FreeRTOS's run-time
+# counters, for the CPU line in the per-second report.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+# Step 36: keep packets out of internal RAM. By default every allocation
+# under 16 kB comes from internal RAM (~370 kB free here); at 4 Mbit/s the
+# NACK history alone is ~620 kB of 1.2 kB packets. When internal RAM ran out,
+# what MUST live there failed: the AES hardware's DMA buffers ("esp-aes:
+# Failed to allocate memory") and the Wi-Fi link's ("refused by the socket").
+# Now anything of 512 bytes or more goes to PSRAM, and 128 kB of internal RAM
+# stay reserved for DMA and drivers.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=131072
