@@ -41,6 +41,9 @@ idf_component_register(
     ${WR_ROOT}/src/rtp/video_sender.cpp
     ${WR_ROOT}/src/rtp/pcap.cpp
     ${WR_ROOT}/src/rtp/pacer.cpp
+    ${WR_ROOT}/src/rtp/rtcp.cpp
+    ${WR_ROOT}/src/rtp/receive_stats.cpp
+    ${WR_ROOT}/src/rtp/rtcp_reporter.cpp
     ${WR_ROOT}/src/video/color.cpp
     ${WR_ROOT}/src/video/layout.cpp
     ${WR_ROOT}/src/video/pattern.cpp

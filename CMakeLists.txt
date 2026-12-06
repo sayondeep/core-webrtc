@@ -182,6 +182,10 @@ add_library(wr STATIC
   src/rtp/pcap.cpp
   # Step 31 — pacing
   src/rtp/pacer.cpp
+  # Step 32 — RTCP: packets, a receiver's statistics, a sender's reports
+  src/rtp/rtcp.cpp
+  src/rtp/receive_stats.cpp
+  src/rtp/rtcp_reporter.cpp
 )
 # PUBLIC: whoever links wr also gets wr_base and its include path (src/), and
 # the signaling side and the link protocol (the "together" programs use both).
@@ -217,6 +221,7 @@ add_executable(tests
   tests/test_media.cpp
   tests/test_rtp.cpp
   tests/test_video_send.cpp
+  tests/test_rtcp.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )
