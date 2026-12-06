@@ -14,6 +14,7 @@
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "http/http.h"
 #include "wr_board.h"
 
@@ -36,7 +37,13 @@ wr::http::Response embedded_file(const std::string& path) {
 // Step 36 — the clip in the "clip" flash partition (make_clip.py), for
 // apps/peer.cpp's --video flash. Memory-mapped: flash appears as ordinary
 // read-only memory, nothing is copied to find it.
-bool flash_clip(const uint8_t** data, size_t* len) {
+// Mapping switches the flash cache off for a moment, like a flash write: it
+// must run on a stack in internal RAM (app_main does it once, before the
+// peer's task exists; the first PSRAM-stack version asserted right here).
+static const uint8_t* clip_data = nullptr;
+static size_t clip_len = 0;
+
+static bool map_flash_clip(const uint8_t** data, size_t* len) {
   const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, static_cast<esp_partition_subtype_t>(0x40), "clip");
   if (!part) return false;
   const void* map = nullptr;
@@ -54,6 +61,12 @@ bool flash_clip(const uint8_t** data, size_t* len) {
   *data = p + 16;
   *len = n;
   return true;  // the mapping stays for the life of the program
+}
+
+bool flash_clip(const uint8_t** data, size_t* len) {
+  if (!clip_data) return false;
+  *data = clip_data, *len = clip_len;
+  return true;
 }
 
 // Step 36 — how busy each core is, once a second, from FreeRTOS's run-time
@@ -85,13 +98,10 @@ static void cpu_report_task(void*) {
   }
 }
 
-extern "C" void app_main() {
-  std::string ip = wr_board::wifi_connect();
-  if (ip.empty()) return;
-
+// The peer itself: apps/peer.cpp's main, with the arguments this build was given.
+static void peer_task(void*) {
   ESP_LOGI("peer", "free heap %u bytes (internal %u)", unsigned(heap_caps_get_free_size(MALLOC_CAP_DEFAULT)),
            unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-  std::printf("\nOpen in Chrome:  http://%s/call.html?role=viewer\n\n", ip.c_str());
 
   char prog[] = "peer";
   char port[] = "80";
@@ -114,6 +124,22 @@ extern "C" void app_main() {
   static char extra[] = WR_PEER_ARGS;
   for (char* t = std::strtok(extra, " "); t && argc < 23; t = std::strtok(nullptr, " ")) argv[argc++] = t;
 #endif
-  xTaskCreatePinnedToCore(cpu_report_task, "cpu_report", 4096, nullptr, 1, nullptr, 1);
   peer_main(argc, argv);
+  vTaskDelete(nullptr);
+}
+
+extern "C" void app_main() {
+  // Wi-Fi first, HERE: bringing it up stores settings in flash (NVS), and a
+  // task that writes flash needs its stack in internal RAM.
+  std::string ip = wr_board::wifi_connect();
+  if (ip.empty()) return;
+  std::printf("\nOpen in Chrome:  http://%s/call.html?role=viewer\n\n", ip.c_str());
+
+  map_flash_clip(&clip_data, &clip_len);  // on this (internal) stack: see there
+
+  // Everything after that runs on stacks in PSRAM (esp32/psram.defaults): the
+  // peer's event loop (16 kB) and the report task. They never write or map flash.
+  // app_main then returns, and the main task's 16 kB of internal RAM are freed.
+  xTaskCreatePinnedToCoreWithCaps(cpu_report_task, "cpu_report", 4096, nullptr, 1, nullptr, 1, MALLOC_CAP_SPIRAM);
+  xTaskCreatePinnedToCoreWithCaps(peer_task, "peer", 16384, nullptr, 1, nullptr, 0, MALLOC_CAP_SPIRAM);
 }
