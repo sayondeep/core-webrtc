@@ -21,7 +21,13 @@ sdp::MediaCapability camera_video_capability() {
   h264.name = "H264";
   h264.clock_rate = 90000;
   h264.fmtp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
-  // rtcp_fb stays empty: "nack pli", "nack", ... are added in the steps that implement them.
+  // Feedback we act on, one line per kind (RFC 4585 §4.2), added step by step:
+  //   nack pli   Step 33: picture lost -> a keyframe
+  //   ccm fir    Step 33: full intra request (RFC 5104) -> a keyframe
+  //   nack       Step 34: resend lost packets (NOT listed yet: Chrome would
+  //              ask, and we would ignore it)
+  // The answer keeps only the lines both sides list (sdp/negotiate.cpp).
+  h264.rtcp_fb = {"nack pli", "ccm fir"};
   video.codecs.push_back(h264);
 
   // Identity of the stream we will send: a random SSRC and a random CNAME.
@@ -55,17 +61,46 @@ void LocalStreamer::start_video() {
       [this](int64_t now_us) { return video_sender_ ? video_sender_->timestamp_for(now_us) : 0; });
   rtcp_->on_log = [this](const std::string& s) { log(s); };
   rtp::RtcpReporter* rtcp = rtcp_.get();
-  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [pc, rtcp](const uint8_t* packet, size_t len) {
+  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [this, pc, rtcp](const uint8_t* packet, size_t len) {
+    // Step 33: simulated network loss, for testing recovery: the packet
+    // "leaves" (counted in our SR, as a real network loss would be) but never
+    // arrives. At RANDOM, one in N on average: the first version dropped
+    // exactly every Nth packet, and with N = 200 and a GOP of ~196 packets
+    // (an 80-packet keyframe + 29 small P-frames) it hit EVERY keyframe in a
+    // row — the picture never came back, and it looked like a Chrome bug.
+    // xorshift32 from a fixed seed: the same losses on every run.
+    if (drop_one_in_ > 0) {
+      drop_rng_ ^= drop_rng_ << 13, drop_rng_ ^= drop_rng_ >> 17, drop_rng_ ^= drop_rng_ << 5;
+    }
+    if (drop_one_in_ > 0 && drop_rng_ % drop_one_in_ == 0) {
+      dropped_on_purpose_++;
+      rtcp->on_rtp_sent(packet, len);
+      return true;
+    }
     bool ok = pc->send_rtp(packet, len);  // SRTP happens here, as each packet leaves the pacer
     if (ok) rtcp->on_rtp_sent(packet, len);
     return ok;
   });
+
+  // Step 33: keyframe requests (PLI, FIR, joining) go through the limiter to the bus.
+  keyframes_ = std::make_unique<rtp::KeyframeRequests>(loop_, rtp::KeyframeRequests::Config{},
+                                                       [this] { video_bus_->request_keyframe(); });
+  rtcp_->on_keyframe_request = [this](const char* what) { keyframe_request(what); };
   rtp::VideoSender::Config vc;
   vc.payload_type = p->payload_type;
   vc.ssrc = p->ssrc;  // the receiver matches our packets to the m-line by it
   rtp::Pacer* pacer = pacer_.get();
+  rtp::KeyframeRequests* keyframes = keyframes_.get();
   video_sender_ = std::make_unique<rtp::VideoSender>(
-      vc, [pacer](const uint8_t* packet, size_t len, const media::Frame&, bool) { pacer->enqueue(packet, len); });
+      vc, [pacer, keyframes](const uint8_t* packet, size_t len, const media::Frame& frame, bool last) {
+        pacer->enqueue(packet, len);
+        // Step 33: a keyframe is handed over; its last packet leaves once the
+        // queue ahead of it has drained at the pacing rate.
+        if (last && frame.keyframe) {
+          int64_t ms = pacer->rate() > 0 ? int64_t(pacer->queued_bytes() * 8000 / pacer->rate()) : 0;
+          keyframes->keyframe_sent(ms);
+        }
+      });
   char line[200];
   std::snprintf(line, sizeof line, "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s",
                 p->mid.c_str(), unsigned(p->payload_type), p->codec.c_str(), p->fmtp.c_str(), unsigned(p->ssrc),
@@ -78,19 +113,45 @@ void LocalStreamer::start_video() {
   // that already runs (other viewers, the recorder), we must ask for one —
   // asking always would make a file source skip ahead, and an encoder send
   // two keyframes in a row.
-  if (video_bus_->sink_count() > 1) video_bus_->request_keyframe();
+  if (video_bus_->sink_count() > 1) keyframe_request("join");
+}
+
+// Step 33: one request, through the limiter, logged with what became of it.
+void LocalStreamer::keyframe_request(const char* what) {
+  if (!keyframes_) return;
+  if (!keyframe_requests_on_) {
+    log(std::string("keyframe: ") + what + " from the viewer -> ignored (keyframe requests switched off)");
+    return;
+  }
+  int64_t rtt_ms = rtcp_ && rtcp_->remote().rtt_us >= 0 ? rtcp_->remote().rtt_us / 1000 : -1;
+  rtp::KeyframeRequests::Outcome o = keyframes_->request(rtt_ms);
+  // Every forwarded one; the others only at first (on a lossy link they come in dozens).
+  if (o == rtp::KeyframeRequests::Outcome::Forwarded || keyframes_->counters().requests <= 10)
+    log(std::string("keyframe: ") + what + (std::string(what) == "join" ? "" : " from the viewer") + " -> " +
+        rtp::KeyframeRequests::outcome_name(o) +
+        (rtt_ms >= 0 ? " (RTT " + std::to_string(rtt_ms) + " ms)" : ""));
 }
 
 void LocalStreamer::stop_video() {
   if (!video_sender_) return;
   if (video_bus_) video_bus_->detach(video_sender_.get());
-  char line[160];
+  char line[256];
   std::snprintf(line, sizeof line, "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped)",
                 (unsigned long long)video_sender_->frames(), (unsigned long long)video_sender_->packets(),
                 (long long)pacer_->max_wait_ms(), (unsigned long long)pacer_->dropped());
   log(line);
   // Step 32: last words while the connection is still up (on failure or
   // close the send just fails): SR + SDES + BYE.
+  if (keyframes_) {
+    const rtp::KeyframeRequests::Counters& k = keyframes_->counters();
+    std::snprintf(line, sizeof line,
+                  "keyframe: %llu requests -> %llu passed on, %llu deferred, %llu already coming, %llu stale; "
+                  "%llu keyframes sent (slowest answer %lld ms); %llu packets dropped on purpose",
+                  (unsigned long long)k.requests, (unsigned long long)k.forwarded, (unsigned long long)k.deferred,
+                  (unsigned long long)k.already_coming, (unsigned long long)k.stale, (unsigned long long)k.keyframes,
+                  (long long)k.max_response_ms, (unsigned long long)dropped_on_purpose_);
+    log(line);
+  }
   bool bye = rtcp_->send_bye();
   const rtp::RtcpReporter::Counters& rc = rtcp_->counters();
   std::snprintf(line, sizeof line, "rtcp: %llu reports sent (%llu SR), %llu received (%llu blocks about us), BYE %s",
@@ -100,6 +161,7 @@ void LocalStreamer::stop_video() {
   video_sender_.reset();
   pacer_.reset();  // cancels its timer; queued packets are dropped
   rtcp_.reset();   // after the pacer, which counts into it
+  keyframes_.reset();
 }
 
 void LocalStreamer::close_peer_connection() {

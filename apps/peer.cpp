@@ -17,6 +17,9 @@
 //   --video clip.h264                  -> an .h264 file, looped at its frame rate (Constrained Baseline!)
 //   --pace 4 / --no-pace               -> pacing rate in Mbit/s / send every packet at once
 //   (Step 32: once a second, also what the viewer's RTCP reports say: RTT, loss, jitter)
+//   --gop N                            -> Step 33: the pattern's keyframe interval in frames (default 60)
+//   --drop N                           -> Step 33: lose one RTP packet in N on purpose, at random (recovery test)
+//   --no-pli                           -> Step 33: do not list PLI/FIR in the SDP and ignore them (to compare)
 //
 // Since Step 17a this file holds no WebRTC logic. It only WIRES two parts
 // (pc/parts.h) inside one program — the "together" flavour:
@@ -106,6 +109,9 @@ int peer_main(int argc, char** argv) {
   // keyframe lost a piece); at 10 Mbit/s still 2-51 lost; at 5 and 2.5, none.
   // Slower costs delay: a 92 kB keyframe waits ~150 ms at 5, ~300 ms at 2.5.
   pacing.rate_bps = 5'000'000;
+  int gop = 60;            // Step 33
+  uint32_t drop_one_in = 0;
+  bool keyframe_requests = true;
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--call") == 0) call_on_connect = true;
     else if (std::strcmp(argv[i], "--no-stun") == 0) config.ice.stun_servers.clear();
@@ -113,6 +119,9 @@ int peer_main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--video") == 0 && i + 1 < argc) video = argv[++i];
     else if (std::strcmp(argv[i], "--pace") == 0 && i + 1 < argc) pacing.rate_bps = uint32_t(std::atof(argv[++i]) * 1e6);
     else if (std::strcmp(argv[i], "--no-pace") == 0) pacing.enabled = false;
+    else if (std::strcmp(argv[i], "--gop") == 0 && i + 1 < argc) gop = std::atoi(argv[++i]);
+    else if (std::strcmp(argv[i], "--drop") == 0 && i + 1 < argc) drop_one_in = uint32_t(std::atoi(argv[++i]));
+    else if (std::strcmp(argv[i], "--no-pli") == 0) config.media[0].codecs[0].rtcp_fb.clear(), keyframe_requests = false;
     else if (std::strcmp(argv[i], "--stun") == 0 && i + 1 < argc) {
       if (!stun_given) config.ice.stun_servers.clear();  // the first --stun replaces the default
       stun_given = true;
@@ -148,7 +157,7 @@ int peer_main(int argc, char** argv) {
     media::EncoderSource::Options o;
     o.encoder.width = 320;
     o.encoder.height = 180;
-    o.encoder.keyframe_interval = 60;  // a keyframe every 2 s; one on request when a viewer joins
+    o.encoder.keyframe_interval = gop > 0 ? gop : 60;  // 60: every 2 s; plus one on request (join, PLI, FIR)
     o.stack_bytes = 16384;
     o.core = 1;  // ESP32-P4: away from Wi-Fi and the network loop on CPU 0 (ignored on the desktop)
     auto es = std::make_unique<media::EncoderSource>(loop, o, [&](uint32_t n) -> const h264::Picture& {
@@ -159,7 +168,8 @@ int peer_main(int argc, char** argv) {
     });
     encoder = es.get();
     source = std::move(es);
-    std::printf("video: the test pattern through our encoder (Step 28), 320x180, 30 fps\n");
+    std::printf("video: the test pattern through our encoder (Step 28), 320x180, 30 fps, a keyframe every %d frames\n",
+                o.encoder.keyframe_interval);
   } else {
     auto fs = std::make_unique<media::FileSource>(loop, read_file(video));
     if (!fs->ok()) return std::printf("video %s: %s\n", video.c_str(), fs->error().c_str()), 1;
@@ -171,6 +181,11 @@ int peer_main(int argc, char** argv) {
   // ---- the streaming part: PeerConnection (SDP + ICE, DTLS, SRTP, video) -------------------------
   pc::LocalStreamer streamer(loop, config);
   streamer.set_video(&bus, pacing);
+  streamer.set_keyframe_requests(keyframe_requests);
+  if (drop_one_in) {
+    streamer.set_loss_simulation(drop_one_in);
+    std::printf("video: losing one RTP packet in %u on purpose, at random (--drop)\n", unsigned(drop_one_in));
+  }
   streamer.on_log = [](const std::string& s) { std::printf("   %s\n", s.c_str()); };
   streamer.on_ice_connection_state = [&](ice::State s) {
     if (s == ice::State::Connected) {
@@ -240,6 +255,14 @@ int peer_main(int argc, char** argv) {
                       unsigned(r.highest_seq), (unsigned long long)n.sender_reports, (unsigned long long)n.received,
                       (unsigned long long)n.pli, (unsigned long long)n.nack_messages, (unsigned long long)n.twcc,
                       (unsigned long long)n.remb);
+        if (const rtp::KeyframeRequests* k = streamer.keyframe_requests())
+          std::printf("       keyframe: %llu requests -> %llu passed on (%llu deferred, %llu already coming, %llu stale), "
+                      "%llu keyframes sent (last answer %lld ms after the request), %llu packets dropped on purpose\n",
+                      (unsigned long long)k->counters().requests, (unsigned long long)k->counters().forwarded,
+                      (unsigned long long)k->counters().deferred, (unsigned long long)k->counters().already_coming,
+                      (unsigned long long)k->counters().stale, (unsigned long long)k->counters().keyframes,
+                      (long long)k->counters().last_response_ms,
+                      (unsigned long long)streamer.dropped_on_purpose());
         else
           std::printf("       rtcp: SR sent %llu, no report about our stream yet (RTCP in %llu)\n",
                       (unsigned long long)n.sender_reports, (unsigned long long)n.received);

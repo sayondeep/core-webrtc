@@ -9,7 +9,8 @@
 //
 //   IN, every compound packet from the viewer (PeerConnection::on_rtcp):
 //       report blocks about our SSRC  -> loss, jitter, highest sequence, RTT
-//       PLI, FIR, NACK, TWCC, REMB    -> counted (acted on in Steps 33, 34, B1)
+//       PLI, FIR about our SSRC       -> on_keyframe_request (Step 33)
+//       NACK, TWCC, REMB              -> counted (acted on in Steps 34, B1)
 //       BYE                           -> counted
 //
 // WHEN TO SEND (RFC 3550 §6.2-6.3). The RFC sizes the interval so RTCP uses
@@ -75,6 +76,8 @@ class RtcpReporter {
     uint64_t malformed = 0;
     uint64_t report_blocks = 0;   // about OUR ssrc
     uint64_t pli = 0, fir = 0, nack_messages = 0, nacked_packets = 0, twcc = 0, remb = 0, byes = 0, other = 0;
+    uint64_t fir_repeats = 0;          // Step 33: a FIR number seen before (not a new request)
+    uint64_t not_about_us = 0;         // PLI/FIR about another SSRC
   };
 
   RtcpReporter(EventLoop& loop, Config config, SendFn send, RtpClockFn rtp_clock);
@@ -97,6 +100,8 @@ class RtcpReporter {
   uint32_t octets_sent() const { return octets_; }
 
   std::function<void(const std::string&)> on_log;  // the first SR, the first report about us
+  // Step 33: the viewer wants a keyframe ("PLI" or "FIR"). Repeated FIRs are filtered out here.
+  std::function<void(const char* what)> on_keyframe_request;
 
  private:
   void schedule(int64_t base_ms);
@@ -115,6 +120,9 @@ class RtcpReporter {
   uint32_t packets_ = 0, octets_ = 0;
   Remote remote_;
   int64_t min_rtt_us_ = -1;
+  bool have_fir_seq_ = false;  // the last FIR number per viewer (one viewer per reporter)
+  uint32_t fir_sender_ = 0;
+  uint8_t fir_seq_ = 0;
   Counters counters_;
   Bytes buf_;
 };

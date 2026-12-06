@@ -252,6 +252,8 @@ async function showStatus() {
       const codec = s.codecId && stats.get(s.codecId);
       text += ` · ${s.framesPerSecond ?? 0} fps, ${s.keyFramesDecoded ?? 0} keyframes, ${s.packetsLost ?? 0} lost` +
               `, jitter ${((s.jitter ?? 0) * 1000).toFixed(1)} ms, ${s.freezeCount ?? 0} freezes` +
+              ` (${(s.totalFreezesDuration ?? 0).toFixed(1)} s frozen)` +
+              `, ${s.pliCount ?? 0} PLI ${s.firCount ?? 0} FIR ${s.nackCount ?? 0} NACK sent` +  // Step 33
               `${codec ? ', ' + codec.mimeType + ' pt ' + codec.payloadType : ''}` +
               `${s.decoderImplementation ? ', decoder ' + s.decoderImplementation : ''}`;
       if (auto && !snapshotTaken && s.framesDecoded > 45) takeSnapshot();

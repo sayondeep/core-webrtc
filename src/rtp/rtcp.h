@@ -128,8 +128,12 @@ struct Feedback {  // one RTPFB or PSFB
   uint8_t type = 0;  // kRTPFB or kPSFB
   uint8_t fmt = 0;
   uint32_t sender_ssrc = 0;
-  uint32_t media_ssrc = 0;     // the stream it is about
+  uint32_t media_ssrc = 0;     // the stream it is about (0 in a FIR: see `fir`)
   std::vector<uint16_t> nack;  // NACK: every sequence number asked for
+  // FIR (RFC 5104 §4.3.1): one entry per stream asked, (its SSRC, a sequence
+  // number). The number goes up by one per NEW request; a repeat of the same
+  // number (RTCP may be resent) must not cause a second keyframe.
+  std::vector<std::pair<uint32_t, uint8_t>> fir;
 };
 
 struct Compound {
@@ -155,6 +159,7 @@ void write_rr(Bytes& out, uint32_t ssrc, const std::vector<ReportBlock>& blocks 
 void write_sdes_cname(Bytes& out, uint32_t ssrc, const std::string& cname);  // cname: at most 255 bytes
 void write_bye(Bytes& out, uint32_t ssrc);
 void write_pli(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc);
+void write_fir(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t seq);  // Step 33
 // Packs the sequence numbers into (PID, BLP) pairs: PID + a bitmask of the 16 after it.
 void write_nack(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc, const std::vector<uint16_t>& seqs);
 

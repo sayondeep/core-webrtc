@@ -5,6 +5,7 @@
 // answer/offer — is the same code the Mac runs.
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "esp_heap_caps.h"
@@ -39,7 +40,7 @@ extern "C" void app_main() {
   char prog[] = "peer";
   char port[] = "80";
   char root[] = "web";  // unused on the board: the page comes from flash
-  char* argv[8] = {prog, port, root};
+  char* argv[24] = {prog, port, root};
   int argc = 3;
 #ifdef WR_PEER_CALL
   // The board places the call: it sends the offer, so Chrome starts DTLS (Step 18).
@@ -51,6 +52,11 @@ extern "C" void app_main() {
   char pace_flag[] = "--pace", no_pace[] = "--no-pace", pace_value[] = WR_PEER_PACE;
   if (std::string(pace_value) == "OFF") argv[argc++] = no_pace;
   else argv[argc++] = pace_flag, argv[argc++] = pace_value;
+#endif
+#ifdef WR_PEER_ARGS
+  // Step 33: further arguments, split at spaces (idf.py -DWR_PEER_ARGS="--gop 300 --drop 100" build).
+  static char extra[] = WR_PEER_ARGS;
+  for (char* t = std::strtok(extra, " "); t && argc < 23; t = std::strtok(nullptr, " ")) argv[argc++] = t;
 #endif
   peer_main(argc, argv);
 }

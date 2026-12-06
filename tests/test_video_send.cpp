@@ -177,11 +177,11 @@ TEST(video_flows_from_a_streamer_to_a_viewer_through_ice_dtls_srtp) {
   media::FileSource source(loop, clip, 90, /*repeat=*/true);
   media::FrameBus bus(&source);
 
+  std::vector<std::string> log;  // before the streamer: its destructor may still log
   pc::LocalStreamer streamer(loop, endpoint(true));
   rtp::Pacer::Config pacing;
   pacing.rate_bps = 5'000'000;
   streamer.set_video(&bus, pacing);
-  std::vector<std::string> log;
   streamer.on_log = [&](const std::string& s) { log.push_back(s); };
 
   pc::PeerConnection viewer(loop, endpoint(false));

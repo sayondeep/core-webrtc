@@ -44,14 +44,20 @@ Bytes rtp_packet(uint16_t seq, uint32_t ts, uint32_t ssrc, size_t payload = 100)
   return p;
 }
 
+// Runs a loop until `done` or the fail-safe. Both timers are cancelled before
+// returning: one left armed would fire in the NEXT call, running a `check`
+// that no longer exists (or stopping that wait early).
 void run_until(EventLoop& loop, std::function<bool()> done, int64_t max_ms) {
+  EventLoop::TimerId tick = 0;
   std::function<void()> check = [&] {
     if (done()) return loop.stop();
-    loop.add_timer(2, check);
+    tick = loop.add_timer(2, check);
   };
-  loop.add_timer(2, check);
-  loop.add_timer(max_ms, [&] { loop.stop(); });
+  tick = loop.add_timer(2, check);
+  EventLoop::TimerId fail_safe = loop.add_timer(max_ms, [&] { loop.stop(); });
   loop.run();
+  loop.cancel_timer(tick);
+  loop.cancel_timer(fail_safe);
 }
 
 }  // namespace
@@ -432,12 +438,12 @@ TEST(rtcp_between_a_streamer_and_a_viewer_gives_rtt_and_loss) {
   view_cfg.media[0].can_recv = true;
   view_cfg.media[0].rids.clear();
 
+  std::vector<std::string> log;  // before the streamer: its destructor may still log
   pc::LocalStreamer streamer(loop, cam_cfg);
   rtp::Pacer::Config pacing;
   pacing.rate_bps = 5'000'000;
   streamer.set_video(&bus, pacing);
   streamer.set_rtcp_interval_ms(100);
-  std::vector<std::string> log;
   streamer.on_log = [&](const std::string& s) { log.push_back(s); };
 
   pc::PeerConnection viewer(loop, view_cfg);

@@ -23,6 +23,11 @@ endif()
 # Step 31: the video pacing rate in Mbit/s, or OFF (default: 10, as on the desktop).
 #   idf.py -DWR_PEER_PACE=2.5 build        idf.py -DWR_PEER_PACE=OFF build
 # (Tested as a string: in CMake `if(OFF)` is false, which silently dropped the OFF case.)
+# Step 33: any further peer arguments, e.g. a long GOP and loss on purpose:
+#   idf.py -DWR_PEER_ARGS="--gop 300 --drop 100" build      (back: -DWR_PEER_ARGS=)
+if(DEFINED WR_PEER_ARGS AND NOT WR_PEER_ARGS STREQUAL "")
+  target_compile_definitions(${COMPONENT_LIB} PRIVATE WR_PEER_ARGS="${WR_PEER_ARGS}")
+endif()
 if(DEFINED WR_PEER_PACE AND NOT WR_PEER_PACE STREQUAL "")
   target_compile_definitions(${COMPONENT_LIB} PRIVATE WR_PEER_PACE="${WR_PEER_PACE}")
 endif()

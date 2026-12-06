@@ -124,8 +124,28 @@ void RtcpReporter::on_rtcp(const uint8_t* packet, size_t len) {
       }
     }
   for (const rtcp::Feedback& f : c.feedback) {
-    if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtPli) counters_.pli++;
-    else if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtFir) counters_.fir++;
+    if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtPli) {
+      counters_.pli++;
+      if (f.media_ssrc != cfg_.ssrc) counters_.not_about_us++;
+      else if (on_keyframe_request) on_keyframe_request("PLI");
+    } else if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtFir) {
+      counters_.fir++;
+      for (const auto& e : f.fir) {
+        if (e.first != cfg_.ssrc) {
+          counters_.not_about_us++;
+          continue;
+        }
+        // RFC 5104 §4.3.1.2: same number = the same request, sent again.
+        if (have_fir_seq_ && fir_sender_ == f.sender_ssrc && fir_seq_ == e.second) {
+          counters_.fir_repeats++;
+          continue;
+        }
+        have_fir_seq_ = true;
+        fir_sender_ = f.sender_ssrc;
+        fir_seq_ = e.second;
+        if (on_keyframe_request) on_keyframe_request("FIR");
+      }
+    }
     else if (f.type == rtcp::kPSFB && f.fmt == rtcp::kFmtAfb) counters_.remb++;
     else if (f.type == rtcp::kRTPFB && f.fmt == rtcp::kFmtNack) counters_.nack_messages++, counters_.nacked_packets += f.nack.size();
     else if (f.type == rtcp::kRTPFB && f.fmt == rtcp::kFmtTwcc) counters_.twcc++;

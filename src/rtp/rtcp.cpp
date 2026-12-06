@@ -147,6 +147,16 @@ void write_pli(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc) {
   put32(out, media_ssrc);
 }
 
+void write_fir(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc, uint8_t seq) {
+  // The header's media SSRC is 0: the streams asked are in the FCI entries.
+  put_header(out, kFmtFir, kPSFB, 12 + 8);
+  put32(out, sender_ssrc);
+  put32(out, 0);
+  put32(out, media_ssrc);
+  out.push_back(seq);
+  out.insert(out.end(), 3, 0);  // reserved
+}
+
 void write_nack(Bytes& out, uint32_t sender_ssrc, uint32_t media_ssrc, const std::vector<uint16_t>& seqs) {
   // Generic NACK (RFC 4585 §6.2.1): pairs of PID (a lost packet) and BLP (bit i
   // set = PID + i + 1 lost too). Ten lost in a row cost 4 bytes, not 20.
@@ -253,6 +263,8 @@ bool parse(const uint8_t* p, size_t len, Compound& out, std::string* error) {
             if (blp & (1u << i)) f.nack.push_back(uint16_t(pid + i + 1));
         }
       }
+      if (type == kPSFB && count == kFmtFir)
+        for (size_t q = 8; q + 8 <= blen; q += 8) f.fir.push_back({get32(b + q), b[q + 4]});
       out.feedback.push_back(std::move(f));
     } else {
       out.other++;  // APP, XR, a type from the future: its length lets us step over it

@@ -36,6 +36,13 @@
 //   PeerConnection::on_rtcp ──the viewer's RR──> reporter: loss, jitter, RTT
 //
 // and when the stream stops while the connection is still up: SR + SDES + BYE.
+//
+// Step 33 — KEYFRAME REQUESTS. The viewer's PLI / FIR (and our own request
+// when joining a running stream) go through rtp::KeyframeRequests, which
+// passes on only the ones a keyframe already sent or coming does not answer:
+//
+//   reporter ──PLI/FIR──> KeyframeRequests ──> FrameBus::request_keyframe
+//   sender ──every keyframe handed to the pacer──> KeyframeRequests
 
 #pragma once
 
@@ -47,6 +54,7 @@
 #include "media/frame_bus.h"
 #include "pc/parts.h"
 #include "pc/peer_connection.h"
+#include "rtp/keyframe_requests.h"
 #include "rtp/pacer.h"
 #include "rtp/rtcp_reporter.h"
 #include "rtp/video_sender.h"
@@ -73,6 +81,14 @@ class LocalStreamer : public Streamer {
   const rtp::RtcpReporter* rtcp() const { return rtcp_.get(); }  // Step 32
   // Step 32: how often to send SR (1 s, randomised 0.5-1.5x). Tests use less.
   void set_rtcp_interval_ms(int64_t ms) { rtcp_interval_ms_ = ms; }
+  // Step 33: for testing recovery, lose RTP packets on purpose, at random, one in N on average (0: none).
+  void set_loss_simulation(uint32_t one_in_n) { drop_one_in_ = one_in_n; }
+  // Step 33: false = ignore the viewer's PLI / FIR (only to show what they are for).
+  // Chrome sends PLI even when the SDP did not agree on it, so leaving them out
+  // of the SDP is not enough to switch them off.
+  void set_keyframe_requests(bool on) { keyframe_requests_on_ = on; }
+  const rtp::KeyframeRequests* keyframe_requests() const { return keyframes_.get(); }
+  uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
 
   void handle(const Message& m) override;
 
@@ -92,6 +108,7 @@ class LocalStreamer : public Streamer {
   void send_offer();
   void start_video();  // Step 31
   void stop_video();
+  void keyframe_request(const char* what);  // Step 33
   void log(const std::string& s) {
     if (on_log) on_log(s);
   }
@@ -104,6 +121,11 @@ class LocalStreamer : public Streamer {
   rtp::Pacer::Config pacing_;
   int64_t rtcp_interval_ms_ = 1000;
   std::unique_ptr<rtp::RtcpReporter> rtcp_;  // Step 32. Before pacer_: the pacer counts into it
+  std::unique_ptr<rtp::KeyframeRequests> keyframes_;  // Step 33
+  uint32_t drop_one_in_ = 0;
+  uint32_t drop_rng_ = 0x2545f491;  // xorshift32 state
+  bool keyframe_requests_on_ = true;
+  uint64_t dropped_on_purpose_ = 0;
   std::unique_ptr<rtp::Pacer> pacer_;
   std::unique_ptr<rtp::VideoSender> video_sender_;
 };
