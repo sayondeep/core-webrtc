@@ -12,7 +12,7 @@
 //   - keyframe or not: decoding can start here (an IDR for H.264)
 //   - the CAPTURE time: when the camera took the picture, in microseconds of
 //     the monotonic platform clock. Not when it was encoded or sent: RTP
-//     timestamps (Step 31), audio/video sync (Step 40) and the recorder's
+//     timestamps (Step 31), audio/video sync (Step 44) and the recorder's
 //     timeline all derive from it, and only the capture time is the same for
 //     every sink.
 //   - its NAL units, found once here, so neither the RTP packetiser nor the
