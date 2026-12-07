@@ -83,3 +83,21 @@ CONFIG_FREERTOS_HZ=1000
 # policy applies: everything to PSRAM first, 128 KiB internal kept for DMA.
 #
 CONFIG_SPIRAM_USE_MALLOC=y
+
+#
+# The P4 -> C5 send queue (esp-hosted, SDIO): 64 packets instead of 20. Live
+# view at 1080p / 4 Mbit/s with the default 20: esp-hosted dropped 5-8 % of
+# our packets on the P4 because the queue was full (h2s flowctrl_drop; the
+# C5 never signalled flow control), each one a "sendto: No buffer space
+# available" and a NACK burst. The pacer releases up to ~10 packets every
+# 5 ms; a keyframe's burst must fit while the C5 drains it. Measured with
+# 64: 26 of 4375 packets (0.6 %) in a 20 s live view, all repaired by NACK.
+#
+CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=64
+
+#
+# FreeRTOS run-time statistics: corertc's report of CPU per core and task (as
+# CoreRTC's peer app prints it).
+#
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

@@ -5,12 +5,15 @@
 #include "webrtc-corertc.h"
 
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <platform/CHIPDeviceLayer.h>
@@ -159,6 +162,59 @@ void device_task(void *)
     vTaskDelete(nullptr);
 }
 
+// Every 5 s: how busy each core is (FreeRTOS run-time counters: the share
+// NOT spent in IDLE0 / IDLE1), the tasks above 3 % of a core (with the core
+// they are pinned to, "*" = either), and memory: internal RAM (what DMA, the
+// Wi-Fi link and drivers can only use) and PSRAM, free now and lowest ever.
+void report_task(void *)
+{
+    struct Seen {
+        UBaseType_t number;
+        uint32_t runtime;
+    };
+    static Seen seen[48];
+    size_t seen_n = 0;
+    uint32_t last_idle[2] = {0, 0}, last_total = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        static TaskStatus_t tasks[48];
+        configRUN_TIME_COUNTER_TYPE total = 0;
+        UBaseType_t n = uxTaskGetSystemState(tasks, 48, &total);
+        uint32_t idle[2] = {last_idle[0], last_idle[1]};
+        for (UBaseType_t i = 0; i < n; i++) {
+            if (std::strcmp(tasks[i].pcTaskName, "IDLE0") == 0) idle[0] = uint32_t(tasks[i].ulRunTimeCounter);
+            if (std::strcmp(tasks[i].pcTaskName, "IDLE1") == 0) idle[1] = uint32_t(tasks[i].ulRunTimeCounter);
+        }
+        const double dt = double(uint32_t(total) - last_total);
+        if (dt > 0 && last_total != 0) {
+            std::string line = "tasks:";
+            for (UBaseType_t i = 0; i < n; i++) {
+                if (std::strncmp(tasks[i].pcTaskName, "IDLE", 4) == 0) continue;
+                uint32_t before = uint32_t(tasks[i].ulRunTimeCounter);
+                for (size_t k = 0; k < seen_n; k++)
+                    if (seen[k].number == tasks[i].xTaskNumber) before = seen[k].runtime;
+                const double pct = 100.0 * double(uint32_t(tasks[i].ulRunTimeCounter) - before) / dt;
+                if (pct < 3) continue;
+                const BaseType_t core = xTaskGetCoreID(tasks[i].xHandle);
+                char item[48];
+                std::snprintf(item, sizeof item, " %s %.0f%% (%s)", tasks[i].pcTaskName, pct,
+                              core == tskNO_AFFINITY ? "*" : (core == 0 ? "0" : "1"));
+                line += item;
+            }
+            ESP_LOGI(TAG, "cpu: core 0 %.0f %%, core 1 %.0f %% | internal RAM free %u kB (lowest %u kB) | PSRAM free %u kB (lowest %u kB)",
+                     100.0 * (1 - (idle[0] - last_idle[0]) / dt), 100.0 * (1 - (idle[1] - last_idle[1]) / dt),
+                     unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                     unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024));
+            ESP_LOGI(TAG, "%s", line.c_str());
+        }
+        seen_n = 0;
+        for (UBaseType_t i = 0; i < n && seen_n < 48; i++) seen[seen_n++] = {tasks[i].xTaskNumber, uint32_t(tasks[i].ulRunTimeCounter)};
+        last_idle[0] = idle[0], last_idle[1] = idle[1], last_total = uint32_t(total);
+    }
+}
+
 // Matter -> our loop.
 void to_streamer(pc::Message m)
 {
@@ -175,9 +231,17 @@ void corertc_init()
 {
     if (g_device) return;
     g_device = new Device();
+    // Real-time video: no modem sleep between packets. Matter starts Wi-Fi
+    // with the ESP-IDF default, WIFI_PS_MIN_MODEM (fine for a light bulb);
+    // measured here at 1080p25 / 4 Mbit/s it filled the Wi-Fi send queue
+    // ("sendto: No buffer space available" by the hundred, NACKs for 100+
+    // packets, RTT 40 -> 750 ms). The same as CoreRTC's peer (wr_board).
+    esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Wi-Fi power save off: %s", esp_err_to_name(ps));
     // The loop's stack in internal RAM: the stack's code paths are deep
     // (DTLS handshake), and Matter's own PSRAM settings are not ours.
     xTaskCreatePinnedToCore(device_task, "corertc", 16384, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(report_task, "corertc_report", 4096, nullptr, 1, nullptr, 1);
 }
 
 // ---------------------------------------------------------------- one session
