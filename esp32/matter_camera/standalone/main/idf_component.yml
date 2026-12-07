@@ -19,3 +19,14 @@ dependencies:
     version: "*"
     rules:
       - if: "target in [esp32p4]"
+
+  # CoreRTC in place of KVS: the WebRTC stack and the P4 camera, from this
+  # repository (esp32/components).
+  wr:
+    path: ../../../components/wr
+  wr_base:
+    path: ../../../components/wr_base
+  wr_media:
+    path: ../../../components/wr_media
+  wr_camera:
+    path: ../../../components/wr_camera

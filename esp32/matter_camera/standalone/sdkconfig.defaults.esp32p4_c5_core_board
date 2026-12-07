@@ -8,8 +8,12 @@
 # ESP_WIFI_REMOTE_PATH pointing at esp-hosted-mcu v2.13.1 and esp-wifi-remote
 # 1.6.5 checkouts: see main/idf_component.yml):
 #   idf.py -B build_p4_c5 -D SDKCONFIG=sdkconfig.esp32p4_c5_core_board \
-#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;sdkconfig.defaults.esp32p4_c5_core_board' \
+#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
 #     set-target esp32p4 build
+#
+# ../../mbedtls.defaults and ../../lwip.defaults are CoreRTC's (esp32/): what its
+# DTLS needs from Mbed TLS (DTLS-SRTP, writing the device's own certificate)
+# and enough sockets for its sessions.
 #
 # The C5 runs esp-hosted slave firmware 2.13 with Wi-Fi AND the Bluetooth LE
 # controller (HCI over SDIO), using its PSRAM: esp32/c5_slave, see esp32/README.md.

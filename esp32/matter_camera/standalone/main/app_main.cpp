@@ -31,6 +31,8 @@
 #include "camera-app.h"
 #include "camera-device.h"
 
+#include "webrtc-corertc.h"
+
 
 #if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
 /* On P4 the BLE controller lives on the C6 co-processor and is driven over the
@@ -66,6 +68,7 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
         ESP_LOGI(TAG, "Interface IP Address changed");
         if (!is_wifi_connected) {
             is_wifi_connected = true;
+            corertc_init();
         }
         break;
 
