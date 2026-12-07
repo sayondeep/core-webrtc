@@ -100,9 +100,30 @@ bool Agent::add_remote_candidate(const Candidate& c, std::string* why) {
   if (c.transport != "udp") return no("not UDP");
   if (c.component != 1) return no("not component 1 (RTCP is multiplexed)");
   if (c.port == 0) return no("port 0");
-  // No DNS here: only a literal address is accepted (see SocketAddr::from_ipv4).
+  // Step 39: a browser's mDNS name ("<uuid>.local", ice/mdns.h). Resolved
+  // on the side; the candidate joins the checks once its address is known.
+  // (Until then the browser's own checks may already have taught us its
+  // address as peer-reflexive: then nothing more happens.)
+  if (mdns::is_mdns_name(c.address)) {
+    if (!mdns_) {
+      mdns_ = std::make_unique<mdns::Resolver>(loop_);
+      mdns_->on_log = [this](const std::string& s) { log(s); };
+      // Ask on the interface our checks leave from (the first base).
+      if (!gatherer_.bases().empty()) mdns_->set_interface(gatherer_.bases()[0]->local.ip());
+    }
+    log("resolving " + c.to_string() + " with mDNS");
+    mdns_->resolve(c.address, [this, c](const std::string&, const std::optional<std::string>& ip) {
+      if (!ip) return;  // the resolver said why
+      Candidate resolved = c;
+      resolved.address = *ip;
+      std::string why;
+      if (!add_remote_candidate(resolved, &why)) log("mDNS-resolved " + resolved.to_string() + " not usable: " + why);
+    });
+    return true;
+  }
+  // Otherwise no DNS: only a literal address is accepted (see SocketAddr::from_ipv4).
   auto addr = SocketAddr::from_ipv4(c.address, c.port);
-  if (!addr) return no("not an IPv4 address (an mDNS name or IPv6)");
+  if (!addr) return no("not an IPv4 address (IPv6?)");
   for (const RemoteCandidate& r : remotes_)
     if (r.addr == *addr) return true;  // known already, perhaps learned as prflx
   if (remotes_.size() >= kMaxRemoteCandidates) return no("too many remote candidates");

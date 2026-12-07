@@ -210,9 +210,13 @@ TEST(ice_remote_candidate_filter) {
   agent.start();
   std::string why;
   auto cand = [](const char* line) { return *ice::parse_candidate(line); };
-  // Chrome's mDNS host candidate: no address we can send to.
-  CHECK(!agent.add_remote_candidate(cand("candidate:1 1 udp 2113937151 ef3961f2-a1c9.local 59993 typ host"), &why));
-  CHECK_EQ(why, std::string("not an IPv4 address (an mDNS name or IPv6)"));
+  // Chrome's mDNS host candidate: accepted, and resolved on the side (Step 39,
+  // ice/mdns.h). No remote candidate until an answer gives its address.
+  CHECK(agent.add_remote_candidate(cand("candidate:1 1 udp 2113937151 ef3961f2-a1c9.local 59993 typ host"), &why));
+  CHECK_EQ(agent.remote_candidates().size(), size_t(0));
+  // Any other name: no DNS here.
+  CHECK(!agent.add_remote_candidate(cand("candidate:1 1 udp 2113937151 camera.example.com 59993 typ host"), &why));
+  CHECK_EQ(why, std::string("not an IPv4 address (IPv6?)"));
   CHECK(!agent.add_remote_candidate(cand("candidate:1 1 tcp 1518280447 192.168.0.9 9 typ host tcptype active"), &why));
   CHECK(agent.add_remote_candidate(cand("candidate:1 1 udp 2130706431 127.0.0.1 40000 typ host")));
   CHECK(agent.add_remote_candidate(cand("candidate:1 1 udp 2130706431 127.0.0.1 40000 typ host")));  // duplicate: fine

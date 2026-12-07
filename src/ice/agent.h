@@ -119,6 +119,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -129,6 +130,7 @@
 #include "ice/credentials.h"
 #include "ice/demux.h"
 #include "ice/gatherer.h"
+#include "ice/mdns.h"
 #include "stun/message.h"
 
 namespace wr::ice {
@@ -295,6 +297,7 @@ class Agent {
   std::string remote_ufrag_;
   Bytes remote_key_;  // their ice-pwd: signs OUR requests, verifies THEIR responses
   Gatherer gatherer_;
+  std::unique_ptr<mdns::Resolver> mdns_;  // Step 39: made on the first ".local" candidate
   std::vector<RemoteCandidate> remotes_;
   std::vector<Pair> pairs_;
   std::vector<size_t> triggered_;  // pair indexes, first in first out
