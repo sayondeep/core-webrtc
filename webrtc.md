@@ -392,7 +392,7 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 | # | Build | ✅ Done when |
 |---|---|---|
 | **39** ✅ | **Matter adapter** (`esp32/components/wr_matter`, outside the stack): WebRTC Transport **Provider** server + **Requestor** client delegates translate commands to the generic API — `ProvideOffer` → `set_remote_description` + `create_answer` → `Answer`; `SolicitOffer` → `create_offer` → `Offer`, then `ProvideAnswer`; `ProvideICECandidates`/`ICECandidates` ↔ `add_ice_candidate`/`on_ice_candidate`; `EndSession`/`End` ↔ `close(reason)`. Session-ID table, CurrentSessions, EndReason mapping live here | Offer/answer via Matter commands |
-| **40** | End-to-end with `matterjs-camera-viewer`, **in-home** (host candidates, no STUN/TURN) | 🎉 **Your stack, a Matter camera** (in the home) |
+| **40** ✅ | End-to-end with `matterjs-camera-viewer`, **in-home** (host candidates, no STUN/TURN) | 🎉 **Your stack, a Matter camera** (in the home) |
 | **41** | **Camera AV Stream Management** *(moved after the in-home milestone, 2026-12-07)*: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
 
 ## A11 — Audio, both ways  *(moved after Matter in the home, 2026-12-07: a video-only Matter camera first, audio added to it)*
@@ -757,7 +757,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - [x] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [x] Chrome plays H.264 from your peer (Step 31)
 - [x] Live camera from the ESP32-P4 in Chrome, 1080p25 (Step 37; 1080p30 is out of reach with the camera running)
-- [ ] **Your stack, a Matter camera, in the home (Step 40)**
+- [x] **Your stack, a Matter camera, in the home (Step 40)**
 - [ ] Two-way audio (Step 43)
 - [ ] Connection through your TURN relay (Step 48)
 - [ ] A Matter camera viewed from outside the home (Step 51)
@@ -1374,3 +1374,8 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **A busy loop runs timers late**: each 5 ms round got 5 ms of budget though it came every 8–10 ms — the pacer sent at half its rate, cuts said "busy 0". A pacer that is behind is now owed the late time (up to 4 intervals). The loop moved to core 1 (core 0: Wi-Fi, lwIP, ISP, Matter); esp-hosted's unpinned tasks follow the core that wakes them (core 1 now 74–94 %).
 - **Scene and light matter**: a dim room barely fills a CBR encoder; bright detail made the 4 Mbit/s real (and the colour cast was the camera's white balance, not the stream).
 - Parked: a TCP endpoint ref-count race in connectedhomeip (lwIP thread vs Matter thread), the BLE shutdown crash after a failed controller start. 428 tests on the Mac; the P4 unit-test run is still to do.
+
+### Step 40 — 🎉 Your stack, a Matter camera, in the home
+- **Reached in Step 39**: commissioned over Bluetooth, live view through Matter (OHF matter-server dashboard, a phone), host candidates only, three viewers. No separate viewer program: `matterjs-camera-viewer` in the plan does not exist.
+- **5 GHz too.** The camera was moved to the 5 GHz network through Matter, no reset: `ArmFailSafe` → `RemoveNetwork` → `AddOrUpdateWiFiNetwork` → `ConnectNetwork` → `CommissioningComplete` (the fail-safe would have reverted it on any failure; `MaxNetworks` is 1 on this camera). Three viewers on channel 149 (802.11ac, −36 dBm): 4.00 Mbit/s each with no bitrate cut at all (2.4 GHz: one cut when the third joined), ~1200 packets/s to the C5, 0 % loss, RTT 13–18 ms, core 1 72–88 % (2.4 GHz: 74–94 %).
+- Seen once, idle: the SDIO link to the C5 timed out (0x107), esp-hosted restarted the P4, the board came back on its own (still on 5 GHz).
