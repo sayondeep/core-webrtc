@@ -47,6 +47,8 @@ TEST(mp4_box_writer_patches_sizes_when_boxes_close) {
 }
 
 // A Baseline SPS and PPS as an encoder emits them (NAL header first, no start code).
+// The SPS says 1280x720 (80 x 45 macroblocks, no cropping). Until C1.15a the
+// tests told the writer "640x360" for it, and the writer believed them.
 static Bytes test_sps() { return from_hex("6742c01e d9005005bb016a020202800000030080 00001e478b1724"); }
 static Bytes test_pps() { return from_hex("68ce3c80"); }
 
@@ -71,15 +73,86 @@ TEST(mp4_avcc_is_written_from_the_parameter_sets) {
   CHECK(!write_avc_config(from_hex("00000001 6742c01e"), test_pps(), out, &error));  // start code left on
   CHECK(!write_avc_config(test_sps(), test_sps(), out, &error));
   CHECK(error.find("not a PPS") != std::string::npos);
-  CHECK(!write_avc_config(from_hex("6764001f acd9"), test_pps(), out, &error));  // High profile
-  CHECK(error.find("needs the SPS parser") != std::string::npos);
+  CHECK(!write_avc_config(from_hex("6764001f"), test_pps(), out, &error));  // header and 3 bytes, nothing to parse
+  CHECK(error.find("SPS: ") == 0);
   CHECK(out.empty());  // nothing written on failure
 }
 
+// C1.15a: High profiles carry four more bytes in avcC, copied out of the SPS.
+// The parameter sets of Track A's test streams tests/data/h264_high_*.h264.
+static Bytes high_sps() { return from_hex("6764 0028 acd9 4078 0227 e5c0 4400 0003 0004 0000 0300 f03c 60c6 58"); }
+static Bytes high_pps() { return from_hex("68eb e065 2c8b"); }
+static Bytes high422_sps() { return from_hex("677a 0028 b6cd 9407 8022 7e27 0110 0000 0300 1000 0003 03c0 f183 1960"); }
+static Bytes high422_pps() { return from_hex("68eb e0d4 b22c"); }
+
+TEST(mp4_avcc_of_high_profiles_has_chroma_and_bit_depth) {
+  Bytes avcc;
+  std::string error;
+  CHECK(write_avc_config(high_sps(), high_pps(), avcc, &error));
+  CHECK_EQ(error, "");
+  // header (6) + SPS (2 + 27) + PPS count, length, PPS (1 + 2 + 6) = 44, then the tail
+  CHECK_EQ(avcc.size(), size_t(44 + 4));
+  if (avcc.size() < 48) return;
+  //                                              111111 01  11111 000  11111 000  no SPS extensions
+  CHECK_EQ(to_hex(avcc.data() + 44, 4), "fdf8f800");  // 4:2:0, 8-bit luma, 8-bit chroma
+  auto back = read_avc_config(avcc.data(), avcc.size());
+  CHECK(back && back->high_fields && back->chroma_format == 1 && back->bit_depth_luma == 8);
+  if (back) CHECK_EQ(codec_string(*back), "avc1.640028");
+
+  avcc.clear();
+  CHECK(write_avc_config(high422_sps(), high422_pps(), avcc, &error));
+  CHECK_EQ(avcc.size(), size_t(6 + 2 + high422_sps().size() + 1 + 2 + high422_pps().size() + 4));
+  if (avcc.size() < 4) return;
+  CHECK_EQ(to_hex(avcc.data() + avcc.size() - 4, 4), "fefafa00");  // 4:2:2, 10-bit, 10-bit
+  back = read_avc_config(avcc.data(), avcc.size());
+  CHECK(back && back->chroma_format == 2 && back->bit_depth_luma == 10 && back->bit_depth_chroma == 10);
+  if (back) CHECK_EQ(codec_string(*back), "avc1.7A0028");
+
+  // Baseline and Main: no tail; an old High avcC without one still reads.
+  avcc.clear();
+  CHECK(write_avc_config(test_sps(), test_pps(), avcc));
+  CHECK_EQ(avcc.size(), size_t(6 + 2 + test_sps().size() + 1 + 2 + test_pps().size()));
+  Bytes old_high;
+  CHECK(write_avc_config(high_sps(), high_pps(), old_high));
+  old_high.resize(old_high.size() - 4);
+  back = read_avc_config(old_high.data(), old_high.size());
+  CHECK(back && !back->high_fields && back->chroma_format == 1 && back->bit_depth_luma == 8);
+}
+
+// C1.15a: the picture size comes from the SPS — cropping included, whose unit
+// depends on the chroma format: 1080 rows are 68 macroblock rows (1088) less 8,
+// which 4:2:0 writes as "4 units of 2 rows" and 4:2:2 as "8 units of 1 row".
+TEST(mp4_init_segment_takes_the_picture_size_from_the_sps) {
+  struct Case {
+    Bytes sps, pps;
+    int width, height;
+  } cases[] = {
+      {test_sps(), test_pps(), 1280, 720},
+      {from_hex("6742c01ed90141 9f9f0110 00000300 10000003 03c0f162 e480"), from_hex("68cb8112c8"), 320, 180},  // crop 6 units of 2
+      {from_hex("674d400deca0a0fd80880000030008000003019078a14cb0"), from_hex("68ebe192c8"), 320, 240},       // Main
+      {high_sps(), high_pps(), 1920, 1080},
+      {high422_sps(), high422_pps(), 1920, 1080},
+  };
+  for (const Case& k : cases) {
+    VideoTrackConfig c;
+    c.sps = k.sps;
+    c.pps = k.pps;
+    Bytes init;
+    std::string error;
+    CHECK(write_init_segment(c, init, &error));
+    CHECK_EQ(error, "");
+    auto tracks = read_tracks(init.data(), init.size(), &error);
+    CHECK(tracks && tracks->size() == 1);
+    if (!tracks || tracks->size() != 1) continue;
+    CHECK_EQ(int((*tracks)[0].width), k.width);
+    CHECK_EQ(int((*tracks)[0].height), k.height);
+    auto report = check_cmaf(init.data(), init.size(), &error);
+    CHECK(report && report->failures() == 0);
+  }
+}
+
 static VideoTrackConfig test_config() {
-  VideoTrackConfig c;
-  c.width = 640;
-  c.height = 360;
+  VideoTrackConfig c;  // width and height 0: from the SPS
   c.sps = test_sps();
   c.pps = test_pps();
   return c;
@@ -118,8 +191,8 @@ TEST(mp4_init_segment_reads_back_and_follows_cmaf) {
   CHECK_EQ(t.handler, fourcc("vide"));
   CHECK_EQ(t.timescale, 90000u);
   CHECK_EQ(t.codec, fourcc("avc1"));
-  CHECK_EQ(t.width, 640);
-  CHECK_EQ(t.height, 360);
+  CHECK_EQ(t.width, 1280);  // what the SPS says
+  CHECK_EQ(t.height, 720);
   CHECK(t.avc && t.avc->sps[0] == test_sps() && t.avc->pps[0] == test_pps());
   CHECK(t.samples.empty());
 
@@ -135,9 +208,14 @@ TEST(mp4_init_segment_rejects_a_config_it_cannot_write) {
   Bytes out;
   std::string error;
   VideoTrackConfig c = test_config();
-  c.width = 0;
+  c.width = 640;  // a size given by the caller is a check against the SPS
+  c.height = 360;
   CHECK(!write_init_segment(c, out, &error));
-  CHECK_EQ(error, "picture size missing");
+  CHECK_EQ(error, "picture size 640x360 given, but the SPS says 1280x720");
+  c.width = 1280;
+  c.height = 720;
+  CHECK(write_init_segment(c, out, &error));
+  out.clear();
   c = test_config();
   c.timescale = 0;
   CHECK(!write_init_segment(c, out, &error));
@@ -224,7 +302,10 @@ TEST(mp4_annex_b_is_cut_at_start_codes) {
 
 TEST(mp4_frame_from_the_encoder_becomes_a_sample) {
   // A keyframe as an encoder sends it: SPS, PPS, SEI, IDR — with start codes.
-  Bytes frame = from_hex("00000001 6742c01e d9  00000001 68ce3c80  00000001 0605ff  00000001 65b80004");
+  Bytes frame = from_hex("00000001"), rest = from_hex("00000001 68ce3c80  00000001 0605ff  00000001 65b80004");
+  const Bytes sps = test_sps();  // a whole SPS: since C1.15a the writer parses it
+  frame.insert(frame.end(), sps.begin(), sps.end());
+  frame.insert(frame.end(), rest.begin(), rest.end());
   Bytes sample;
   FrameNals found;
   CHECK(annex_b_to_sample(frame.data(), frame.size(), sample, &found));
@@ -232,7 +313,7 @@ TEST(mp4_frame_from_the_encoder_becomes_a_sample) {
            "00000003" "0605ff"       // SEI behind its length
            "00000004" "65b80004");   // IDR behind its length — and no SPS, no PPS
   CHECK(found.keyframe && found.picture);
-  CHECK_EQ(to_hex(found.sps.data(), found.sps.size()), "6742c01ed9");  // handed back for the init segment
+  CHECK(found.sps == test_sps());  // handed back for the init segment
   CHECK_EQ(to_hex(found.pps.data(), found.pps.size()), "68ce3c80");
 
   // There and back: with avcC built from what was found, mp4_extract's direction gives the frame again.

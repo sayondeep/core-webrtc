@@ -26,16 +26,25 @@
 //
 // Where the values come from: SPS and PPS are the encoder's own NAL units,
 // copied as they are. Profile, constraint flags and level are bytes 1–3 of the
-// SPS. Width and height are INSIDE the SPS too, but packed in Exp-Golomb
-// codes; until the SPS parser exists (Track A, sync point S1) the caller
-// passes them.
+// SPS. Width, height, chroma format and bit depths are INSIDE the SPS too,
+// packed in Exp-Golomb codes: since C1.15a they are read with Track A's SPS
+// parser (src/h264, in wr_base), so a caller cannot get them wrong.
+//
+//   SPS of a 1080p camera:  67 64 00 28 ac d9 40 78 02 27 e5 c0 44 ...
+//                           |  |  |  |  '-- from here on variable-length codes:
+//                           |  |  |  |      120 x 68 macroblocks = 1920 x 1088,
+//                           |  |  |  |      "crop 4 units at the bottom" -> 1080
+//                           |  '--'--'-- profile 100 (High), flags, level 4.0
+//                           '-- NAL header, type 7
 
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "core/bytes.h"
+#include "h264/sps.h"
 
 namespace wr::mp4 {
 
@@ -44,12 +53,19 @@ struct VideoTrackConfig {
   // Ticks per second. 90000 is RTP's video clock: capture timestamps from the
   // frame bus can be used as they are, and 30 fps (3000) and 25 fps (3600) are whole numbers.
   uint32_t timescale = 90000;
-  uint16_t width = 0, height = 0;  // displayed picture, in pixels
-  Bytes sps, pps;                  // one NAL unit each, WITHOUT start code or length prefix
+  // The picture size. 0 (the normal case): taken from the SPS. Set: a check —
+  // it must equal what the SPS says, or write_init_segment() fails.
+  uint16_t width = 0, height = 0;
+  Bytes sps, pps;  // one NAL unit each, WITHOUT start code or length prefix
 };
 
+// Parse an SPS NAL unit as it comes from the encoder (header byte included,
+// still escaped). Fails for anything that is not a well-formed SPS.
+std::optional<h264::Sps> read_sps(const Bytes& sps, std::string* error = nullptr);
+
 // The payload of an avcC box (AVCDecoderConfigurationRecord) for one SPS and
-// one PPS, with 4-byte NAL lengths. False for anything but real parameter sets.
+// one PPS, with 4-byte NAL lengths, plus the High-profile tail where the
+// profile needs it (see avc.h). False for anything but real parameter sets.
 bool write_avc_config(const Bytes& sps, const Bytes& pps, Bytes& out, std::string* error = nullptr);
 
 // Appends ftyp + moov to `out`.

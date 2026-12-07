@@ -46,7 +46,13 @@ namespace wr::mp4 {
 //        { u16 length, SPS bytes } * n
 //   u8   numOfPictureParameterSets
 //        { u16 length, PPS bytes } * n
-//   (High profiles may append chroma / bit-depth fields; we do not need them.)
+//   High profiles only (AVCProfileIndication 100, 110, 122 or 144), C1.15a:
+//   u8   111111 + chroma_format (2 bits)          0 mono, 1 4:2:0, 2 4:2:2, 3 4:4:4
+//   u8   11111 + bit_depth_luma_minus8 (3 bits)
+//   u8   11111 + bit_depth_chroma_minus8 (3 bits)
+//   u8   numOfSequenceParameterSetExt              + { u16 length, bytes } * n
+//   These repeat what the SPS says (deep inside, in Exp-Golomb codes), so a
+//   player can decide "can I decode this?" without parsing the SPS.
 struct AvcConfig {
   uint8_t profile = 0;        // 66 Baseline, 77 Main, 100 High
   uint8_t compatibility = 0;  // constraint flags
@@ -54,7 +60,17 @@ struct AvcConfig {
   uint8_t length_size = 4;    // bytes before each NAL unit in a sample
   std::vector<Bytes> sps;
   std::vector<Bytes> pps;
+  // The High-profile tail. Old writers (early ffmpeg) leave it out even for
+  // High; then `high_fields` stays false and the defaults below apply.
+  bool high_fields = false;
+  uint8_t chroma_format = 1;
+  uint8_t bit_depth_luma = 8, bit_depth_chroma = 8;
 };
+
+// The profiles whose avcC carries the tail above (ISO/IEC 14496-15 §5.3.3.1.2).
+inline bool avc_profile_has_high_fields(uint8_t profile) {
+  return profile == 100 || profile == 110 || profile == 122 || profile == 144;
+}
 std::optional<AvcConfig> read_avc_config(const uint8_t* data, size_t size, std::string* error = nullptr);
 
 // "avc1.42E01F" — the codec string players, HLS and DASH use (RFC 6381):
@@ -81,8 +97,9 @@ struct Nal {
 };
 
 // Cut an Annex-B buffer at its start codes (00 00 01, or 00 00 00 01).
-// Finding the boundaries needs no knowledge of what is inside the units — that
-// is Track A's Step 27. Zero bytes after a unit belong to the next start code.
+// Zero bytes after a unit belong to the next start code.
+// Since C1.15a this is h264::split_annex_b() (Track A's parser, in wr_base)
+// under the name the recorder has always used: one scanner in the project.
 std::vector<Nal> split_annex_b(const uint8_t* data, size_t size);
 
 // What one frame from the encoder contained.

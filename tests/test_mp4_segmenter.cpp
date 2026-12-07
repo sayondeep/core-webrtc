@@ -53,9 +53,7 @@ struct Collector : SegmentSink {
 };
 
 VideoTrackConfig track() {
-  VideoTrackConfig c;
-  c.width = 640;
-  c.height = 360;
+  VideoTrackConfig c;  // 1280x720, from the SPS (C1.15a)
   c.sps = from_hex("6742c01e d9005005bb016a020202800000030080 00001e478b1724");
   c.pps = from_hex("68ce3c80");
   return c;

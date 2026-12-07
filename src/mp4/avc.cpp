@@ -2,6 +2,8 @@
 
 #include "mp4/avc.h"
 
+#include "h264/nal.h"
+
 namespace wr::mp4 {
 
 namespace {
@@ -46,7 +48,15 @@ std::optional<AvcConfig> read_avc_config(const uint8_t* data, size_t size, std::
   if (!r.ok() || !read_parameter_sets(r, pps_count, c.pps))
     return fail(error, "avcC: PPS list cut short"), std::nullopt;
   if (c.sps.empty() || c.pps.empty()) return fail(error, "avcC holds no SPS or no PPS"), std::nullopt;
-  // Bytes may follow (High profile extensions): fine, we stop here.
+
+  // The High-profile tail (see avc.h). Absent: allowed, old writers skip it.
+  if (avc_profile_has_high_fields(c.profile) && r.remaining() >= 4) {
+    c.chroma_format = r.u8() & 0x03;
+    c.bit_depth_luma = uint8_t((r.u8() & 0x07) + 8);
+    c.bit_depth_chroma = uint8_t((r.u8() & 0x07) + 8);
+    c.high_fields = true;
+    // numOfSequenceParameterSetExt and the units after it: read past, not kept.
+  }
   return c;
 }
 
@@ -87,26 +97,11 @@ bool append_annex_b(const AvcConfig& c, const uint8_t* sample, size_t size, bool
 // Annex B -> length-prefixed (Step C1.9)
 // ---------------------------------------------------------------------------
 std::vector<Nal> split_annex_b(const uint8_t* data, size_t size) {
+  // One scanner in the project (C1.15a): Track A's, which also gives each
+  // unit's offset and start-code length — the recorder needs neither.
   std::vector<Nal> out;
-  size_t i = 0;
-  size_t start = size;  // first byte of the unit being read; `size` = none yet
-  auto close = [&](size_t end) {
-    if (start >= end) return;
-    // A NAL unit never ends in a zero byte (its last byte holds the stop bit),
-    // so zeros here are padding or the extra zero of a 4-byte start code.
-    while (end > start && data[end - 1] == 0) end--;
-    if (end > start) out.push_back({data + start, end - start});
-  };
-  while (i + 3 <= size) {
-    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
-      close(i);
-      start = i + 3;
-      i += 3;
-    } else {
-      i++;
-    }
-  }
-  close(size);
+  if (!data) return out;
+  for (const h264::NalUnit& n : h264::split_annex_b(data, size)) out.push_back({n.data, n.size});
   return out;
 }
 

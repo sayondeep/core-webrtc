@@ -1,9 +1,9 @@
 // mp4_mux — Step C1.9: a raw H.264 file in, a fragmented MP4 out. Every box is ours.
 //
-//   ./build-cmaf/mp4_mux <in.h264> <width> <height> <fps> <out.mp4>
+//   ./build-cmaf/mp4_mux <in.h264> <out.mp4> [--fps N]
 //
 //   ./build-cmaf/mp4_extract tests/data/classic_small.mp4 clip.h264     (a .h264 to start from)
-//   ./build-cmaf/mp4_mux clip.h264 224 128 15 ours.mp4
+//   ./build-cmaf/mp4_mux clip.h264 ours.mp4 --fps 15
 //   ./build-cmaf/cmaf_check ours.mp4
 //   open ours.mp4
 //
@@ -13,9 +13,12 @@
 //   - gives every NAL unit a 4-byte length instead of its start code
 //   - starts a new fragment (moof + mdat) at every keyframe
 //
-// Two things a raw file does not have, so they are arguments: the picture
-// size (inside the SPS; needs Track A's parser) and the frame times (a file
-// has none: frame i is given the time i / fps).
+// The picture size comes from the SPS (C1.15a). The frame times do not exist
+// in a raw file: frame i gets the time i / fps, with fps from the SPS's VUI
+// timing if it has one. --fps overrides it, and is needed when there is none
+// (classic_small's stream). The VUI is only a hint — the P4's encoder writes
+// 30 fps there while its camera delivers 25 — which is why the recorder itself
+// never uses it: its frames carry capture times.
 //
 // Frames are told apart by "a slice ends a frame", which is true for encoders
 // that write one slice per frame (Chrome, Apple's, the P4's). The camera
@@ -24,6 +27,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,14 +38,10 @@
 using namespace wr;
 
 int main(int argc, char** argv) {
-  if (argc != 6) {
-    std::fprintf(stderr, "usage: mp4_mux <in.h264> <width> <height> <fps> <out.mp4>\n");
-    return 2;
-  }
-  const int width = std::atoi(argv[2]), height = std::atoi(argv[3]);
-  const double fps = std::atof(argv[4]);
-  if (width <= 0 || width > 65535 || height <= 0 || height > 65535 || fps <= 0 || fps > 1000) {
-    std::fprintf(stderr, "width, height and fps must be positive numbers\n");
+  double fps = 0;  // 0: from the SPS
+  if (argc == 5 && std::string(argv[3]) == "--fps") fps = std::atof(argv[4]);
+  if ((argc != 3 && argc != 5) || (argc == 5 && (fps <= 0 || fps > 1000))) {
+    std::fprintf(stderr, "usage: mp4_mux <in.h264> <out.mp4> [--fps N]\n");
     return 2;
   }
   std::vector<uint8_t> in;
@@ -75,13 +75,29 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  mp4::VideoTrackConfig config;  // track 1, 90000 ticks per second
-  config.width = uint16_t(width);
-  config.height = uint16_t(height);
+  // The first SPS: picture size, and the frame rate unless --fps gave one.
+  std::optional<h264::Sps> sps;
+  std::string error;
+  for (const mp4::Nal& n : nals)
+    if (n.type() == 7) {
+      sps = mp4::read_sps(Bytes(n.data, n.data + n.size), &error);
+      break;
+    }
+  if (!sps) {
+    std::fprintf(stderr, "%s: no usable SPS%s%s\n", argv[1], error.empty() ? "" : ": ", error.c_str());
+    return 1;
+  }
+  if (fps == 0) fps = sps->frame_rate();
+  if (fps <= 0 || fps > 1000) {
+    std::fprintf(stderr, "the SPS states no frame rate: give one with --fps\n");
+    return 2;
+  }
+  const int width = sps->width(), height = sps->height();
+
+  mp4::VideoTrackConfig config;  // track 1, 90000 ticks per second; the size comes from the SPS
   const auto time_of = [&](size_t i) { return uint64_t(double(i) * config.timescale / fps + 0.5); };
 
   Bytes out;
-  std::string error;
   mp4::FragmentWriter fragment(config.track_id);
   uint32_t sequence = 0;
   size_t keyframes = 0, media = 0;
@@ -138,13 +154,13 @@ int main(int argc, char** argv) {
   std::printf("fragment %-4" PRIu32 "  %6zu bytes  %3zu frames  %8.3f s\n", sequence, out.size() - before, count,
               double(start) / config.timescale);
 
-  std::FILE* f = std::fopen(argv[5], "wb");
+  std::FILE* f = std::fopen(argv[2], "wb");
   if (!f || std::fwrite(out.data(), 1, out.size(), f) != out.size()) {
-    std::fprintf(stderr, "cannot write %s\n", argv[5]);
+    std::fprintf(stderr, "cannot write %s\n", argv[2]);
     return 1;
   }
   std::fclose(f);
-  std::printf("%s: %zu bytes — %zu frames, %zu keyframes, %" PRIu32 " fragments; media %zu bytes, boxes %zu (%.1f %%)\n", argv[5],
+  std::printf("%s: %zu bytes — %zu frames, %zu keyframes, %" PRIu32 " fragments; media %zu bytes, boxes %zu (%.1f %%)\n", argv[2],
               out.size(), frames.size(), keyframes, sequence, media, out.size() - media,
               100.0 * double(out.size() - media) / double(out.size()));
   return 0;

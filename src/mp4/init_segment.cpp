@@ -4,6 +4,8 @@
 
 #include "mp4/init_segment.h"
 
+#include "h264/nal.h"
+#include "mp4/avc.h"
 #include "mp4/box_writer.h"
 
 namespace wr::mp4 {
@@ -24,16 +26,24 @@ void identity_matrix(BoxWriter& w) {
 
 }  // namespace
 
+std::optional<h264::Sps> read_sps(const Bytes& sps, std::string* error) {
+  // NAL header: 1 bit forbidden (0), 2 bits ref_idc, 5 bits type. SPS = 7.
+  if (sps.size() < 4 || (sps[0] & 0x9f) != 7)
+    return fail(error, "not an SPS (NAL type 7, without start code)"), std::nullopt;
+  // The parser reads the RBSP: the bytes after the header, with the 0x03 the
+  // encoder inserted after every 00 00 removed again ("emulation prevention").
+  std::string why;
+  Bytes rbsp = h264::unescape_rbsp(sps.data() + 1, sps.size() - 1);
+  std::optional<h264::Sps> parsed = h264::parse_sps(rbsp, &why);
+  if (!parsed) return fail(error, "SPS: " + why), std::nullopt;
+  return parsed;
+}
+
 bool write_avc_config(const Bytes& sps, const Bytes& pps, Bytes& out, std::string* error) {
-  // NAL header: 1 bit forbidden (0), 2 bits ref_idc, 5 bits type. SPS = 7, PPS = 8.
-  if (sps.size() < 4 || (sps[0] & 0x9f) != 7) return fail(error, "not an SPS (NAL type 7, without start code)");
+  std::optional<h264::Sps> s = read_sps(sps, error);
+  if (!s) return false;
   if (pps.empty() || (pps[0] & 0x9f) != 8) return fail(error, "not a PPS (NAL type 8, without start code)");
   if (sps.size() > 0xffff || pps.size() > 0xffff) return fail(error, "parameter set longer than 65535 bytes");
-  uint8_t profile = sps[1];
-  // High and the profiles above it carry three more fields in avcC (chroma
-  // format, bit depths) that must be read from inside the SPS.
-  if (profile == 100 || profile == 110 || profile == 122 || profile == 144)
-    return fail(error, "profile " + std::to_string(profile) + " needs the SPS parser (S1): Baseline and Main only for now");
 
   out.push_back(1);        // configurationVersion
   out.push_back(sps[1]);   // AVCProfileIndication   } the three bytes after the SPS's
@@ -48,15 +58,36 @@ bool write_avc_config(const Bytes& sps, const Bytes& pps, Bytes& out, std::strin
   out.push_back(uint8_t(pps.size() >> 8));
   out.push_back(uint8_t(pps.size()));
   out.insert(out.end(), pps.begin(), pps.end());
+
+  // High profiles: four more bytes, copied out of the parsed SPS.
+  // h264_high_1080p (4:2:0, 8 bit) -> fd f8 f8 00; 4:2:2 at 10 bit -> fe fa fa 00.
+  if (avc_profile_has_high_fields(sps[1])) {
+    if (s->bit_depth_luma < 8 || s->bit_depth_luma > 15 || s->bit_depth_chroma < 8 || s->bit_depth_chroma > 15)
+      return fail(error, "SPS bit depth outside 8..15");
+    out.push_back(uint8_t(0xfc | (s->chroma_format_idc & 3)));       // 6 reserved bits (1), chroma_format
+    out.push_back(uint8_t(0xf8 | (s->bit_depth_luma - 8)));          // 5 reserved bits (1), bit_depth_luma_minus8
+    out.push_back(uint8_t(0xf8 | (s->bit_depth_chroma - 8)));        // 5 reserved bits (1), bit_depth_chroma_minus8
+    out.push_back(0);                                                // numOfSequenceParameterSetExt
+  }
   return true;
 }
 
 bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* error) {
   if (c.track_id == 0) return fail(error, "track id 0 is not allowed");
   if (c.timescale == 0) return fail(error, "timescale 0");
-  if (c.width == 0 || c.height == 0) return fail(error, "picture size missing");
   Bytes avcc;
   if (!write_avc_config(c.sps, c.pps, avcc, error)) return false;
+  // The picture size: from the SPS (after cropping). A size given by the
+  // caller is only a check.
+  std::optional<h264::Sps> s = read_sps(c.sps, error);
+  if (!s) return false;
+  const int sps_width = s->width(), sps_height = s->height();
+  if (sps_width <= 0 || sps_width > 0xffff || sps_height <= 0 || sps_height > 0xffff)
+    return fail(error, "SPS picture size out of range");
+  if ((c.width && c.width != sps_width) || (c.height && c.height != sps_height))
+    return fail(error, "picture size " + std::to_string(c.width) + "x" + std::to_string(c.height) + " given, but the SPS says " +
+                           std::to_string(sps_width) + "x" + std::to_string(sps_height));
+  const uint16_t width = uint16_t(sps_width), height = uint16_t(sps_height);
 
   BoxWriter w(out);
   {
@@ -100,8 +131,8 @@ bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* erro
         w.u16(0);           // volume: 0 for video
         w.u16(0);           // reserved
         identity_matrix(w);
-        w.u32(uint32_t(c.width) << 16);   // 16.16 fixed point
-        w.u32(uint32_t(c.height) << 16);
+        w.u32(uint32_t(width) << 16);   // 16.16 fixed point
+        w.u32(uint32_t(height) << 16);
       }
       {
         auto mdia = w.box("mdia");
@@ -149,8 +180,8 @@ bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* erro
                 w.zeros(6);          // reserved
                 w.u16(1);            // data_reference_index: the dref entry above
                 w.zeros(16);         // pre_defined, reserved
-                w.u16(c.width);      // coded picture size
-                w.u16(c.height);
+                w.u16(width);        // picture size (cropped: what is shown)
+                w.u16(height);
                 w.u32(0x00480000);   // horizontal resolution 72 dpi (16.16)
                 w.u32(0x00480000);   // vertical resolution
                 w.u32(0);            // reserved

@@ -3,7 +3,7 @@
 // Push AV session. (That layout and the numbering from 1001 are the Matter
 // choices this tool still makes; they move to examples/matter_push_av in C1.15.)
 //
-//   ./build-cmaf/mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms] [live_seconds]
+//   ./build-cmaf/mp4_segment <in.h264> <session_dir> [segment_ms] [chunk_ms] [live_seconds] [--fps N]
 //
 //   <session_dir>/index.m3u8                 the multivariant playlist      (upload 1)
 //   <session_dir>/video/index.m3u8           the media playlist             (upload 2: initial; upload 5: final)
@@ -15,7 +15,8 @@
 //
 // segment_ms and chunk_ms are Matter's SegmentDuration and ChunkDuration
 // (defaults 4000 and 0). The frames go through the same Segmenter and playlist
-// writer the recorder uses.
+// writer the recorder uses. Picture size from the SPS; the frame rate from its
+// VUI timing, or --fps when there is none (see mp4_mux) (C1.15a).
 //
 // With live_seconds the file is REPLAYED AS IF IT WERE A CAMERA: the clip is
 // looped to that length with timestamps that keep counting, and every frame is
@@ -24,7 +25,7 @@
 // two more lines after each segment, ENDLIST at the end. Serve the folder and
 // open the playlist while it runs:
 //
-//   ./build-cmaf/mp4_segment clip.h264 320 240 30 build-cmaf/live 2000 500 60 &
+//   ./build-cmaf/mp4_segment clip.h264 build-cmaf/live 2000 500 60 &
 //   web/hls.html?url=/build-cmaf/live/index.m3u8        (or the same URL in Safari)
 //
 // What is simulated: the source (a file, with perfectly even frame times) and
@@ -141,33 +142,43 @@ class FileSink : public mp4::SegmentSink {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 6 || argc > 9) {
-    std::fprintf(stderr, "usage: mp4_segment <in.h264> <width> <height> <fps> <session_dir> [segment_ms] [chunk_ms] [live_seconds]\n");
+  // Positional arguments, and --fps N anywhere after the input file.
+  std::vector<const char*> args;
+  double fps = 0;  // 0: from the SPS
+  bool fps_bad = false;
+  for (int i = 1; i < argc; i++) {
+    if (std::string(argv[i]) == "--fps") {
+      fps = i + 1 < argc ? std::atof(argv[++i]) : 0;
+      fps_bad = fps <= 0 || fps > 1000;
+    } else {
+      args.push_back(argv[i]);
+    }
+  }
+  if (args.size() < 2 || args.size() > 5 || fps_bad) {
+    std::fprintf(stderr, "usage: mp4_segment <in.h264> <session_dir> [segment_ms] [chunk_ms] [live_seconds] [--fps N]\n");
     return 2;
   }
   std::setvbuf(stdout, nullptr, _IOLBF, 0);  // a line at a time, also into a pipe: live progress stays visible
-  const int width = std::atoi(argv[2]), height = std::atoi(argv[3]);
-  const double fps = std::atof(argv[4]);
-  const std::string dir = argv[5];
+  const char* in_path = args[0];
+  const std::string dir = args[1];
   mp4::SegmenterConfig sc;
-  if (argc > 6) sc.segment_ms = uint32_t(std::atoi(argv[6]));
-  if (argc > 7) sc.chunk_ms = uint32_t(std::atoi(argv[7]));
-  const double live_seconds = argc > 8 ? std::atof(argv[8]) : 0;
+  if (args.size() > 2) sc.segment_ms = uint32_t(std::atoi(args[2]));
+  if (args.size() > 3) sc.chunk_ms = uint32_t(std::atoi(args[3]));
+  const double live_seconds = args.size() > 4 ? std::atof(args[4]) : 0;
   const bool live = live_seconds > 0;
   std::string error;
-  if (width <= 0 || width > 65535 || height <= 0 || height > 65535 || fps <= 0 || fps > 1000 ||
-      !mp4::Segmenter::validate(sc, &error)) {
-    std::fprintf(stderr, "bad arguments%s%s\n", error.empty() ? "" : ": ", error.c_str());
+  if (!mp4::Segmenter::validate(sc, &error)) {
+    std::fprintf(stderr, "bad arguments: %s\n", error.c_str());
     return 2;
   }
   std::vector<uint8_t> in;
-  if (std::FILE* f = std::fopen(argv[1], "rb")) {
+  if (std::FILE* f = std::fopen(in_path, "rb")) {
     uint8_t buf[65536];
     size_t n;
     while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) in.insert(in.end(), buf, buf + n);
     std::fclose(f);
   } else {
-    std::fprintf(stderr, "cannot open %s\n", argv[1]);
+    std::fprintf(stderr, "cannot open %s\n", in_path);
     return 1;
   }
 
@@ -178,7 +189,12 @@ int main(int argc, char** argv) {
   };
   std::vector<Span> frames;
   const uint8_t* begin = nullptr;
+  std::optional<h264::Sps> sps;  // the first one: picture size and frame rate
   for (const mp4::Nal& n : mp4::split_annex_b(in.data(), in.size())) {
+    if (!sps && error.empty() && n.type() == 7) {
+      sps = mp4::read_sps(Bytes(n.data, n.data + n.size), &error);
+      if (!sps && error.empty()) error = "unreadable";
+    }
     if (!begin) begin = n.data - 3;
     if (n.type() == 1 || n.type() == 5) {
       frames.push_back({begin, n.data + n.size});
@@ -186,13 +202,21 @@ int main(int argc, char** argv) {
     }
   }
   if (frames.empty()) {
-    std::fprintf(stderr, "%s: no H.264 picture found\n", argv[1]);
+    std::fprintf(stderr, "%s: no H.264 picture found\n", in_path);
     return 1;
   }
+  if (!sps) {
+    std::fprintf(stderr, "%s: no usable SPS%s%s\n", in_path, error.empty() ? "" : ": ", error.c_str());
+    return 1;
+  }
+  if (fps == 0) fps = sps->frame_rate();
+  if (fps <= 0 || fps > 1000) {
+    std::fprintf(stderr, "the SPS states no frame rate: give one with --fps\n");
+    return 2;
+  }
+  const int width = sps->width(), height = sps->height();
 
-  mp4::VideoTrackConfig config;
-  config.width = uint16_t(width);
-  config.height = uint16_t(height);
+  mp4::VideoTrackConfig config;  // the picture size comes from the SPS
   sc.timescale = config.timescale;
   sc.first_segment = 1001;  // this tool writes a Matter Push AV session: segment_1001.m4s first
   const auto time_of = [&](size_t i) { return uint64_t(double(i) * config.timescale / fps + 0.5); };
