@@ -63,6 +63,9 @@
 // viewers asked more than the P4 -> C5 link carries, the queue filled to
 // ~1.7 MB and the picture ran ~2 s behind live. Waiting hides a hiccup; a
 // link that is too slow needs a lower bitrate, not a longer queue.
+// Step 39b: and whatever the reason (a busy link, or our own loop not
+// keeping up), no packet older than `max_delay_ms` (500 ms) is sent: it is
+// dropped at the head (counted; the bitrate controller then cuts).
 //
 //   link full:   pacer ──X  (ENOBUFS)     before: packet lost, NACK, resend
 //                pacer  ·   (wait 5 ms)   now:    same packet, next round
@@ -89,6 +92,7 @@ class Pacer {
     int64_t interval_ms = 5;         // how often packets are let out
     int64_t max_queue_ms = 2000;     // never hold a packet longer: speed up instead
     int64_t max_busy_wait_ms = 250;  // Step 39: on a busy link, drop what has waited longer
+    int64_t max_delay_ms = 500;      // Step 39b: never send a packet older than this (drop it)
     size_t max_queue_bytes = 4 * 1024 * 1024;  // beyond this, new packets are dropped (counted)
     bool enabled = true;             // false: send at once (to compare)
   };
@@ -148,6 +152,8 @@ class Pacer {
   // The head of the queue leaves: its size. 0 = the link is busy (the head
   // stays, or is dropped if it has waited too long): end the round.
   size_t send_front(int64_t now);
+  // Step 39b: how many ms of budget one round may hold (see pacer.cpp).
+  static double budget_cap_ms(const Config& cfg, bool backlogged, int64_t elapsed);
   void count_drop();  // dropped_++, and the group's too (Step 39b reads it)
   void count_busy();  // busy_++, and the group's too
 
@@ -162,6 +168,7 @@ class Pacer {
   int64_t last_ms_ = 0;
   EventLoop::TimerId timer_ = 0;
   bool armed_ = false;
+  bool backlogged_ = false;  // Step 39b: packets were left waiting after the last round
   uint64_t sent_ = 0, send_failures_ = 0, dropped_ = 0, busy_ = 0;
   int64_t max_wait_ms_ = 0;
   size_t max_burst_ = 0;
@@ -207,6 +214,7 @@ class PacerGroup {
   int64_t last_ms_ = 0;
   EventLoop::TimerId timer_ = 0;
   bool armed_ = false;
+  bool backlogged_ = false;  // Step 39b: packets were left waiting after the last round
   size_t max_burst_ = 0;
   int64_t window_start_ms_ = 0;
   size_t window_count_ = 0;

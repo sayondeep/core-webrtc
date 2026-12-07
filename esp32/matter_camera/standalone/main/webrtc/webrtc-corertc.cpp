@@ -125,7 +125,7 @@ void device_task(void *)
         return;
     }
     media::CameraSource::Options co;
-    co.core = 1;  // away from the network loop on core 0
+    co.core = 1;  // with the network loop (core 1 since Step 39b; it needs ~10 %)
     d.source = std::make_unique<media::CameraSource>(d.loop, *d.camera, co);
     d.bus = std::make_unique<media::FrameBus>(d.source.get());
 
@@ -284,7 +284,13 @@ void corertc_init()
     ESP_LOGI(TAG, "Wi-Fi power save off: %s", esp_err_to_name(ps));
     // The loop's stack in internal RAM: the stack's code paths are deep
     // (DTLS handshake), and Matter's own PSRAM settings are not ours.
-    xTaskCreatePinnedToCore(device_task, "corertc", 16384, nullptr, 5, nullptr, 0);
+    // Core 1 (Step 39b): on core 0 the loop shared the core with Wi-Fi /
+    // lwIP, esp-hosted's SDIO tasks, the ISP and Matter: with three viewers
+    // core 0 ran at 55-80 % (our loop 43-61 %) while core 1 idled at 1-9 %,
+    // and the loop could not send what the encoder made (the pacer's queue
+    // hit its 500 ms cap with the link never busy). The camera task (also
+    // core 1) needs ~10 % of it.
+    xTaskCreatePinnedToCore(device_task, "corertc", 16384, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(report_task, "corertc_report", 4096, nullptr, 1, nullptr, 1);
 }
 

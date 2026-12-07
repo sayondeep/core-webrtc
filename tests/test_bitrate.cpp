@@ -48,16 +48,22 @@ TEST(bitrate_cuts_when_our_link_drops_or_queues_then_holds_then_grows) {
   queued.link_busy = 10;
   d = c.update(2500, queued);
   CHECK(!d.changed);
+  // But 700 ms is not a keyframe: we cannot send what we make. Cut.
+  queued.queue_ms = 700;
+  d = c.update(2600, queued);
+  CHECK(d.changed);
+  CHECK(d.why.find("cannot send") != std::string::npos);
+  CHECK_EQ(d.bps, uint32_t(2'456'500));
 
   // Clean again: hold for 2 s after the last cut, then +5 % a second.
   d = c.update(3000, clean());
   CHECK(!d.changed);
   CHECK(d.why.find("holding") != std::string::npos);
-  d = c.update(4000, clean());
+  d = c.update(4600, clean());
   CHECK(d.changed);
-  CHECK_EQ(d.bps, uint32_t(3'034'500));
-  d = c.update(5000, clean());
-  CHECK_EQ(d.bps, uint32_t(3'186'225));
+  CHECK_EQ(d.bps, uint32_t(2'579'325));
+  d = c.update(5600, clean());
+  CHECK_EQ(d.bps, uint32_t(2'708'291));
 }
 
 TEST(bitrate_cuts_by_half_the_viewers_loss_and_holds_on_some_loss) {

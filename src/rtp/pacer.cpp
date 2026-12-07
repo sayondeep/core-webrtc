@@ -119,9 +119,12 @@ void Pacer::process() {
 
   // Grow the budget for the time that passed, but never above one interval's
   // worth: a pause must not be saved up and spent as a burst afterwards.
+  // Step 39b: unless we were BEHIND (packets waited all along): then the
+  // round came late because the loop was busy, and that time is owed —
+  // see budget_cap_ms().
   const double per_ms = rate / 8.0 / 1000.0;
   budget_bytes_ += per_ms * double(elapsed);
-  const double cap = per_ms * double(cfg_.interval_ms);
+  const double cap = per_ms * budget_cap_ms(cfg_, backlogged_, elapsed);
   if (budget_bytes_ > cap) budget_bytes_ = cap;
 
   while (!queue_.empty() && budget_bytes_ > 0) {
@@ -129,10 +132,34 @@ void Pacer::process() {
     if (n == 0) break;  // link busy: next round
     budget_bytes_ -= double(n);
   }
+  backlogged_ = !queue_.empty();
   arm();
 }
 
+// Step 39b. How much time one round may spend. Idle (the queue was empty
+// when the last round ended): one interval, so a pause between frames can
+// never become a burst. Behind (packets were waiting): the whole time since
+// the last round, up to 4 intervals. Before this, a busy loop (three
+// viewers: packetizing, SRTP) ran the 5 ms timer every 8-10 ms, each round
+// got 5 ms of budget, and the pacer sent at about HALF its rate: the queue
+// hit its delay cap and packets were dropped with the link idle and the CPU
+// at 73 % ("busy 0 times" on every bitrate cut).
+double Pacer::budget_cap_ms(const Config& cfg, bool backlogged, int64_t elapsed) {
+  double ms = double(cfg.interval_ms);
+  if (backlogged && elapsed > cfg.interval_ms) ms = double(elapsed < 4 * cfg.interval_ms ? elapsed : 4 * cfg.interval_ms);
+  return ms;
+}
+
 size_t Pacer::send_front(int64_t now) {
+  // Step 39b: too late to be worth sending, whatever kept it: drop it.
+  while (!queue_.empty() && now - queue_.front().queued_ms > cfg_.max_delay_ms) {
+    Item& old = queue_.front();
+    if (old.resend) resends_queued_--;
+    queued_bytes_ -= old.data.size();
+    queue_.pop_front();
+    count_drop();
+  }
+  if (queue_.empty()) return 0;  // all of it was too old: nothing to send this round
   Item& it = queue_.front();
   int64_t waited = now - it.queued_ms;
   if (waited > max_wait_ms_) max_wait_ms_ = waited;
@@ -241,7 +268,7 @@ void PacerGroup::process() {
 
   const double per_ms = rate / 8.0 / 1000.0;
   budget_bytes_ += per_ms * double(elapsed);
-  const double cap = per_ms * double(cfg_.interval_ms);
+  const double cap = per_ms * Pacer::budget_cap_ms(cfg_, backlogged_, elapsed);  // as in Pacer::process
   if (budget_bytes_ > cap) budget_bytes_ = cap;
 
   // Round robin: `idle` counts the members in a row with nothing to send;
@@ -267,6 +294,7 @@ void PacerGroup::process() {
     if (now - window_start_ms_ >= cfg_.interval_ms) window_start_ms_ = now, window_count_ = 0;
     if (++window_count_ > max_burst_) max_burst_ = window_count_;
   }
+  backlogged_ = any_queued();
   arm();
 }
 

@@ -12,12 +12,14 @@ BitrateController::Decision BitrateController::update(int64_t now_ms, const Sign
   char why[120];
   why[0] = 0;
 
-  const bool overuse = s.link_drops > 0 || s.link_busy > cfg_.overuse_busy;
-  if (overuse) {
-    // Our link took less than we gave it: cut at once.
+  const bool link_full = s.link_drops > 0 || s.link_busy > cfg_.overuse_busy;
+  const bool cannot_send = s.queue_ms > cfg_.overuse_queue_ms;
+  if (link_full || cannot_send) {
+    // We gave the path more than it took: cut at once.
     next = bps_ * cfg_.decrease_factor;
-    std::snprintf(why, sizeof why, "our link is full (busy %llu times, %llu packets dropped after waiting, oldest queued %lld ms)",
-                  (unsigned long long)s.link_busy, (unsigned long long)s.link_drops, (long long)s.queue_ms);
+    std::snprintf(why, sizeof why, "%s (busy %llu times, %llu packets dropped, oldest queued %lld ms)",
+                  link_full ? "our link is full" : "we cannot send it all", (unsigned long long)s.link_busy,
+                  (unsigned long long)s.link_drops, (long long)s.queue_ms);
   } else if (s.worst_loss > cfg_.high_loss) {
     // The viewers lose much: the network beyond our link is overloaded.
     next = bps_ * (1.0 - s.worst_loss / 2);

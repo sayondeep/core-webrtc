@@ -218,6 +218,7 @@ TEST(pacer_group_over_a_busy_link_keeps_turns_and_loses_nothing) {
   rtp::Pacer::Config cfg;
   cfg.rate_bps = 4'800'000;
   cfg.max_busy_wait_ms = 5000;  // this test is about turns, not about age (60 packets take ~1 s here)
+  cfg.max_delay_ms = 5000;
   rtp::PacerGroup group(loop, cfg);
   // A link that takes only one packet in three: the shared queue to the C5.
   int tries = 0, a_sent = 0, b_sent = 0;
@@ -237,6 +238,60 @@ TEST(pacer_group_over_a_busy_link_keeps_turns_and_loses_nothing) {
   CHECK_EQ(b_sent, 30);
   CHECK_EQ(a.dropped() + b.dropped(), uint64_t(0));
   CHECK(a.busy() > 0 && b.busy() > 0);  // a refused member keeps its turn: both meet the busy link
+}
+
+// Step 39b: whatever kept it (here a rate far too low), a packet older than
+// max_delay_ms is not sent: dropped, so the delay can never grow to seconds.
+TEST(pacer_never_sends_a_packet_older_than_max_delay_ms) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 96'000;      // 12 bytes per ms: one 1200-byte packet per 100 ms
+  cfg.max_queue_ms = 60'000;  // no catch-up: this test is about the delay bound
+  cfg.max_delay_ms = 300;
+  int sent = 0;
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) { return ++sent, true; });
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 20; i++) p.enqueue(pkt.data(), pkt.size());
+  run_until(loop, [&] { return p.queued_packets() == 0; }, 3000);
+  CHECK(sent >= 3 && sent <= 6);   // ~300 ms worth at 1 packet / 100 ms (+ the first interval)
+  CHECK_EQ(uint64_t(sent) + p.dropped(), uint64_t(20));
+  CHECK(p.max_wait_ms() <= 320);   // nothing that left had waited much longer than 300 ms
+}
+
+// Step 39b: a busy loop runs the pacer's 5 ms timer late. A pacer that is
+// behind must still reach its rate (the late time is owed), or it falls to
+// a fraction of it and its queue grows with the link idle.
+TEST(pacer_keeps_its_rate_when_the_loop_runs_its_timer_late) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 9'600'000;  // 1200 bytes per ms: one packet per ms
+  cfg.max_queue_ms = 60'000;  // no catch-up, no delay cap: only the budget counts
+  cfg.max_delay_ms = 60'000;
+  int sent = 0;
+  int64_t first = 0, last = 0;
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) {
+    int64_t now = platform::now_ms();
+    if (!sent) first = now;
+    last = now;
+    return ++sent, true;
+  });
+  // Other work on the same loop: 8 ms busy out of every 10 (frames to
+  // packetize, SRTP for three viewers), so the pacer's rounds come ~10 ms apart.
+  std::function<void()> work = [&] {
+    int64_t until = platform::now_ms() + 8;
+    while (platform::now_ms() < until) {
+    }
+    if (sent < 200) loop.add_timer(2, work);
+  };
+  loop.add_timer(0, work);
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 200; i++) p.enqueue(pkt.data(), pkt.size());
+  run_until(loop, [&] { return sent == 200; }, 5000);
+  CHECK_EQ(sent, 200);
+  int64_t took = last - first;
+  // At the full rate: ~200 ms. With one interval per (late) round it took
+  // ~400 ms: half the rate.
+  CHECK(took < 300);
 }
 
 TEST(pacer_off_sends_everything_at_once) {

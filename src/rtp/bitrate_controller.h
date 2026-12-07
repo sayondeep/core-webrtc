@@ -23,6 +23,16 @@
 //     board 4 -> 1 Mbit/s in nine seconds with "0 packets dropped" on every
 //     line. Our own queue is our own doing; only the link's refusals say the
 //     LINK is full. (The pacing rate stays where it is: LocalStreamer.)
+//   - our own sending (the second time): the pacer's oldest packet has waited
+//     > 500 ms. A two-viewer keyframe drains in ~300 ms, so this is not a
+//     keyframe: we produce more than we can SEND. Seen on the board when the
+//     room light changed: a brighter, more detailed scene made the encoder
+//     fill its 4 Mbit/s for both viewers, our loop sent only ~4.5 Mbit/s
+//     (SRTP + lwIP + SDIO per packet), the link never refused, and ~2 MB
+//     waited in the pacer: seconds behind live, and no cut. (Without the
+//     pacing rate following the bitrate, this cannot spiral: a cut makes the
+//     queue drain.) Packets older than 500 ms are dropped by the pacer
+//     (Pacer::Config::max_delay_ms), and those drops count as overuse too.
 //   - the viewers' reports (RTCP RR, RFC 3550 §6.4.1): fraction lost over
 //     their last interval. One encoder feeds every viewer, so the WORST
 //     viewer decides (a second quality would need simulcast, Phase B6).
@@ -64,6 +74,7 @@ class BitrateController {
     uint32_t max_bps = 4'000'000;   // what the encoder was set up for: the ceiling and the start
     int64_t hold_after_decrease_ms = 2000;
     uint64_t overuse_busy = 50;      // link refusals per update (of ~200 rounds a second): overuse
+    int64_t overuse_queue_ms = 500;  // the pacer's oldest packet waited longer: we cannot send it all
     double decrease_factor = 0.85;   // on overuse of our link
     double increase_factor = 1.05;   // per update while clean
     double high_loss = 0.10;         // above: cut by half the loss
@@ -72,7 +83,7 @@ class BitrateController {
   // What happened since the last update.
   struct Signals {
     double worst_loss = -1;      // 0..1, the worst viewer's report; -1: no fresh report
-    int64_t queue_ms = 0;        // how long the pacer's oldest packet has waited now (log only)
+    int64_t queue_ms = 0;        // how long the pacer's oldest packet has waited now
     uint64_t link_busy = 0;      // rounds in which the link refused a packet (ENOBUFS)
     uint64_t link_drops = 0;     // packets the pacer dropped (too old on a busy link)
   };
