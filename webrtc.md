@@ -392,8 +392,8 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 | # | Build | ✅ Done when |
 |---|---|---|
 | **39** | **Matter adapter** (`esp32/components/wr_matter`, outside the stack): WebRTC Transport **Provider** server + **Requestor** client delegates translate commands to the generic API — `ProvideOffer` → `set_remote_description` + `create_answer` → `Answer`; `SolicitOffer` → `create_offer` → `Offer`, then `ProvideAnswer`; `ProvideICECandidates`/`ICECandidates` ↔ `add_ice_candidate`/`on_ice_candidate`; `EndSession`/`End` ↔ `close(reason)`. Session-ID table, CurrentSessions, EndReason mapping live here | Offer/answer via Matter commands |
-| **40** | **Camera AV Stream Management**: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
-| **41** | End-to-end with `matterjs-camera-viewer`, **in-home** (host candidates, no STUN/TURN) | 🎉 **Your stack, a Matter camera** (in the home) |
+| **40** | End-to-end with `matterjs-camera-viewer`, **in-home** (host candidates, no STUN/TURN) | 🎉 **Your stack, a Matter camera** (in the home) |
+| **41** | **Camera AV Stream Management** *(moved after the in-home milestone, 2026-12-07)*: stream allocation → encoder config, stream IDs ↔ `m=` lines, `ReferenceCount`, `MaxConcurrentEncoders`, `MaxEncodedPixelRate` | Controller allocates the 1080p30 stream |
 
 ## A11 — Audio, both ways  *(moved after Matter in the home, 2026-12-07: a video-only Matter camera first, audio added to it)*
 
@@ -534,7 +534,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **C1.22** | Transports and triggers: allocate / modify / deallocate, active / inactive, command, continuous, motion timing, expiry, 5-minute sessions, session number stored | Unit tests with a fake clock for every rule in the spec's command sections |
 | **C1.23** | Upload queue: never blocks the frame bus, bounded memory, what happens when the upload stalls, cancel on Inactive | Upload throttled to half the bitrate: live path unaffected, recording degrades as designed |
 | **C1.24** | On the P4 *(needs Steps 35–37)*: file source, then camera; hardware AES for TLS | **1080p30 live view and 1080p30 recording upload at the same time**, from one encode |
-| **C1.25** | Matter *(needs Steps 39–40)*: Push AV Stream Transport, TLS Client Management, TLS Certificate Management; in the split: the link messages | A controller allocates a transport and the recording arrives |
+| **C1.25** | Matter *(needs Steps 39 and 41)*: Push AV Stream Transport, TLS Client Management, TLS Certificate Management; in the split: the link messages | A controller allocates a transport and the recording arrives |
 | **C1.26** | Motion trigger and zones (Zone Management) | A motion-triggered clip with pre-roll |
 | **C1.27** | Adapter for the KVS port's `media_stream` (v1.0.0-rc1 or later, *can follow C1.24*): an encoded-frame sink (`video_sink.h`) that copies each frame and calls `push_frame`; keyframe requests → `video_capture_request_keyframe()`; holds the capture pipeline for pre-roll through its reference-counted start / stop. Lives outside the recorder; the recorder gains no dependency | A KVS example records to `push_av_server` while a viewer watches; CPU, memory and live frame rate during an upload measured next to our own stack on the same P4 |
 
@@ -757,7 +757,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - [x] `ffplay` plays a file from your own H.264 encoder (Step 28)
 - [x] Chrome plays H.264 from your peer (Step 31)
 - [x] Live camera from the ESP32-P4 in Chrome, 1080p25 (Step 37; 1080p30 is out of reach with the camera running)
-- [ ] **Your stack, a Matter camera, in the home (Step 41)**
+- [ ] **Your stack, a Matter camera, in the home (Step 40)**
 - [ ] Two-way audio (Step 43)
 - [ ] Connection through your TURN relay (Step 48)
 - [ ] A Matter camera viewed from outside the home (Step 51)
@@ -1003,7 +1003,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - The C5 arrived with empty flash (`invalid header: 0xffffffff`); built and flashed esp-hosted slave 2.13.1 for it (SDIO). C5: dual-band Wi-Fi 6, 8 MB PSRAM.
 - Board files are now selected per build (`-DWR_BOARD=…`, own build folder and `sdkconfig.<board>`). SDIO pins differ per board; wrong ones show as `sdmmc_init_ocr … 0x107`. This board: CMD51 CLK50 D0–D3 49,48,53,52, reset 54 (the Function-EV map fails).
 - Verified on it: 105 unit tests, ICE connected with Chrome in both offer directions, and the split (signaling on the Mac). Lesson of the day: "the board is unreachable" was the Mac having moved to another network — compare the two IP addresses first.
-- Seen: ping times between 9 and 690 ms on this board; Wi-Fi power saving on the C5 is the suspect (Step 41).
+- Seen: ping times between 9 and 690 ms on this board; Wi-Fi power saving on the C5 is the suspect (Step 40).
 
 ### Plan review — Matter companion chip
 - Product idea: sell the Matter + signaling side as a chip (ESP32-C5); any WebRTC camera becomes a Matter camera by implementing the link messages. The link protocol becomes a public interface; our streamer is the reference implementation, and `./build/signaling` / `./build/streamer` double as a conformance harness and a reference device.

@@ -136,7 +136,7 @@ void device_task(void *)
         size_t at = c.fmtp.find("profile-level-id=");
         if (c.is("H264") && at != std::string::npos) c.fmtp.replace(at + 17, 6, d.camera->profile_level_id());
     }
-    // In the home (Step 41's scope): host candidates only, no STUN or TURN.
+    // In the home (Step 40's scope): host candidates only, no STUN or TURN.
     d.streamer = std::make_unique<pc::LocalStreamer>(d.loop, config);
     rtp::Pacer::Config pacing;
     // libwebrtc's pacing factor, 2.5 x the bitrate (10 Mbit/s at 4). Step 37
