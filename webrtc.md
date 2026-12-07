@@ -549,7 +549,7 @@ then written by hand, then played by a player we wrote ourselves, then by a real
 | **S3** | Steps 30–31: frame type, frame bus, capture time | C1.20 |
 | **S4** | Step 42: Opus frames | C1.13 |
 | **S5** | Steps 35–37: P4 camera | C1.24 |
-| **S6** | Steps 39–40: Matter adapter, Camera AV Stream Management | C1.25 |
+| **S6** | Steps 39 and 41: Matter adapter, Camera AV Stream Management | C1.25 |
 
 Steps 26–27 depend on nothing in Steps 18–25. If Push AV reaches S1 first, Track A takes them next.
 In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (C1.2).
