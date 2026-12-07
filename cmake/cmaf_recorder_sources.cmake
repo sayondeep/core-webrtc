@@ -34,6 +34,8 @@ set(CMAF_RECORDER_SOURCES
   src/hls/playlist_writer.cpp
   # C1.12 — writing: DASH manifests
   src/dash/mpd_writer.cpp
+  # C1.15b — DASH-IF Live Media Ingest: what to upload, in which order
+  src/ingest/ingest.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -48,6 +50,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_mp4_segmenter.cpp
   tests/test_hls_writer.cpp
   tests/test_dash_writer.cpp
+  tests/test_ingest.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

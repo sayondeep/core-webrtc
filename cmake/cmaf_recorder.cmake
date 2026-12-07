@@ -45,3 +45,5 @@ add_executable(mp4_mux apps/mp4_mux.cpp)          # C1.9
 target_link_libraries(mp4_mux cmaf_recorder)
 add_executable(mp4_segment apps/mp4_segment.cpp)  # C1.10
 target_link_libraries(mp4_segment cmaf_recorder)
+add_executable(cmaf_ingest apps/cmaf_ingest.cpp)  # C1.15b
+target_link_libraries(cmaf_ingest cmaf_recorder)

@@ -1,0 +1,262 @@
+// ingest.h — Step C1.15b: what to upload, and in which order — DASH-IF Live Media Ingest.
+//
+// The recorder makes CMAF segments (C1.8–C1.10) and describes them as HLS
+// playlists (C1.11) and DASH manifests (C1.12). A RECEIVER somewhere stores
+// them and serves them to players. How the files travel there is a standard of
+// its own: DASH-IF Live Media Ingest v1.2 (https://dashif.org/Ingest/), with
+// two interfaces:
+//
+//   Interface-1  "CMAF ingest"   the media only: per track a CMAF header, then
+//                                one CMAF segment per HTTP request; optionally an
+//                                MPD first, which names the tracks (§6)
+//   Interface-2  "DASH / HLS"    the media AND the manifests a player needs, so a
+//                                plain web server can serve the result (§7)
+//
+// This file turns "a track started / a segment is complete / the recording
+// ended" into the list of HTTP requests that standard prescribes, in order.
+// It sends nothing itself (sending is HTTP/2, C1.16–C1.19): each request goes
+// to an UploadSink — a file tree for tests, a network connection later.
+//
+// What goes out with the default settings (one track "video"):
+//
+//   Interface-1          Interface-2 HLS               Interface-2 DASH
+//   manifest.mpd  (opt.) video/init.cmfv               video/init.cmfv
+//   video/init.cmfv      video/segment-1.cmfv          video/segment-1.cmfv
+//   video/segment-1.cmfv video.m3u8       1 segment    manifest.mpd   live, 1 segment
+//   video/segment-2.cmfv master.m3u8      the tracks   video/segment-2.cmfv
+//   ...                  video/segment-2.cmfv          manifest.mpd   live, 2 segments
+//                        video.m3u8       2 segments   ...
+//                        ...  the last one with ENDLIST manifest.mpd  static, every segment
+//
+// The order is DASH-IF §7.3.4 — "segment, then playlist" — taken one step
+// further: a file goes out only after every file it names, so a receiver never
+// holds a manifest that points at something it does not have. A manifest is
+// uploaded again after every segment, describing exactly the segments that
+// exist (ManifestUpdates::every_segment).
+//
+// Some protocols built on this standard upload their manifests only at the
+// start (empty, or with one nominal segment duration) and at the end, and let
+// the receiver follow the segments in between (ManifestUpdates::start_and_end).
+// The opening manifests then name files that follow right after them.
+//
+// Generic: nothing here is Matter's. A protocol on top changes settings, not
+// code — Matter's Push AV (examples/matter_push_av, C1.15e) sets its own names
+// (session_N/<track>/segment_1001.m4s), uploads its manifests at the start and
+// the end, and adds a header to each segment through `on_segment`.
+//
+// Names come from TEMPLATES, as in a DASH SegmentTemplate: $RepresentationID$
+// is the track's id, $Number$ the segment number. DASH-IF §6.2.16 requires
+// $RepresentationID$ in the CMAF header and segment names, so tracks never
+// collide; the session also checks the real names of all tracks against each
+// other. Every path is relative to the PUBLISHING POINT, the URL the receiver
+// gave; manifests refer to files with paths relative to themselves, so the
+// tree can be served from anywhere.
+//
+// Segment durations. Segments end at keyframes (C1.10), so they last
+// SegmentDuration only if the encoder's keyframe interval divides it. State
+// the interval (TrackConfig::keyframe_interval_ms) and the session refuses one
+// that does not. A keyframe that never comes still makes a longer segment;
+// what that breaks — a manifest already sent that promised shorter ones — is
+// reported in problems().
+//
+// The receiver keeps what it got: DASH-IF §7.1.2 asks for names that are unique
+// across sessions — for a second recording to the same publishing point, set a
+// different `prefix` (a session folder, a start time).
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/bytes.h"
+#include "hls/playlist_writer.h"
+#include "mp4/init_segment.h"
+#include "mp4/segmenter.h"
+
+namespace wr::dash {
+class MpdWriter;
+}
+
+namespace wr::ingest {
+
+enum class Interface {
+  cmaf,  // Interface-1: CMAF ingest
+  dash,  // Interface-2, DASH
+  hls,   // Interface-2, HLS
+};
+
+enum class Method { put, post };  // DASH-IF §5.2: either; a receiver accepts both
+
+// One HTTP request.
+struct Upload {
+  Method method = Method::put;
+  std::string path;          // relative to the publishing point: "video/segment-1.cmfv"
+  std::string content_type;  // DASH-IF Table 6, from the path's extension
+  std::vector<std::pair<std::string, std::string>> headers;  // extra headers, in order
+  Bytes body;
+};
+
+// Where the requests go. False: the request failed (and why) — the session
+// stops, and push() / start() / finish() return that error. Retrying is the
+// sink's business (DASH-IF §5.3), before it gives up.
+class UploadSink {
+ public:
+  virtual ~UploadSink() = default;
+  virtual bool upload(Upload&& upload, std::string* error) = 0;
+};
+
+// The MIME type DASH-IF Table 6 gives a file extension ("" for one it does not list):
+// .cmfv .init .mp4 .m4v .header -> video/mp4, .m4s -> video/iso.segment, .mpd -> application/dash+xml, ...
+std::string content_type_for(const std::string& path);
+
+// `path` as seen from the folder of `from` (both relative to the same root):
+// relative_path("video.m3u8", "video/init.cmfv") == "video/init.cmfv",
+// relative_path("video/index.m3u8", "video/init.cmfv") == "init.cmfv",
+// relative_path("a/x.m3u8", "b/y.m4s") == "../b/y.m4s".
+std::string relative_path(const std::string& from, const std::string& path);
+
+// Replace $RepresentationID$ and $Number$ in a name template.
+std::string expand(const std::string& name_template, const std::string& representation_id, uint64_t number);
+
+// Where each file goes. Every name is relative to the publishing point and
+// starts with `prefix`.
+struct Naming {
+  std::string prefix;  // "" or a folder ending in '/': "session_7/"
+  std::string init = "$RepresentationID$/init.cmfv";               // CMAF header of a track
+  std::string media = "$RepresentationID$/segment-$Number$.cmfv";  // a segment of a track
+  std::string mpd = "manifest.mpd";                                // DASH manifest
+  std::string multivariant = "master.m3u8";                        // HLS: lists the tracks
+  std::string media_playlist = "$RepresentationID$.m3u8";          // HLS: one per track (DASH-IF §6.2.17)
+};
+
+// Interface-2: when the manifests are uploaded.
+enum class ManifestUpdates {
+  // After every segment, naming exactly the segments that exist; the last time
+  // complete (HLS: ENDLIST; DASH: a static MPD). Always describes what is there.
+  every_segment,
+  // Once before the first segment — HLS: every playlist empty; DASH: a live MPD
+  // with one nominal segment duration, from which players compute which segment
+  // exists — and once complete after the last. For receivers that follow the
+  // segments themselves.
+  start_and_end,
+};
+
+// A media segment about to go out, for `on_segment`.
+struct SegmentUpload {
+  const std::string& track;          // the track's id
+  uint32_t timescale;                // of the times in `segment`
+  const mp4::SegmentInfo& segment;   // number, start, duration, ...
+};
+
+struct IngestConfig {
+  Interface interface = Interface::cmaf;
+  Method method = Method::put;
+  Naming naming;
+  // Segment duration, chunk duration, number of the first segment, styp.
+  // (track_id and timescale are taken from each track.)
+  mp4::SegmenterConfig segments;
+  // Interface-1: post the MPD first, so the receiver learns the tracks and the
+  // names (DASH-IF §6.2.2: SHOULD). It is not updated later.
+  bool cmaf_mpd = true;
+  // Interface-2.
+  ManifestUpdates manifest_updates = ManifestUpdates::every_segment;
+  hls::PlaylistType playlist_type = hls::PlaylistType::event;        // while the recording grows
+  hls::PlaylistType final_playlist_type = hls::PlaylistType::event;  // the last upload
+  // Called with every media segment just before it goes to the sink: a
+  // protocol on top adds its own headers here.
+  std::function<void(const SegmentUpload&, Upload&)> on_segment;
+};
+
+struct TrackConfig {
+  std::string id;            // Representation@id / $RepresentationID$: letters, digits, '_', '-', '.'
+  mp4::VideoTrackConfig video;  // track id, timescale, SPS, PPS -> the CMAF header
+  uint32_t bandwidth = 0;    // peak bits per second (the encoder's configured bitrate)
+  uint32_t frame_rate_milli = 0;     // frames per 1000 s, for the manifests; 0 = not stated
+  uint32_t keyframe_interval_ms = 0; // the encoder's; 0 = not stated. Must divide SegmentDuration.
+};
+
+// One recording to one publishing point. Use: add_track() for every track,
+// start(), push() the frames of all tracks as they come, finish().
+// Once an upload or the segmenter has failed, the session stays failed: every
+// later call returns false with that first error. (A call in the wrong order
+// only returns false.)
+class IngestSession {
+ public:
+  IngestSession(const IngestConfig& config, UploadSink& sink);
+  ~IngestSession();
+  IngestSession(const IngestSession&) = delete;
+  IngestSession& operator=(const IngestSession&) = delete;
+
+  // False (and why) for a configuration that cannot work: a name template
+  // without $RepresentationID$ (or, for segments, exactly one $Number$), a
+  // path no receiver should get ('..', '?', '#', '$', a leading '/'), an
+  // extension not in DASH-IF Table 6, segment settings out of range.
+  static bool validate(const IngestConfig& config, std::string* error = nullptr);
+
+  // Before start(). Writes the track's CMAF header. False for a bad or
+  // duplicate id, or a header that cannot be written.
+  bool add_track(const TrackConfig& track, std::string* error = nullptr);
+
+  // The opening uploads (manifests that come first, the CMAF headers). Checks
+  // first that the real names of all tracks never collide.
+  // `first_decode_time`: the decode time of the first frame, in the tracks'
+  // timescale — a DASH manifest states it (presentationTimeOffset).
+  // `utc_ms`: the wall-clock time now (ms since 1970, UTC) — a live DASH
+  // manifest is anchored to it.
+  // All tracks must share one timescale (one video track, or several; audio
+  // with its own clock comes with C1.28). DASH and the Interface-1 MPD describe
+  // one track for now (one Representation per MpdWriter).
+  bool start(uint64_t first_decode_time, int64_t utc_ms, std::string* error = nullptr);
+
+  // One frame of track `track` (the order add_track() was called in). Segments
+  // that become complete go out at once, with their manifests where the
+  // interface asks for it. `utc_ms`: the wall-clock time now, for the
+  // publishTime of a DASH manifest sent with them.
+  bool push(size_t track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
+            std::string* error = nullptr);
+
+  // The recording ends at `end_time` (gives every track's last frame its
+  // duration): the last segments, then the closing manifests.
+  bool finish(uint64_t end_time, int64_t utc_ms, std::string* error = nullptr);
+
+  size_t tracks() const;
+  uint64_t uploads() const { return uploads_; }  // requests the sink accepted
+
+  // What went wrong without stopping the session: a manifest already uploaded
+  // that no longer matches the segments (a segment longer than the HLS target
+  // duration; a segment off the live MPD's nominal grid). Each problem once.
+  const std::vector<std::string>& problems() const { return problems_; }
+
+ private:
+  struct Track;
+  class Collector;
+  bool fail(std::string* error, const std::string& text);
+  bool send(std::string path, Bytes body);
+  bool send(Upload&& upload);
+  void segment_complete(Track& track, const mp4::SegmentInfo& info, Bytes&& bytes);
+  bool send_playlist(Track& track, bool final);
+  bool send_multivariant();
+  bool send_mpd(bool live_nominal, bool final);
+  bool check_names(std::string* error) const;
+  void problem(const std::string& text);
+
+  IngestConfig config_;
+  UploadSink& sink_;
+  std::vector<std::unique_ptr<Track>> tracks_;
+  std::unique_ptr<dash::MpdWriter> mpd_;  // DASH, and Interface-1 with an MPD: the one track's segments
+  bool started_ = false, finished_ = false, failed_ = false;
+  bool multivariant_sent_ = false;
+  bool nominal_mpd_out_ = false;  // a live MPD with one nominal duration is on the receiver
+  bool drift_reported_ = false;   // ... and a segment off its grid was reported
+  uint64_t uploads_ = 0;
+  int64_t now_utc_ms_ = 0;
+  std::string error_;  // why the session failed (inside a segmenter callback)
+  std::vector<std::string> problems_;
+};
+
+}  // namespace wr::ingest
