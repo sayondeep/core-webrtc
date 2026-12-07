@@ -139,7 +139,13 @@ void device_task(void *)
     // In the home (Step 41's scope): host candidates only, no STUN or TURN.
     d.streamer = std::make_unique<pc::LocalStreamer>(d.loop, config);
     rtp::Pacer::Config pacing;
-    pacing.rate_bps = cc.bitrate * 5;  // Step 37: keyframes must clear the pacer well inside a frame time
+    // libwebrtc's pacing factor, 2.5 x the bitrate (10 Mbit/s at 4). Step 37
+    // used 5 x so a keyframe clears within a frame time, but here the P4 ->
+    // C5 -> air path is the bottleneck: at 20 Mbit/s a 1080p keyframe (~115 kB,
+    // ~100 packets) overruns esp-hosted's 64-packet queue whenever the Wi-Fi
+    // link slows down. At 2.5 x the keyframe takes ~95 ms (2-3 frame times);
+    // the pacer's max_queue_ms still bounds the delay.
+    pacing.rate_bps = cc.bitrate * 5 / 2;
     d.streamer->set_video(d.bus.get(), pacing);
     d.streamer->on_log = [](const std::string &s) { std::printf("   %s\n", s.c_str()); };
     d.streamer->on_message = from_streamer;
@@ -160,6 +166,37 @@ void device_task(void *)
              cc.bitrate / 1e6, d.camera->profile_level_id().c_str());
     d.loop.run();
     vTaskDelete(nullptr);
+}
+
+// The board's own Wi-Fi link, as the C5 sees it (each call is an esp-hosted
+// RPC over SDIO, fine every 5 s): the access point's signal strength at our
+// antenna, its channel (1-14 = 2.4 GHz, 36+ = 5 GHz) and the PHY mode the two
+// agreed on. A weak RSSI (below about -70 dBm) means low data rates and many
+// retries in the air: the queue to the C5 then fills and packets are dropped.
+void log_wifi_link()
+{
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        ESP_LOGI(TAG, "wifi: not connected");
+        return;
+    }
+    wifi_phy_mode_t mode = WIFI_PHY_MODE_LR;
+    const char *mode_name = "?";
+    if (esp_wifi_sta_get_negotiated_phymode(&mode) == ESP_OK) {
+        switch (mode) {
+        case WIFI_PHY_MODE_LR: mode_name = "LR"; break;
+        case WIFI_PHY_MODE_11B: mode_name = "11b"; break;
+        case WIFI_PHY_MODE_11G: mode_name = "11g"; break;
+        case WIFI_PHY_MODE_11A: mode_name = "11a"; break;
+        case WIFI_PHY_MODE_HT20: mode_name = "11n HT20"; break;
+        case WIFI_PHY_MODE_HT40: mode_name = "11n HT40"; break;
+        case WIFI_PHY_MODE_HE20: mode_name = "11ax HE20"; break;
+        case WIFI_PHY_MODE_VHT20: mode_name = "11ac VHT20"; break;
+        default: break;
+        }
+    }
+    ESP_LOGI(TAG, "wifi: RSSI %d dBm, channel %u (%s), %s", ap.rssi, unsigned(ap.primary),
+             ap.primary > 14 ? "5 GHz" : "2.4 GHz", mode_name);
 }
 
 // Every 5 s: how busy each core is (FreeRTOS run-time counters: the share
@@ -208,6 +245,7 @@ void report_task(void *)
                      unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                      unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024));
             ESP_LOGI(TAG, "%s", line.c_str());
+            log_wifi_link();
         }
         seen_n = 0;
         for (UBaseType_t i = 0; i < n && seen_n < 48; i++) seen[seen_n++] = {tasks[i].xTaskNumber, uint32_t(tasks[i].ulRunTimeCounter)};

@@ -96,6 +96,22 @@ CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=64
 
 #
+# Not raised: the C5's Wi-Fi TX buffers. The P4 sends its own esp_wifi_init()
+# config to the C5 (esp_wifi_remote), so CONFIG_WIFI_RMT_STATIC_TX_BUFFER_NUM
+# here, not the C5's sdkconfig, decides. Tried 32 (default 16) with an A-MPDU
+# window of 32 (default 6): static TX buffers live in the C5's internal RAM,
+# and its Bluetooth controller then failed (r_ble_controller_init 257 =
+# ESP_ERR_NO_MEM); Matter's BLE shutdown on a commissioned device then
+# crashed the P4 at every boot (NULL NimBLE state in ble_hs_is_enabled).
+#
+# Raised instead: the A-MPDU TX window, 6 -> 16 (esp-hosted's own C5 slave
+# default; no extra buffers). With 6 the C5 sends at most 6 packets per
+# channel access; at 1080p / 4 Mbit/s per viewer its queue overflowed
+# (one viewer: 76-154 drops per 5 s, two viewers: 600-1700).
+#
+CONFIG_WIFI_RMT_TX_BA_WIN=16
+
+#
 # FreeRTOS run-time statistics: corertc's report of CPU per core and task (as
 # CoreRTC's peer app prints it).
 #
