@@ -94,10 +94,18 @@ idf.py create-project-from-example "espressif/esp_hosted^2.13:slave"
 mv slave c5_slave && cd c5_slave              # git-ignored, generated
 idf.py set-target esp32c5                     # default transport: SDIO
 echo 'target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-error=stringop-overread)' >> main/CMakeLists.txt
+# Step 39: use the C5's 8 MB of PSRAM. Without it Wi-Fi, esp-hosted and the
+# Bluetooth controller share 176 KiB, and the controller refuses to advertise
+# (HCI 0x07 "memory capacity exceeded") when Matter starts Bluetooth commissioning.
+printf 'CONFIG_SPIRAM=y\nCONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n' >> sdkconfig.defaults.esp32c5
 idf.py build
 cd build && python -m esptool --chip esp32c5 -p <C5 port> -b 2000000 \
   --before default-reset --after hard-reset write-flash "@flash_args"
 ```
+
+Without the reset and boot lines (an ESP-Prog with only TX/RX/GND), put the C5 in
+download mode by hand (hold BOOT, press RESET, release BOOT), flash with
+`--before no-reset --after no-reset`, then power-cycle the board.
 
 Its console must then show `ESP-Hosted-MCU Slave FW version :: 2.13.1` and `Transport used :: SDIO only`;
 the P4 side prints `Identified slave [esp32c5]`.
