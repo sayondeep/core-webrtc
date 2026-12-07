@@ -81,6 +81,7 @@ LocalStreamer::~LocalStreamer() {
   // program's objects that would receive them may be gone already.
   destroying_ = true;
   if (reap_timer_) loop_.cancel_timer(reap_timer_);
+  if (bitrate_timer_) loop_.cancel_timer(bitrate_timer_);
   std::vector<std::unique_ptr<Session>> all = std::move(graveyard_);
   for (auto& entry : sessions_) all.push_back(std::move(entry.second));
   sessions_.clear();
@@ -402,6 +403,8 @@ void LocalStreamer::start_video(Session& s) {
                 pacer_group_->rate() / 1e6, pacing_.enabled ? "" : " (pacing OFF)", pacer_group_->members(),
                 pacer_group_->members() == 1 ? "" : "s");
   log(s, line);
+  // Step 39b: the first viewer starts the bitrate controller's ticks.
+  if (bitrate_ && !bitrate_timer_) bitrate_timer_ = loop_.add_timer(1000, [this] { bitrate_tick(); });
   video_bus_->attach(s.video_sender_.get());
   s.rtcp_->start();
   // The viewer can decode nothing before a keyframe. As the FIRST sink we
@@ -518,9 +521,45 @@ void LocalStreamer::stop_video(Session& s) {
 // the link to the Wi-Fi chip sees one paced stream instead of N bursts.
 void LocalStreamer::update_pacing_rate() {
   if (!pacer_group_) return;
+  // (Step 39b: NOT scaled down with the encoder's bitrate. The pacer must
+  // never become the bottleneck: the encoder takes a moment to produce less,
+  // and a slower pacer then queues more — see rtp/bitrate_controller.h.)
   const uint64_t one = pacing_.rate_bps;
   const uint64_t all = one * 6 / 10 * pacer_group_->members();
   pacer_group_->set_rate(uint32_t(all > one ? all : one));
+}
+
+// Step 39b: once a second: collect the signals, let the controller decide,
+// and hand a new bitrate to the encoder (every viewer's: they share it).
+void LocalStreamer::bitrate_tick() {
+  bitrate_timer_ = 0;
+  if (!bitrate_ || !pacer_group_ || pacer_group_->members() == 0) return;  // nobody watches: the next viewer restarts it
+  rtp::BitrateController::Signals sig;
+  // The worst viewer, from the reports that came since the last tick.
+  for (auto& entry : sessions_) {
+    const Session& s = *entry.second;
+    if (!s.rtcp_) continue;
+    const rtp::RtcpReporter::Remote& r = s.rtcp_->remote();
+    if (r.valid && r.received_us > bitrate_last_us_ && r.fraction_lost > sig.worst_loss) sig.worst_loss = r.fraction_lost;
+  }
+  bitrate_last_us_ = platform::now_us();
+  // Our own link: the queue now, and what the pacer had to drop since the last tick.
+  sig.queue_ms = pacer_group_->oldest_wait_ms();
+  const uint64_t drops = pacer_group_->dropped(), busy = pacer_group_->busy();
+  sig.link_drops = drops - bitrate_last_drops_;
+  sig.link_busy = busy - bitrate_last_busy_;
+  bitrate_last_drops_ = drops, bitrate_last_busy_ = busy;
+
+  const uint32_t before = bitrate_->bitrate();
+  rtp::BitrateController::Decision d = bitrate_->update(EventLoop::now_ms(), sig);
+  if (d.changed) {
+    if (video_bus_) video_bus_->set_bitrate(d.bps);
+    update_pacing_rate();
+    char line[220];
+    std::snprintf(line, sizeof line, "bitrate: %.2f -> %.2f Mbit/s: %s", before / 1e6, d.bps / 1e6, d.why.c_str());
+    log(line);
+  }
+  bitrate_timer_ = loop_.add_timer(1000, [this] { bitrate_tick(); });
 }
 
 void LocalStreamer::send_offer(Session& s) {

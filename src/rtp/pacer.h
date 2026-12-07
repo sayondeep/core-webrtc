@@ -148,6 +148,8 @@ class Pacer {
   // The head of the queue leaves: its size. 0 = the link is busy (the head
   // stays, or is dropped if it has waited too long): end the round.
   size_t send_front(int64_t now);
+  void count_drop();  // dropped_++, and the group's too (Step 39b reads it)
+  void count_busy();  // busy_++, and the group's too
 
   EventLoop& loop_;
   PacerGroup* group_ = nullptr;  // Step 39: set = the group decides when we send
@@ -182,6 +184,11 @@ class PacerGroup {
   size_t queued_bytes() const;  // all members together
   // The most packets the whole group sent within one interval: the burst the link saw.
   size_t max_burst() const { return max_burst_; }
+  // Step 39b, for the bitrate controller: how long the oldest packet in any
+  // member's queue has waited, and every packet any member ever dropped.
+  int64_t oldest_wait_ms() const;
+  uint64_t dropped() const { return dropped_; }
+  uint64_t busy() const { return busy_; }  // rounds in which the link refused a member's packet
 
  private:
   friend class Pacer;
@@ -203,6 +210,7 @@ class PacerGroup {
   size_t max_burst_ = 0;
   int64_t window_start_ms_ = 0;
   size_t window_count_ = 0;
+  uint64_t dropped_ = 0, busy_ = 0;
 };
 
 }  // namespace wr::rtp

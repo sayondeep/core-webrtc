@@ -147,6 +147,12 @@ void device_task(void *)
     // the pacer's max_queue_ms still bounds the delay.
     pacing.rate_bps = cc.bitrate * 5 / 2;
     d.streamer->set_video(d.bus.get(), pacing);
+    // Step 39b: the encoder follows the link: down when the link to the C5
+    // refuses packets or a viewer loses much, back up to the configured rate
+    // when it is clean. Floor 2 Mbit/s: at 1 Mbit/s the 1080p encoder's
+    // quantizer climbs so high that colour goes first (chroma is coded more
+    // coarsely than brightness) — seen as a washed-out, greenish-grey picture.
+    d.streamer->set_bitrate_range(2'000'000, cc.bitrate);
     d.streamer->on_log = [](const std::string &s) { std::printf("   %s\n", s.c_str()); };
     d.streamer->on_message = from_streamer;
     d.streamer->on_connection_state = [](pc::SessionId id, pc::ConnectionState st) {

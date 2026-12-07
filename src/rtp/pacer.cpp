@@ -33,6 +33,16 @@ Pacer::~Pacer() {
   if (group_) group_->leave(this);
 }
 
+void Pacer::count_drop() {
+  dropped_++;
+  if (group_) group_->dropped_++;
+}
+
+void Pacer::count_busy() {
+  busy_++;
+  if (group_) group_->busy_++;
+}
+
 uint32_t Pacer::rate() const { return group_ ? group_->rate() : cfg_.rate_bps; }
 
 int64_t Pacer::drain_ms() const {
@@ -51,13 +61,13 @@ void Pacer::enqueue(const uint8_t* packet, size_t len, bool resend) {
     // (No queue to keep a packet in: a busy link loses it, as before Step 39.)
     Outcome r = send_(packet, len, resend);
     if (r.kind == Outcome::Sent) sent_++;
-    else if (r.kind == Outcome::Busy) busy_++, dropped_++;
+    else if (r.kind == Outcome::Busy) count_busy(), count_drop();
     else send_failures_++;
     count_sent(EventLoop::now_ms());
     return;
   }
   if (queued_bytes_ + len > cfg_.max_queue_bytes) {
-    dropped_++;
+    count_drop();
     return;
   }
   if (resend) {
@@ -128,7 +138,7 @@ size_t Pacer::send_front(int64_t now) {
   if (waited > max_wait_ms_) max_wait_ms_ = waited;
   Outcome r = send_(it.data.data(), it.data.size(), it.resend);
   if (r.kind == Outcome::Busy) {
-    busy_++;
+    count_busy();
     // Step 39: the link is full. Keep the packet for the next round; drop
     // every packet at the head that has already waited too long (late video
     // is worse than lost video), so the queue cannot build up seconds.
@@ -137,7 +147,7 @@ size_t Pacer::send_front(int64_t now) {
       if (old.resend) resends_queued_--;
       queued_bytes_ -= old.data.size();
       queue_.pop_front();
-      dropped_++;
+      count_drop();
     }
     return 0;
   } else if (r.kind == Outcome::Sent) {
@@ -180,6 +190,14 @@ size_t PacerGroup::queued_bytes() const {
   size_t n = 0;
   for (const Pacer* p : members_) n += p->queued_bytes_;
   return n;
+}
+
+int64_t PacerGroup::oldest_wait_ms() const {
+  int64_t oldest = 0;
+  const int64_t now = EventLoop::now_ms();
+  for (const Pacer* p : members_)
+    if (!p->queue_.empty() && now - p->queue_.front().queued_ms > oldest) oldest = now - p->queue_.front().queued_ms;
+  return oldest;
 }
 
 bool PacerGroup::any_queued() const {

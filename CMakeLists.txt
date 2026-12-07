@@ -156,6 +156,7 @@ add_library(wr STATIC
   src/ice/candidate.cpp
   src/ice/gatherer.cpp
   src/ice/mdns.cpp
+  src/rtp/bitrate_controller.cpp
   # Step 16 — connectivity checks
   src/ice/agent.cpp
   # Step 17a — PeerConnection API, the streaming part (the WebSocket signaling
@@ -215,6 +216,7 @@ add_executable(tests
   tests/test_split.cpp
   tests/test_sessions.cpp
   tests/test_mdns.cpp
+  tests/test_bitrate.cpp
   tests/test_demux.cpp
   tests/test_dtls_cert.cpp
   tests/test_dtls.cpp

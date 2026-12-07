@@ -58,6 +58,11 @@ class FrameBus {
 
   // From any sink: the source should send a keyframe soon.
   void request_keyframe();
+  // Step 39b: the bitrate controller turns the one encoder up or down (for
+  // every viewer: they share it). A file source ignores it.
+  void set_bitrate(uint32_t bps) {
+    if (source_) source_->set_bitrate(bps);
+  }
 
   uint64_t frames_published() const { return published_; }
   uint64_t keyframe_requests() const { return keyframe_requests_; }

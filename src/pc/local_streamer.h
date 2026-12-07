@@ -94,6 +94,7 @@
 #include "pc/parts.h"
 #include "pc/peer_connection.h"
 #include "rtp/keyframe_requests.h"
+#include "rtp/bitrate_controller.h"
 #include "rtp/pacer.h"
 #include "rtp/packet_history.h"
 #include "rtp/rtcp_reporter.h"
@@ -198,6 +199,16 @@ class LocalStreamer : public Streamer {
   size_t max_sessions() const { return max_sessions_; }
   // Step 38: a session that is not "connected" this long after it began is ended (SetupTimeout).
   void set_setup_timeout_ms(int64_t ms) { setup_timeout_ms_ = ms; }
+  // Step 39b: adapt the encoder's bitrate between these (rtp/bitrate_controller.h);
+  // `max_bps` is what the encoder was set up with, and where it starts.
+  // Not called = a fixed bitrate (the file source in tests, the steps before).
+  void set_bitrate_range(uint32_t min_bps, uint32_t max_bps) {
+    rtp::BitrateController::Config c;
+    c.min_bps = min_bps;
+    c.max_bps = max_bps;
+    bitrate_ = std::make_unique<rtp::BitrateController>(c);
+  }
+  const rtp::BitrateController* bitrate_controller() const { return bitrate_.get(); }
 
   void handle(const Message& m) override;
 
@@ -258,6 +269,7 @@ class LocalStreamer : public Streamer {
   void keyframe_request(Session& s, const char* what);  // Step 33
   void nack(Session& s, const std::vector<uint16_t>& seqs);  // Step 34
   void update_pacing_rate();  // Step 39: the shared pacer's rate for the viewers now
+  void bitrate_tick();        // Step 39b: once a second while anyone watches
   void log(const std::string& line) {
     if (on_log && !destroying_) on_log(line);
   }
@@ -270,6 +282,12 @@ class LocalStreamer : public Streamer {
   // Step 39: one budget for every viewer's pacer (rtp/pacer.h). Declared
   // before the sessions so it is destroyed after their pacers.
   std::unique_ptr<rtp::PacerGroup> pacer_group_;
+  // Step 39b: one controller, as there is one encoder.
+  std::unique_ptr<rtp::BitrateController> bitrate_;
+  EventLoop::TimerId bitrate_timer_ = 0;
+  uint64_t bitrate_last_drops_ = 0;  // the group's drop count at the last tick
+  uint64_t bitrate_last_busy_ = 0;   // and its busy count
+  int64_t bitrate_last_us_ = 0;      // reports newer than this are fresh
   std::map<SessionId, std::unique_ptr<Session>> sessions_;
   std::vector<std::unique_ptr<Session>> graveyard_;  // removed while busy: destroyed by reap()
   EventLoop::TimerId reap_timer_ = 0;
