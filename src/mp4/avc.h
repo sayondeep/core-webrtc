@@ -74,8 +74,9 @@ inline bool avc_profile_has_high_fields(uint8_t profile) {
 std::optional<AvcConfig> read_avc_config(const uint8_t* data, size_t size, std::string* error = nullptr);
 
 // "avc1.42E01F" — the codec string players, HLS and DASH use (RFC 6381):
-// 'avc1.' + the three bytes above in hex.
-std::string codec_string(const AvcConfig& config);
+// 'avc1.' + the three bytes above in hex. `avc3`: the same for an avc3 sample
+// entry, "avc3.42E01F".
+std::string codec_string(const AvcConfig& config, bool avc3 = false);
 
 // One sample (one frame) from an mdat, length-prefixed, appended to `out` as
 // Annex B. With `parameter_sets` the SPS and PPS go in front, so a decoder can
@@ -113,7 +114,17 @@ struct FrameNals {
 // before every NAL unit. SPS and PPS are NOT copied into the sample — in an
 // 'avc1' track they live in avcC only — but handed back in `found`, which is
 // how the recorder learns them for the init segment.
+// `keep_parameter_sets` (C1.15c, for an 'avc3' track): SPS and PPS stay in the
+// sample too — the encoder's own, so a change of them reaches the player.
 // Returns false if the buffer holds no NAL unit at all.
-bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found = nullptr);
+bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found = nullptr,
+                       bool keep_parameter_sets = false);
+
+// For an 'avc3' track (C1.15c): the keyframe sample with SPS and PPS in front,
+// length-prefixed like its other NAL units, so a decoder can start there
+// without the init segment's avcC (livesim2 does the same). A sample that
+// already carries an SPS is copied unchanged. False for a sample whose lengths
+// do not fill it exactly.
+bool prepend_parameter_sets(const Bytes& sps, const Bytes& pps, const uint8_t* sample, size_t size, Bytes& out);
 
 }  // namespace wr::mp4

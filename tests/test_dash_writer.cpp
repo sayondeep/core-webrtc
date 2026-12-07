@@ -361,3 +361,42 @@ TEST(dash_nominal_duration_must_match_the_segments) {
   CHECK(e.write(MpdType::static_presentation, SegmentTiming::timeline, 0, text));  // the timeline has no such limit
   CHECK_EQ(count_a_player_computes(text), size_t(3));
 }
+
+TEST(dash_epoch_timeline_anchors_a_live_mpd_at_1970) {
+  // Step C1.15c. Media time 0 is 1970-01-01 (DASH-IF Ingest §6.2): segment N of 2 s starts at
+  // N × 2 s. A recording that starts on 2025-12-06 at 05:46:40 UTC (1765000000 s) begins with
+  // segment 882500000.
+  MpdConfig c = video();
+  c.epoch_timeline = true;
+  c.start_number = 882500000;
+  c.presentation_time_offset = 158850000000000;  // 1765000000 s at 90 kHz: the first tfdt
+  c.minimum_update_period_ms = 2000;
+  MpdWriter w(c);
+  std::string text, error;
+
+  // Live, one nominal duration: a player computes N from the clock alone.
+  CHECK(w.write(MpdType::dynamic_presentation, SegmentTiming::nominal_duration, 1765000000000, text, &error));
+  CHECK_EQ(error, "");
+  CHECK(text.find(" availabilityStartTime=\"1970-01-01T00:00:00.000Z\"") != std::string::npos);
+  CHECK(text.find("<Period id=\"0\" start=\"PT0S\">") != std::string::npos);
+  CHECK(text.find(" startNumber=\"0\" duration=\"180000\"/>") != std::string::npos);
+  CHECK(text.find("presentationTimeOffset") == std::string::npos);  // 0
+
+  // Live, a timeline: it lists the segments that exist, from the first one's number.
+  w.add_segment(158850000000000, 180000);
+  w.add_segment(158850000180000, 180000);
+  CHECK(w.write(MpdType::dynamic_presentation, SegmentTiming::timeline, 1765000004000, text, &error));
+  CHECK(text.find(" startNumber=\"882500000\">") != std::string::npos);
+  CHECK(text.find("<S t=\"158850000000000\" d=\"180000\" r=\"1\"/>") != std::string::npos);
+  auto mpd = parse_mpd(text, &error);
+  auto list = mpd ? list_segments(mpd->periods[0].sets[0].representations[0], 0, &error) : std::nullopt;
+  CHECK(list && list->size() == 2 && (*list)[1].url == "video/segment_882500001.m4s");
+  // The nominal places agree: segment 882500001 at 882500001 × 2 s.
+  CHECK(w.write(MpdType::dynamic_presentation, SegmentTiming::nominal_duration, 1765000004000, text, &error));
+
+  // Static: the Period starts at the first segment, as without the epoch — not 56 years of nothing.
+  CHECK(w.write(MpdType::static_presentation, SegmentTiming::timeline, 0, text, &error));
+  CHECK(text.find("mediaPresentationDuration=\"PT4.000S\"") != std::string::npos);
+  CHECK(text.find("presentationTimeOffset=\"158850000000000\"") != std::string::npos);
+  CHECK(text.find("availabilityStartTime") == std::string::npos);
+}

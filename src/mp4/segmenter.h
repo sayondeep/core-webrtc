@@ -1,4 +1,4 @@
-// segmenter.h — Step C1.10: cut a stream of frames into CMAF segments and chunks.
+// segmenter.h — Step C1.10: cut a stream of frames into CMAF segments and chunks (C1.15c: what DASH-IF ingest adds).
 //
 // Two settings, here with the names and limits of Matter's Push AV
 // (CMAFContainerOptionsStruct) — the same two any segmenter has:
@@ -45,11 +45,39 @@
 // comes up to 5 % before its boundary still ends the segment; otherwise a 4 s
 // segment would run to 8 s because its keyframe arrived at 3.996 s. (With the
 // grid, every ~50th such segment is one keyframe interval longer, catching up.)
+//
+// Step C1.15c — what DASH-IF Live Media Ingest asks of the segments (all off
+// by default; the ingest session, src/ingest, turns them on):
+//
+//   prft before every moof   "this frame was captured at this wall-clock time"
+//                            (ProducerReferenceTimeBox, ISO/IEC 14496-12 §8.16.5):
+//
+//       00 00 00 20 'prft' 01 00 00 18   32 bytes, version 1, flags 24 = "captured"
+//       00 00 00 01                      the track it refers to
+//       83 aa 7e 81 80 00 00 00          NTP time: seconds since 1900 . fraction (here 1970 + 1.5 s)
+//       00 00 00 00 00 02 0f 58          media time of the moof's first frame (its tfdt)
+//
+//                            Ingest §6.2: "all segments SHALL include a prft box". One
+//                            before EVERY moof, as ffmpeg and GPAC write it: the box
+//                            refers to the moof that follows it.
+//   styp cmfl before a later chunk   Ingest §6.3: a chunk that is not the first of its
+//                            fragment SHOULD be marked, so a receiver tells it from a
+//                            fragment (only the first chunk starts with a keyframe).
+//   a grid from a fixed origin       Ingest §6.9: with media time 0 = 1970-01-01 (an
+//                            epoch timeline), segment boundaries fall at K × SegmentDuration
+//                            for everyone: two encoders cut — and number — the same segments.
+//
+// The segment layout then:  styp | prft moof mdat | styp(cmfl) prft moof mdat | ...
+//
+// Marking the LAST segment (brand lmsg) is not the segmenter's: its styp is
+// written before anyone knows. SegmentInfo::last says which one it was, and
+// whoever still holds the bytes adds the brand: add_segment_brand().
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "core/bytes.h"
@@ -64,7 +92,40 @@ struct SegmenterConfig {
   uint32_t chunk_ms = 0;           // ChunkDuration; 0 = one moof + mdat per segment
   uint64_t first_segment = 1;      // number of the first segment (Matter's Push AV sets 1001)
   bool styp = true;                // start every segment with a styp box
+
+  // C1.15c. A pair of times that are the same moment: a media time (ticks) and
+  // the wall-clock time it was captured (microseconds since 1970, UTC). Set: a
+  // prft box before every moof, with the wall-clock time of the moof's first
+  // frame, counted from this pair. One pair for the whole recording, so the
+  // times are consistent by construction (prft flag 8) — and the capture time
+  // if the pair is one (flag 16): flags 24, which players read as "captured".
+  struct WallClock {
+    uint64_t media_time = 0;
+    int64_t unix_us = 0;
+  };
+  std::optional<WallClock> prft;
+  uint32_t prft_flags = 24;
+
+  // A styp with brand cmfl before every chunk but a segment's first (needs `styp`).
+  bool chunk_styp = false;
+
+  // Unset: the grid starts at the first frame. Set: at this media time (0 on an
+  // epoch timeline) — the first segment then starts somewhere inside a slot and
+  // ends at the next grid point (it is shorter), and it is numbered after its
+  // slot: first_segment + slot. On an epoch timeline with first_segment 0 the
+  // numbers are K = media time / SegmentDuration, the same for every encoder.
+  std::optional<uint64_t> grid_origin;
 };
+
+// NTP's 64-bit timestamp (seconds since 1900-01-01 in the upper 32 bits, the
+// fraction of a second in the lower 32) for a time in microseconds since 1970.
+uint64_t ntp_timestamp(int64_t unix_us);
+
+// Add a compatible brand to the styp a segment starts with ("lmsg" to mark the
+// last segment). The box grows by 4 bytes; nothing else moves — every offset in
+// a segment counts from its own moof. False if the segment does not start with
+// a styp. A brand already there is not added twice.
+bool add_segment_brand(Bytes& segment, const char (&brand)[5], std::string* error = nullptr);
 
 // What is known about a segment once it is complete.
 struct SegmentInfo {
@@ -83,6 +144,7 @@ struct SegmentInfo {
   // skip to follow (HLS and Matter's server require them consecutive); a timeline cannot
   // go wrong this way. See Segmenter::slots_skipped().
   uint64_t slot = 0;
+  bool last = false;         // finish() ended it: the recording's last segment (lmsg)
 };
 
 class SegmentSink {
@@ -113,10 +175,14 @@ class Segmenter {
   // Grid slots no segment started in so far (see SegmentInfo::slot). 0 while numbers and slots agree.
   uint64_t slots_skipped() const { return skipped_; }
 
+  // The number the first segment gets if the recording starts at `first_time`.
+  static uint64_t first_number(const SegmenterConfig& config, uint64_t first_time);
+
  private:
   bool close_chunk(uint64_t end_time, std::string* error);
   void end_segment(uint64_t end_time);
   void emit(const uint8_t* data, size_t size);
+  void write_prft(Bytes& out, uint64_t media_time) const;
 
   SegmenterConfig config_;
   SegmentSink& sink_;
@@ -132,6 +198,7 @@ class Segmenter {
   SegmentInfo segment_;
   size_t peak_ = 0;
   uint64_t skipped_ = 0;
+  uint64_t first_slot_ = 0, first_number_ = 0;  // where the recording started
 };
 
 }  // namespace wr::mp4

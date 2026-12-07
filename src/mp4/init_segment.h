@@ -14,6 +14,7 @@
 //           vmhd, dinf/dref   fixed: "video", "the media is in this file"
 //           stbl
 //             stsd/avc1/avcC  THE CODEC: picture size; SPS and PPS
+//                  /btrt      the bitrate (C1.15c, when known)
 //             stts stsc stsz stco    the classic tables, EMPTY: the frames come in fragments
 //     mvex
 //       trex                  "fragments follow", and their defaults
@@ -57,6 +58,20 @@ struct VideoTrackConfig {
   // it must equal what the SPS says, or write_init_segment() fails.
   uint16_t width = 0, height = 0;
   Bytes sps, pps;  // one NAL unit each, WITHOUT start code or length prefix
+
+  // C1.15c. 'avc3' instead of 'avc1': SPS and PPS may also come INSIDE the
+  // stream, before keyframes — so they can change during a recording. avcC
+  // still carries them for the start. (DASH-IF Ingest §6.3 prefers avc3; Apple's
+  // HLS authoring spec prefers avc1. With parameter sets that never change, avc1
+  // satisfies both, so it stays the default.) The samples must then carry SPS and
+  // PPS in front of every keyframe: see prepend_parameter_sets() in avc.h.
+  bool avc3 = false;
+
+  // C1.15c. The btrt box after avcC: the TARGET bitrates of the fragments, bits
+  // per second (DASH-IF Ingest §6.3: SHOULD) — an encoder's configured values.
+  // Written only when both are known (> 0), as GPAC does: no box of zeros.
+  uint32_t max_bitrate = 0, avg_bitrate = 0;
+  uint32_t buffer_size = 0;  // bufferSizeDB: decoder buffer in bytes; 0 = not stated
 };
 
 // Parse an SPS NAL unit as it comes from the encoder (header byte included,

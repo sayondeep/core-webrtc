@@ -13,6 +13,10 @@
 //     --first N                   number of the first segment (default 1)
 //     --post                      POST instead of PUT
 //     --fps N                     frame rate, if the SPS does not state one (see mp4_mux)
+//     --avc3                      sample entry avc3: SPS and PPS also before every keyframe (C1.15c)
+//     --epoch                     media time 0 = 1970: frame 0 is captured at the next grid point
+//                                 after now, segments are numbered K = time / SegmentDuration (C1.15c)
+//     --plain                     segments without prft, cmfl and lmsg (as before C1.15c)
 //
 //   <out_dir>/uploads.txt   one line per request, in order, tab-separated:
 //                           number, method, path, content type, body file, extra headers
@@ -101,7 +105,8 @@ int64_t unix_ms() {
 int usage() {
   std::fprintf(stderr,
                "usage: cmaf_ingest <in.h264> <out_dir> [--interface cmaf|dash|hls] [--no-mpd] [--manifests every|ends]\n"
-               "                   [--segment-ms N] [--chunk-ms N] [--track ID] [--prefix P/] [--first N] [--post] [--fps N]\n");
+               "                   [--segment-ms N] [--chunk-ms N] [--track ID] [--prefix P/] [--first N] [--post] [--fps N]\n"
+               "                   [--avc3] [--epoch] [--plain]\n");
   return 2;
 }
 
@@ -115,6 +120,7 @@ int main(int argc, char** argv) {
   config.segments.segment_ms = 2000;
   std::string track_id = "video";
   double fps = 0;
+  bool avc3 = false;
   for (int i = 3; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -143,6 +149,12 @@ int main(int argc, char** argv) {
       config.segments.first_segment = std::strtoull(value().c_str(), nullptr, 10);
     } else if (a == "--post") {
       config.method = ingest::Method::post;
+    } else if (a == "--avc3") {
+      avc3 = true;
+    } else if (a == "--epoch") {
+      config.epoch_timeline = true;
+    } else if (a == "--plain") {
+      config.producer_times = config.mark_chunks = config.mark_last = false;
     } else if (a == "--fps") {
       fps = std::atof(value().c_str());
       if (fps <= 0 || fps > 1000) return usage();
@@ -174,6 +186,7 @@ int main(int argc, char** argv) {
   std::vector<Frame> frames;
   ingest::TrackConfig track;
   track.id = track_id;
+  track.video.avc3 = avc3;
   {
     const uint8_t* begin = nullptr;
     for (const mp4::Nal& n : mp4::split_annex_b(in.data(), in.size())) {
@@ -183,7 +196,7 @@ int main(int argc, char** argv) {
       if (n.type() == 1 || n.type() == 5) {
         Frame f;
         mp4::FrameNals found;
-        mp4::annex_b_to_sample(begin, size_t(n.data + n.size - begin), f.sample, &found);
+        mp4::annex_b_to_sample(begin, size_t(n.data + n.size - begin), f.sample, &found, avc3);  // avc3: keep SPS/PPS
         f.keyframe = found.keyframe;
         frames.push_back(std::move(f));
         begin = nullptr;
@@ -205,7 +218,16 @@ int main(int argc, char** argv) {
     return 2;
   }
   const uint32_t timescale = track.video.timescale;
-  const auto time_of = [&](size_t i) { return uint64_t(double(i) * timescale / fps + 0.5); };
+  // Capture times. On an epoch timeline they are wall-clock times in ticks since 1970: frame 0 at
+  // the next segment boundary after now — as a camera whose keyframes are placed on the grid.
+  uint64_t base = 0;
+  int64_t start_ms = unix_ms();
+  if (config.epoch_timeline) {
+    const uint64_t seg = uint64_t(config.segments.segment_ms) * timescale / 1000;
+    base = (uint64_t(start_ms) * timescale / 1000 / seg + 1) * seg;
+    start_ms = int64_t(base * 1000 / timescale);
+  }
+  const auto time_of = [&](size_t i) { return base + uint64_t(double(i) * timescale / fps + 0.5); };
   track.frame_rate_milli = uint32_t(fps * 1000 + 0.5);
   {  // A camera states its configured bitrate; a file has none: measure the busiest segment.
     RateSink rate;
@@ -232,7 +254,7 @@ int main(int argc, char** argv) {
   }
   FolderSink sink(out, list);
   ingest::IngestSession session(config, sink);
-  bool ok = session.add_track(track, &error) && session.start(time_of(0), unix_ms(), &error);
+  bool ok = session.add_track(track, &error) && session.start(time_of(0), start_ms, &error);
   for (size_t i = 0; ok && i < frames.size(); i++)
     ok = session.push(0, frames[i].sample.data(), frames[i].sample.size(), time_of(i), frames[i].keyframe, unix_ms(), &error);
   ok = ok && session.finish(time_of(frames.size()), unix_ms(), &error);

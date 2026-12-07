@@ -62,6 +62,17 @@
 // The receiver keeps what it got: DASH-IF §7.1.2 asks for names that are unique
 // across sessions — for a second recording to the same publishing point, set a
 // different `prefix` (a session folder, a start time).
+//
+// What the segments carry for the receiver (C1.15c, DASH-IF §6.2 and §6.3):
+//
+//   prft before every moof      when each frame was captured (SHALL)
+//   styp cmfl before a chunk    "a chunk, not a fragment" (SHOULD)
+//   styp lmsg on the last one   "no more segments in this track" (SHOULD)
+//   btrt in the CMAF header     the track's target bitrates (SHOULD)
+//   avc3 (option)               parameter sets in the stream (SHOULD; Apple's HLS
+//                               rules prefer avc1, so avc1 stays the default)
+//   epoch timeline (option)     media time 0 = 1970: segment N covers
+//                               N × SegmentDuration for every encoder (§6.9)
 
 #pragma once
 
@@ -170,6 +181,19 @@ struct IngestConfig {
   // Called with every media segment just before it goes to the sink: a
   // protocol on top adds its own headers here.
   std::function<void(const SegmentUpload&, Upload&)> on_segment;
+
+  // C1.15c — what the segments carry (see the top of this file).
+  bool producer_times = true;  // prft before every moof, from start()'s pair of times
+  bool mark_chunks = true;     // styp cmfl before every chunk but a segment's first
+  bool mark_last = true;       // brand lmsg in the last segment's styp
+  // The decode times given to start() and push() count from 1970-01-01T00:00:00Z
+  // (ticks since the Unix epoch: capture time × timescale). The segment grid then
+  // starts at 0, segments are numbered K = start / SegmentDuration (first_segment
+  // is not used: no protocol that numbers from 1001 can use this), the first
+  // segment may be shorter (it ends at the next grid point), and a live MPD says
+  // availabilityStartTime 1970 (DASH-IF §6.2: SHOULD). Two encoders that also
+  // place their keyframes on the grid then make the same segments.
+  bool epoch_timeline = false;
 };
 
 struct TrackConfig {
@@ -178,6 +202,11 @@ struct TrackConfig {
   uint32_t bandwidth = 0;    // peak bits per second (the encoder's configured bitrate)
   uint32_t frame_rate_milli = 0;     // frames per 1000 s, for the manifests; 0 = not stated
   uint32_t keyframe_interval_ms = 0; // the encoder's; 0 = not stated. Must divide SegmentDuration.
+  // The encoder's average (target) bitrate, for btrt; 0 = the same as `bandwidth`.
+  // (btrt's maximum is `bandwidth`; a value set in `video` itself wins.)
+  uint32_t average_bitrate = 0;
+  // video.avc3: the samples should carry SPS and PPS before every keyframe; a
+  // keyframe that comes without them gets the track's SPS and PPS put in front.
 };
 
 // One recording to one publishing point. Use: add_track() for every track,
@@ -206,8 +235,10 @@ class IngestSession {
   // first that the real names of all tracks never collide.
   // `first_decode_time`: the decode time of the first frame, in the tracks'
   // timescale — a DASH manifest states it (presentationTimeOffset).
-  // `utc_ms`: the wall-clock time now (ms since 1970, UTC) — a live DASH
-  // manifest is anchored to it.
+  // `utc_ms`: the wall-clock time that frame was captured (ms since 1970, UTC) —
+  // a live DASH manifest is anchored to it, and every prft counts from this
+  // pair. On a device it needs a synchronised clock (SNTP). On an epoch timeline
+  // both say the same; the session refuses them more than an hour apart.
   // All tracks must share one timescale (one video track, or several; audio
   // with its own clock comes with C1.28). DASH and the Interface-1 MPD describe
   // one track for now (one Representation per MpdWriter).
@@ -243,6 +274,7 @@ class IngestSession {
   bool send_multivariant();
   bool send_mpd(bool live_nominal, bool final);
   bool check_names(std::string* error) const;
+  bool epoch_check(uint64_t first_decode_time, int64_t utc_ms, uint32_t timescale, std::string* error) const;
   void problem(const std::string& text);
 
   IngestConfig config_;
@@ -256,6 +288,7 @@ class IngestSession {
   uint64_t uploads_ = 0;
   int64_t now_utc_ms_ = 0;
   std::string error_;  // why the session failed (inside a segmenter callback)
+  Bytes keyframe_;     // avc3: a keyframe with the parameter sets put in front
   std::vector<std::string> problems_;
 };
 

@@ -1,6 +1,9 @@
-// segmenter.cpp — Step C1.10: segments and chunks. See segmenter.h.
+// segmenter.cpp — Steps C1.10 (segments and chunks) and C1.15c (prft, cmfl, a grid from an origin). See segmenter.h.
 
 #include "mp4/segmenter.h"
+
+#include <algorithm>
+#include <initializer_list>
 
 #include "mp4/box_writer.h"
 
@@ -13,7 +16,50 @@ bool fail(std::string* error, const std::string& text) {
   return false;
 }
 
+// The 70 years from 1900 (NTP's epoch) to 1970 (Unix's), 17 of them leap years.
+constexpr uint64_t kNtpUnixOffset = 2208988800;
+
+// A styp box: brands, in the order given (the first one is the major brand).
+void write_styp(Bytes& out, std::initializer_list<const char*> brands) {
+  BoxWriter w(out);
+  auto styp = w.box("styp");
+  bool major = true;
+  for (const char* b : brands) {
+    w.bytes(reinterpret_cast<const uint8_t*>(b), 4);
+    if (major) w.u32(0);  // minor_version, after the major brand
+    major = false;
+  }
+}
+
 }  // namespace
+
+uint64_t ntp_timestamp(int64_t unix_us) {
+  if (unix_us < 0) unix_us = 0;
+  const uint64_t seconds = uint64_t(unix_us / 1000000) + kNtpUnixOffset;
+  const uint64_t fraction = (uint64_t(unix_us % 1000000) << 32) / 1000000;  // of 2^32
+  return seconds << 32 | fraction;
+}
+
+bool add_segment_brand(Bytes& segment, const char (&brand)[5], std::string* error) {
+  // styp: size (4), 'styp', major brand (4), minor version (4), compatible brands (4 each).
+  if (segment.size() < 16 || segment[4] != 's' || segment[5] != 't' || segment[6] != 'y' || segment[7] != 'p')
+    return fail(error, "the segment does not start with a styp box");
+  const uint32_t size = uint32_t(segment[0]) << 24 | uint32_t(segment[1]) << 16 | uint32_t(segment[2]) << 8 | segment[3];
+  if (size < 16 || size % 4 != 0 || size > segment.size()) return fail(error, "the segment's styp box is broken");
+  for (uint32_t pos = 16; pos < size; pos += 4)
+    if (std::equal(brand, brand + 4, segment.begin() + pos)) return true;
+  segment.insert(segment.begin() + size, brand, brand + 4);
+  const uint32_t grown = size + 4;
+  for (int i = 0; i < 4; i++) segment[size_t(i)] = uint8_t(grown >> (24 - 8 * i));
+  return true;
+}
+
+uint64_t Segmenter::first_number(const SegmenterConfig& c, uint64_t first_time) {
+  if (!c.grid_origin || first_time < *c.grid_origin) return c.first_segment;
+  const uint64_t ticks = uint64_t(c.segment_ms) * c.timescale / 1000;
+  if (ticks == 0) return c.first_segment;
+  return c.first_segment + (first_time - *c.grid_origin + ticks / 20) / ticks;
+}
 
 bool Segmenter::validate(const SegmenterConfig& c, std::string* error) {
   if (c.track_id == 0 || c.timescale == 0) return fail(error, "track id and timescale must not be 0");
@@ -23,6 +69,8 @@ bool Segmenter::validate(const SegmenterConfig& c, std::string* error) {
   // would divide by zero below.
   if (uint64_t(c.segment_ms) * c.timescale / 1000 == 0 || (c.chunk_ms && uint64_t(c.chunk_ms) * c.timescale / 1000 == 0))
     return fail(error, "the timescale is too coarse for these durations: a segment or chunk would be 0 ticks");
+  if (c.prft && c.prft->unix_us < 0) return fail(error, "prft: a wall-clock time before 1970");
+  if (c.chunk_styp && !c.styp) return fail(error, "a chunk's styp needs segments that start with styp");
   return true;
 }
 
@@ -39,8 +87,28 @@ void Segmenter::emit(const uint8_t* data, size_t size) {
   segment_.bytes += size;
 }
 
+// The wall-clock time of media time `t`, counted from the one pair of times in
+// the config, then as prft: 32 bytes.
+void Segmenter::write_prft(Bytes& out, uint64_t t) const {
+  const SegmenterConfig::WallClock& a = *config_.prft;
+  const uint64_t ts = config_.timescale;
+  const bool before = t < a.media_time;
+  const uint64_t d = before ? a.media_time - t : t - a.media_time;
+  // Whole seconds and the rest apart: an epoch timeline at 90 kHz is ~1.6e14 ticks,
+  // which times 10^6 no longer fits 64 bits.
+  const int64_t us = int64_t(d / ts * 1000000 + d % ts * 1000000 / ts);
+  BoxWriter w(out);
+  auto prft = w.full_box("prft", 1, config_.prft_flags);
+  w.u32(config_.track_id);                                    // reference_track_ID
+  w.u64(ntp_timestamp(before ? a.unix_us - us : a.unix_us + us));  // ntp_timestamp
+  w.u64(t);                                                   // media_time (version 1: 64 bits)
+}
+
 bool Segmenter::close_chunk(uint64_t end_time, std::string* error) {
   header_.clear();
+  // In front of the moof: a later chunk's styp (cmfl), then the prft about this moof.
+  if (config_.chunk_styp && segment_.chunks > 0) write_styp(header_, {"cmfl", "cmfl"});
+  if (config_.prft) write_prft(header_, chunk_.first_time());
   uint32_t frames = uint32_t(chunk_.frames());
   if (!chunk_.finish_header(sequence_ + 1, end_time, header_, error)) return false;
   sequence_++;
@@ -86,18 +154,28 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
   }
 
   if (new_segment) {
-    if (!started_) grid_start_ = time;
-    // The next grid point after this segment's start. A start that is already within the
-    // allowance of a grid point (a keyframe that came a little early) counts as on it.
-    boundary_ = grid_start_ + segment_ticks_ * ((time - grid_start_ + tolerance_) / segment_ticks_ + 1);
-    started_ = true;
-    segment_ = SegmentInfo();
-    segment_.number = number;
+    if (!started_) {
+      grid_start_ = config_.grid_origin ? *config_.grid_origin : time;
+      if (time < grid_start_) return fail(error, "the first frame comes before the grid's origin");
+    }
     // The slot this segment starts in: the nearest grid point at or before its start, allowing
     // for a keyframe that came a little early. Every slot passed without a segment starting in it
     // puts the numbers one further behind the slots.
-    segment_.slot = (time - grid_start_ + tolerance_) / segment_ticks_;
-    skipped_ = segment_.slot - (number - config_.first_segment);
+    const uint64_t slot = (time - grid_start_ + tolerance_) / segment_ticks_;
+    if (!started_) {
+      // A grid of its own starts with slot 0; a given origin numbers the first segment by its slot.
+      number = first_number(config_, time);
+      first_slot_ = slot;
+      first_number_ = number;
+    }
+    // The next grid point after this segment's start (a start within the allowance of a
+    // grid point counts as on it).
+    boundary_ = grid_start_ + segment_ticks_ * (slot + 1);
+    started_ = true;
+    segment_ = SegmentInfo();
+    segment_.number = number;
+    segment_.slot = slot;
+    skipped_ = (slot - first_slot_) - (number - first_number_);
     segment_.start = time;
     next_chunk_at_ = time + chunk_ticks_;
     sink_.on_segment_start(number, time);
@@ -105,14 +183,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
       // styp: "segment type" — ftyp's counterpart at the start of a media segment.
       // msdh = a DASH media segment; cmfs = a CMAF segment.
       header_.clear();
-      BoxWriter w(header_);
-      {
-        auto styp = w.box("styp");
-        w.type("msdh");
-        w.u32(0);
-        w.type("msdh");
-        w.type("cmfs");
-      }
+      write_styp(header_, {"msdh", "msdh", "cmfs"});
       emit(header_.data(), header_.size());
     }
   }
@@ -126,6 +197,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
 bool Segmenter::finish(uint64_t end_time, std::string* error) {
   if (!started_) return fail(error, "nothing was recorded");
   if (!close_chunk(end_time, error)) return false;
+  segment_.last = true;
   end_segment(end_time);
   started_ = false;
   return true;

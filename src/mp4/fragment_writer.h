@@ -33,7 +33,8 @@
 // into several smaller moof + mdat ("chunks") to bound that is C1.10.
 //
 // No B-frames: decode order = display order (the P4's encoder is Baseline),
-// so the trun has no composition-offset column.
+// so the trun has no composition-offset column. It is version 1 all the same
+// (C1.15c): CMAF 3rd edition §9.2.1 asks video for trun v1 or an edit list.
 
 #pragma once
 

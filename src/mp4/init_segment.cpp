@@ -75,6 +75,7 @@ bool write_avc_config(const Bytes& sps, const Bytes& pps, Bytes& out, std::strin
 bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* error) {
   if (c.track_id == 0) return fail(error, "track id 0 is not allowed");
   if (c.timescale == 0) return fail(error, "timescale 0");
+  if (c.max_bitrate && c.avg_bitrate > c.max_bitrate) return fail(error, "btrt: an average bitrate above the maximum");
   Bytes avcc;
   if (!write_avc_config(c.sps, c.pps, avcc, error)) return false;
   // The picture size: from the SPS (after cropping). A size given by the
@@ -175,8 +176,9 @@ bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* erro
               auto stsd = w.full_box("stsd", 0, 0);
               w.u32(1);  // entry_count: one sample description
               {
-                // avc1 = a visual sample entry: 78 fixed bytes, then child boxes
-                auto avc1 = w.box("avc1");
+                // avc1 = a visual sample entry: 78 fixed bytes, then child boxes.
+                // avc3: the same, with parameter sets allowed in the stream too.
+                auto entry = c.avc3 ? w.box("avc3") : w.box("avc1");
                 w.zeros(6);          // reserved
                 w.u16(1);            // data_reference_index: the dref entry above
                 w.zeros(16);         // pre_defined, reserved
@@ -192,6 +194,13 @@ bool write_init_segment(const VideoTrackConfig& c, Bytes& out, std::string* erro
                 {
                   auto box = w.box("avcC");
                   w.bytes(avcc);
+                }
+                if (c.max_bitrate && c.avg_bitrate) {
+                  // btrt (C1.15c): a plain box of three numbers.
+                  auto btrt = w.box("btrt");
+                  w.u32(c.buffer_size);  // bufferSizeDB
+                  w.u32(c.max_bitrate);  // maxBitrate
+                  w.u32(c.avg_bitrate);  // avgBitrate
                 }
               }
             }

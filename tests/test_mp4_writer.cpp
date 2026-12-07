@@ -511,3 +511,72 @@ TEST(mp4_chromes_recording_rewritten_by_us_is_a_cmaf_track) {
   CHECK(report->find("continuous")->detail == "all 5");
   CHECK(ours.size() < file.size());  // and it is smaller
 }
+
+// ---------------------------------------------------------------------------
+// Step C1.15c — btrt and avc3 in the CMAF header; parameter sets in the samples.
+// ---------------------------------------------------------------------------
+
+TEST(mp4_init_segment_states_the_bitrate_in_btrt) {
+  VideoTrackConfig c = test_config();
+  c.max_bitrate = 2500000;
+  c.avg_bitrate = 2000000;
+  Bytes init;
+  std::string error;
+  CHECK(write_init_segment(c, init, &error));
+  // btrt follows avcC in the sample entry: buffer size (0: not stated), maximum, average.
+  std::string btrt, order;
+  CHECK(walk(init.data(), init.size(), [&](const Box& b) {
+    if (b.depth == 7) order += fourcc_text(b.type) + " ";  // the children of avc1
+    if (b.type == fourcc("btrt")) btrt = to_hex(init.data() + b.offset, size_t(b.size));
+  }));
+  CHECK_EQ(order, "avcC btrt ");
+  CHECK_EQ(btrt, "00000014" "62747274" "00000000" "002625a0" "001e8480");
+  auto report = check_cmaf(init.data(), init.size(), &error);
+  CHECK(report && report->failures() == 0);
+
+  // Unknown bitrates: no box of zeros (GPAC and ffmpeg leave it out too).
+  Bytes none;
+  CHECK(write_init_segment(test_config(), none));
+  CHECK_EQ(none.size(), init.size() - 20);
+  c.avg_bitrate = 3000000;  // above the maximum
+  CHECK(!write_init_segment(c, init, &error));
+  CHECK(error.find("above the maximum") != std::string::npos);
+}
+
+TEST(mp4_avc3_entry_lets_parameter_sets_travel_in_the_stream) {
+  VideoTrackConfig c = test_config();
+  c.avc3 = true;
+  Bytes init;
+  std::string error;
+  CHECK(write_init_segment(c, init, &error));
+  auto tracks = read_tracks(init.data(), init.size(), &error);
+  CHECK(tracks && tracks->size() == 1);
+  if (!tracks || tracks->empty()) return;
+  const Track& t = (*tracks)[0];
+  CHECK_EQ(t.codec, fourcc("avc3"));
+  CHECK(t.avc && t.avc->sps[0] == test_sps());  // avcC stays: a player starts from it
+  CHECK_EQ(codec_string(*t.avc, true), "avc3.42C01E");
+  CHECK_EQ(codec_string(*t.avc), "avc1.42C01E");
+  auto report = check_cmaf(init.data(), init.size(), &error);
+  CHECK(report && report->failures() == 0);
+
+  // The encoder's keyframe keeps its own SPS and PPS when asked to.
+  Bytes frame = from_hex("00000001"), rest = from_hex("00000001 68ce3c80  00000001 65b80004");
+  const Bytes sps = test_sps();
+  frame.insert(frame.end(), sps.begin(), sps.end());
+  frame.insert(frame.end(), rest.begin(), rest.end());
+  Bytes kept;
+  CHECK(annex_b_to_sample(frame.data(), frame.size(), kept, nullptr, true));
+  CHECK_EQ(kept.size(), 4 + sps.size() + 8 + 8);
+  CHECK_EQ(kept[4] & 0x1f, 7);  // the SPS first, behind its length
+
+  // A keyframe that came without them gets the track's put in front; one with them stays as it is.
+  Bytes idr = from_hex("00000004 65b80004"), out;
+  CHECK(prepend_parameter_sets(test_sps(), test_pps(), idr.data(), idr.size(), out));
+  CHECK_EQ(out.size(), 4 + sps.size() + 4 + 4 + idr.size());
+  CHECK_EQ(to_hex(out.data(), 4), "000000" + to_hex(std::vector<uint8_t>{uint8_t(sps.size())}.data(), 1));
+  CHECK_EQ(to_hex(out.data() + out.size() - 16, 16), "0000000468ce3c800000000465b80004");
+  CHECK(prepend_parameter_sets(test_sps(), test_pps(), kept.data(), kept.size(), out));
+  CHECK(out == kept);
+  CHECK(!prepend_parameter_sets(test_sps(), test_pps(), idr.data(), idr.size() - 1, out));  // lengths do not fit
+}

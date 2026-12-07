@@ -60,12 +60,12 @@ std::optional<AvcConfig> read_avc_config(const uint8_t* data, size_t size, std::
   return c;
 }
 
-std::string codec_string(const AvcConfig& c) {
+std::string codec_string(const AvcConfig& c, bool avc3) {
   uint8_t three[3] = {c.profile, c.compatibility, c.level};
   std::string hex = to_hex(three, 3);
   for (char& ch : hex)
     if (ch >= 'a' && ch <= 'f') ch = char(ch - 'a' + 'A');  // written upper case by convention
-  return "avc1." + hex;
+  return (avc3 ? "avc3." : "avc1.") + hex;
 }
 
 bool append_annex_b(const AvcConfig& c, const uint8_t* sample, size_t size, bool parameter_sets, Bytes& out,
@@ -105,7 +105,7 @@ std::vector<Nal> split_annex_b(const uint8_t* data, size_t size) {
   return out;
 }
 
-bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found) {
+bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNals* found, bool keep_parameter_sets) {
   std::vector<Nal> nals = split_annex_b(data, size);
   if (nals.empty()) return false;
   for (const Nal& n : nals) {
@@ -116,13 +116,34 @@ bool annex_b_to_sample(const uint8_t* data, size_t size, Bytes& sample, FrameNal
       if (type == 7) found->sps.assign(n.data, n.data + n.size);
       if (type == 8) found->pps.assign(n.data, n.data + n.size);
     }
-    if (type == 7 || type == 8) continue;  // parameter sets: avcC only
+    if ((type == 7 || type == 8) && !keep_parameter_sets) continue;  // parameter sets: avcC only (avc1)
     sample.push_back(uint8_t(n.size >> 24));
     sample.push_back(uint8_t(n.size >> 16));
     sample.push_back(uint8_t(n.size >> 8));
     sample.push_back(uint8_t(n.size));
     sample.insert(sample.end(), n.data, n.data + n.size);
   }
+  return true;
+}
+
+bool prepend_parameter_sets(const Bytes& sps, const Bytes& pps, const uint8_t* sample, size_t size, Bytes& out) {
+  out.clear();
+  bool has_sps = false;
+  for (size_t pos = 0; pos < size;) {  // walk the length-prefixed units, looking for an SPS
+    if (size - pos < 4) return false;
+    const uint32_t len = uint32_t(sample[pos]) << 24 | uint32_t(sample[pos + 1]) << 16 | uint32_t(sample[pos + 2]) << 8 | sample[pos + 3];
+    pos += 4;
+    if (len == 0 || len > size - pos) return false;
+    if ((sample[pos] & 0x1f) == 7) has_sps = true;
+    pos += len;
+  }
+  if (!has_sps) {
+    for (const Bytes* ps : {&sps, &pps}) {
+      for (int shift = 24; shift >= 0; shift -= 8) out.push_back(uint8_t(ps->size() >> shift));
+      out.insert(out.end(), ps->begin(), ps->end());
+    }
+  }
+  out.insert(out.end(), sample, sample + size);
   return true;
 }
 

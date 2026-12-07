@@ -83,24 +83,29 @@ bool MpdWriter::add_segment(uint64_t start, uint64_t duration) {
 bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, std::string& out, std::string* error) const {
   const MpdConfig& c = config_;
   const bool dynamic = type == MpdType::dynamic_presentation;
+  const bool nominal = timing == SegmentTiming::nominal_duration;
+  // On an epoch timeline a live MPD anchors media time 0 at 1970 (C1.15c).
+  const bool epoch = dynamic && c.epoch_timeline;
+  const uint64_t pto = epoch ? 0 : c.presentation_time_offset;
+  const uint64_t start_number = epoch && nominal ? 0 : c.start_number;
   if (c.codecs.empty() || c.bandwidth == 0) return fail(error, "the Representation needs codecs and bandwidth");
   if (c.initialization.empty() || c.media.empty()) return fail(error, "initialization and media URL patterns are needed");
   if (c.timescale == 0) return fail(error, "timescale 0");
-  if (dynamic && c.availability_start_ms <= 0) return fail(error, "a dynamic MPD needs availabilityStartTime: the wall-clock time of its start");
+  if (dynamic && !epoch && c.availability_start_ms <= 0) return fail(error, "a dynamic MPD needs availabilityStartTime: the wall-clock time of its start");
   if (dynamic && c.minimum_update_period_ms == 0)
     return fail(error, "a dynamic MPD needs minimumUpdatePeriod: one that is never refetched and states no end never ends");
   if (dynamic && publish_ms <= 0) return fail(error, "a dynamic MPD needs publishTime");
-  if (timing == SegmentTiming::nominal_duration && c.nominal_duration == 0) return fail(error, "a nominal segment duration of 0");
+  if (nominal && c.nominal_duration == 0) return fail(error, "a nominal segment duration of 0");
   if (!dynamic && segments_.empty()) return fail(error, "a static MPD needs at least one segment: its duration comes from them");
   if (timing == SegmentTiming::timeline && segments_.empty()) return fail(error, "a timeline needs at least one segment");
-  if (!segments_.empty() && segments_.front().start < c.presentation_time_offset)
+  if (!segments_.empty() && segments_.front().start < pto)
     return fail(error, "the first segment starts before presentationTimeOffset");
-  if (timing == SegmentTiming::nominal_duration) {
-    // A player puts segment k at PTO + k × duration. DASH lets a segment start at most half a
-    // duration from there; beyond that it fetches the wrong piece.
+  if (nominal) {
+    // A player puts segment number N at PTO + (N − startNumber) × duration. DASH lets a segment
+    // start at most half a duration from there; beyond that it fetches the wrong piece.
     for (size_t k = 0; k < segments_.size(); k++) {
-      uint64_t nominal = c.presentation_time_offset + k * c.nominal_duration, start = segments_[k].start;
-      uint64_t off = start > nominal ? start - nominal : nominal - start;
+      const uint64_t place = pto + (c.start_number + k - start_number) * c.nominal_duration, start = segments_[k].start;
+      const uint64_t off = start > place ? start - place : place - start;
       if (2 * off > c.nominal_duration)
         return fail(error, "segment " + std::to_string(c.start_number + k) + " starts " + std::to_string(off) +
                                " ticks from its nominal place: more than half a duration — use a timeline");
@@ -112,7 +117,7 @@ bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, st
   s += attribute("profiles", c.profiles);
   s += attribute("type", dynamic ? "dynamic" : "static");
   if (dynamic) {
-    s += attribute("availabilityStartTime", format_date_time(c.availability_start_ms));
+    s += attribute("availabilityStartTime", format_date_time(epoch ? 0 : c.availability_start_ms));
     if (c.minimum_update_period_ms) s += attribute("minimumUpdatePeriod", milliseconds_as_duration(c.minimum_update_period_ms));
     if (c.suggested_presentation_delay_ms)
       s += attribute("suggestedPresentationDelay", milliseconds_as_duration(c.suggested_presentation_delay_ms));
@@ -150,9 +155,9 @@ bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, st
   s += ">\n";
 
   s += "    <SegmentTemplate" + attribute("timescale", c.timescale) + attribute("initialization", c.initialization) +
-       attribute("media", c.media) + attribute("startNumber", c.start_number);
-  if (c.presentation_time_offset) s += attribute("presentationTimeOffset", c.presentation_time_offset);
-  if (timing == SegmentTiming::nominal_duration) {
+       attribute("media", c.media) + attribute("startNumber", start_number);
+  if (pto) s += attribute("presentationTimeOffset", pto);
+  if (nominal) {
     s += attribute("duration", c.nominal_duration) + "/>\n";
   } else {
     // One <S> per run of segments that follow each other without a gap and last the same:

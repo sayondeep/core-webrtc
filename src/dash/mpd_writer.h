@@ -98,6 +98,17 @@ struct MpdConfig {
   uint32_t suggested_presentation_delay_ms = 0; // 0 = absent: the player chooses its delay
   std::string utc_timing_scheme = "urn:mpeg:dash:utc:http-iso:2014";  // or http-head, http-xsdate, direct
   std::string utc_timing_value;       // the time source (a URL, relative to the MPD allowed); empty = no UTCTiming
+
+  // C1.15c. The media times count from 1970-01-01T00:00:00Z (an epoch timeline,
+  // DASH-IF Ingest §6.2: availabilityStartTime "SHOULD be set to 1970-01-01T00:00:00Z
+  // (Unix epoch) and the period @start to PT0S"), and the segments are numbered
+  // after their slot: segment N starts at N × nominal_duration. A DYNAMIC MPD then
+  // says availabilityStartTime 1970, presentationTimeOffset 0, and — with one
+  // nominal duration — startNumber 0, so a player computes N from the clock alone;
+  // a timeline lists the segments from start_number (the first one's N) as usual.
+  // availability_start_ms is not used. A STATIC MPD is unchanged: its Period
+  // starts at presentation_time_offset (the first segment), not 56 years earlier.
+  bool epoch_timeline = false;
 };
 
 class MpdWriter {

@@ -267,15 +267,21 @@ bool IngestSession::add_track(const TrackConfig& t, std::string* error) {
                            " ms is not a multiple of the keyframe interval " + std::to_string(t.keyframe_interval_ms) + " ms");
   auto track = std::make_unique<Track>();
   track->config = t;
+  // btrt (C1.15c): the bitrates the manifests state, unless the caller set its own.
+  mp4::VideoTrackConfig video = t.video;
+  if (!video.max_bitrate && !video.avg_bitrate && t.bandwidth) {
+    video.max_bitrate = t.bandwidth;
+    video.avg_bitrate = t.average_bitrate ? t.average_bitrate : t.bandwidth;
+  }
   std::string why;
-  if (!mp4::write_init_segment(t.video, track->init, &why)) return fail(error, "track \"" + t.id + "\": " + why);
+  if (!mp4::write_init_segment(video, track->init, &why)) return fail(error, "track \"" + t.id + "\": " + why);
   // The codec string and the picture size, for the manifests.
   Bytes avcc;
   mp4::write_avc_config(t.video.sps, t.video.pps, avcc);
   auto avc = mp4::read_avc_config(avcc.data(), avcc.size());
   auto sps = mp4::read_sps(t.video.sps);
   if (!avc || !sps) return fail(error, "track \"" + t.id + "\": unreadable parameter sets");
-  track->codecs = mp4::codec_string(*avc);
+  track->codecs = mp4::codec_string(*avc, t.video.avc3);
   track->width = uint16_t(sps->width());
   track->height = uint16_t(sps->height());
   const Naming& n = config_.naming;
@@ -378,6 +384,18 @@ bool IngestSession::send_mpd(bool live_nominal, bool final) {
   return send(config_.naming.prefix + config_.naming.mpd, Bytes(text.begin(), text.end()));
 }
 
+// On an epoch timeline a decode time IS a wall-clock time: one that is far from
+// the clock is a timeline that is not one (decode times from a camera's own
+// clock, counted from its boot).
+bool IngestSession::epoch_check(uint64_t first_decode_time, int64_t utc_ms, uint32_t timescale, std::string* error) const {
+  const int64_t media_s = int64_t(first_decode_time / timescale), clock_s = utc_ms / 1000;
+  if (media_s - clock_s > 3600 || clock_s - media_s > 3600)
+    return *error = "epoch timeline: the first decode time is " + std::to_string(media_s) + " s since 1970, the clock says " +
+                    std::to_string(clock_s) + " s — decode times must count from 1970",
+           false;
+  return true;
+}
+
 bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::string* error) {
   if (failed_) return fail(error, "the session failed earlier: " + error_);
   if (started_) return fail(error, "start() twice");
@@ -395,8 +413,23 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
   const uint32_t timescale = tracks_[0]->config.video.timescale;
   mp4::SegmenterConfig sc = config_.segments;
   sc.timescale = timescale;  // the segment settings, checked against the tracks' real clock
+  // C1.15c: what DASH-IF asks the segments to carry.
+  const bool epoch = config_.epoch_timeline;
+  std::string why;
+  if (epoch && !epoch_check(first_decode_time, utc_ms, timescale, &why)) return fail(error, why);
+  if (epoch) {
+    sc.grid_origin = 0;     // K × SegmentDuration since 1970
+    sc.first_segment = 0;   // segment K is numbered K
+  }
+  if (config_.producer_times) {
+    // One pair of times for the whole recording: media time 0 IS 1970 on an epoch timeline.
+    sc.prft = epoch ? mp4::SegmenterConfig::WallClock{0, 0} : mp4::SegmenterConfig::WallClock{first_decode_time, utc_ms * 1000};
+  }
+  sc.chunk_styp = config_.mark_chunks && sc.styp;
   if (!mp4::Segmenter::validate(sc, error)) return false;
   if (!check_names(error)) return false;
+  // The number of the first segment, for the manifests (on an epoch timeline: its slot).
+  const uint64_t first_number = mp4::Segmenter::first_number(sc, first_decode_time);
   started_ = true;
   now_utc_ms_ = utc_ms;
   const Naming& n = config_.naming;
@@ -407,7 +440,7 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
       pc.init_uri = relative_path(t->playlist_path, t->init_path);
       pc.timescale = timescale;
       pc.target_duration = uint32_t(ceil_div(config_.segments.segment_ms, 1000));
-      pc.media_sequence = config_.segments.first_segment;
+      pc.media_sequence = first_number;
       pc.type = config_.playlist_type;
       pc.final_type = config_.final_playlist_type;
       t->playlist.emplace(pc);
@@ -430,8 +463,9 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
     mc.initialization = relative_path(mpd_path, n.prefix + n.init);
     mc.media = relative_path(mpd_path, n.prefix + n.media);
     mc.timescale = timescale;
-    mc.start_number = config_.segments.first_segment;
-    mc.presentation_time_offset = first_decode_time;
+    mc.start_number = first_number;
+    mc.presentation_time_offset = first_decode_time;  // a static MPD starts at the first segment
+    mc.epoch_timeline = epoch;                         // a live one at 1970, if the times count from there
     mc.nominal_duration = uint64_t(config_.segments.segment_ms) * timescale / 1000;
     // Segment k counts as available at availabilityStartTime + k × duration. Segments end
     // at keyframes, a little after their grid point, so the anchor is one segment after
@@ -467,7 +501,15 @@ bool IngestSession::push(size_t track, const uint8_t* sample, size_t size, uint6
   if (track >= tracks_.size()) return fail(error, "no track " + std::to_string(track));
   now_utc_ms_ = utc_ms;
   std::string why;
-  if (!tracks_[track]->segmenter->push(sample, size, decode_time, keyframe, &why)) {
+  Track& t = *tracks_[track];
+  if (t.config.video.avc3 && keyframe) {
+    // avc3: a keyframe carries SPS and PPS — the encoder's own, or else the track's.
+    if (!mp4::prepend_parameter_sets(t.config.video.sps, t.config.video.pps, sample, size, keyframe_))
+      return fail(error, "track \"" + t.config.id + "\": a keyframe whose NAL lengths do not fill it");
+    sample = keyframe_.data();
+    size = keyframe_.size();
+  }
+  if (!t.segmenter->push(sample, size, decode_time, keyframe, &why)) {
     failed_ = true;
     error_ = "track \"" + tracks_[track]->config.id + "\": " + why;
   }
@@ -484,14 +526,26 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
   u.path = n.prefix + expand(n.media, t.config.id, info.number);
   u.content_type = content_type_for(u.path);
   u.body = std::move(bytes);
-  if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, timescale, info}, u);
+  // The last segment of the track: "no more segments" (DASH-IF §6.2: lmsg). Its styp left
+  // the segmenter before anyone knew; the whole segment is still here, so the brand goes in now.
+  mp4::SegmentInfo sent = info;
+  if (info.last && config_.mark_last && config_.segments.styp) {
+    std::string why;
+    if (!mp4::add_segment_brand(u.body, "lmsg", &why)) {
+      failed_ = true;
+      error_ = "track \"" + t.config.id + "\": " + why;
+      return;
+    }
+    sent.bytes = u.body.size();
+  }
+  if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, timescale, sent}, u);
   std::string path = u.path;
   if (!send(std::move(u))) return;
 
   const bool every = config_.manifest_updates == ManifestUpdates::every_segment;
   if (mpd_) {
     mpd_->add_segment(info.start, info.duration);
-    if (nominal_mpd_out_ && !drift_reported_ && info.slot != info.number - config_.segments.first_segment) {
+    if (nominal_mpd_out_ && !drift_reported_ && t.segmenter->slots_skipped() != 0) {
       drift_reported_ = true;
       problem("segment " + std::to_string(info.number) + " starts in grid slot " + std::to_string(info.slot) +
               ": the live MPD already sent (one nominal segment duration) no longer matches the segments — "

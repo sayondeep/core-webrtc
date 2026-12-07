@@ -1,6 +1,7 @@
 // Step C1.10 — segments and chunks (src/mp4/segmenter.h). The frames here are
 // made up and the clock is ours, so every boundary can be stated exactly.
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -432,4 +433,141 @@ TEST(segmenter_reports_when_numbers_fall_behind_the_grid) {
   std::string error;
   CHECK(!Segmenter::validate(coarse, &error));
   CHECK(error.find("too coarse") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Step C1.15c — what DASH-IF Live Media Ingest asks the segments to carry.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The top-level boxes of a segment, in order: "styp prft moof mdat ".
+std::string top_boxes(const Bytes& bytes) {
+  std::string out;
+  walk(bytes.data(), bytes.size(), [&](const Box& b) {
+    if (b.depth == 0) out += fourcc_text(b.type) + " ";
+  });
+  return out;
+}
+
+// Hex written in groups for reading, without the spaces.
+std::string unspaced(std::string hex) {
+  hex.erase(std::remove(hex.begin(), hex.end(), ' '), hex.end());
+  return hex;
+}
+
+// The bytes of the n-th top-level box of a type (0 = the first), as hex.
+std::string box_hex(const Bytes& bytes, const char (&type)[5], size_t n = 0) {
+  std::string out;
+  size_t seen = 0;
+  walk(bytes.data(), bytes.size(), [&](const Box& b) {
+    if (b.depth == 0 && b.type == fourcc(type) && seen++ == n) out = to_hex(bytes.data() + b.offset, size_t(b.size));
+  });
+  return out;
+}
+
+}  // namespace
+
+TEST(segmenter_ntp_time_counts_from_1900) {
+  // 32 bits of seconds since 1900-01-01, 32 bits of fraction. 1970 is 2208988800 s later.
+  CHECK_EQ(ntp_timestamp(0), uint64_t(0x83aa7e80) << 32);
+  CHECK_EQ(ntp_timestamp(1500000), uint64_t(0x83aa7e81) << 32 | 0x80000000);  // 1.5 s: half of 2^32
+  CHECK_EQ(ntp_timestamp(1765000000000000), uint64_t(0xecde41c0) << 32);    // December 2025
+  CHECK_EQ(ntp_timestamp(1765000000033000) & 0xffffffff, uint64_t(0x0872b020)); // + 33 ms
+}
+
+TEST(segmenter_writes_prft_before_every_moof_and_marks_later_chunks) {
+  // 2 s segments of two 1 s chunks, 30 fps, a keyframe every 2 s, 4 s recorded. The pair of
+  // times: media time 0 was captured at 1970 + 0 — an epoch timeline, so wall-clock = media time.
+  Collector sink;
+  SegmenterConfig c;
+  c.segment_ms = 2000;
+  c.chunk_ms = 1000;
+  c.prft = SegmenterConfig::WallClock{0, 0};
+  c.chunk_styp = true;
+  Segmenter s(c, sink);
+  Camera camera;
+  camera.gop = 60;
+  std::string error;
+  CHECK(camera.run(s, 120, &error) && s.finish(camera.time, &error));
+  CHECK_EQ(error, "");
+  CHECK_EQ(sink.segments.size(), size_t(2));
+  if (sink.segments.size() != 2) return;
+  const Bytes& second = sink.segments[1].bytes;
+
+  // Every moof has its prft in front; the second chunk is marked as one.
+  CHECK_EQ(top_boxes(second), "styp prft moof mdat styp prft moof mdat ");
+  CHECK_EQ(box_hex(second, "styp", 0), unspaced("00000018 73747970 6d736468 00000000 6d736468 636d6673"));
+  CHECK_EQ(box_hex(second, "styp", 1), unspaced("00000014 73747970 636d666c 00000000 636d666c"));
+  // prft: 32 bytes, version 1, flags 24 (captured); track 1; 1970 + 3 s; media time 270000 (3 s).
+  CHECK_EQ(box_hex(second, "prft", 1), unspaced("00000020 70726674 01000018 00000001 83aa7e83 00000000 00000000 00041eb0"));
+  CHECK(sink.segments[1].info.last);   // finish() ended it
+  CHECK(!sink.segments[0].info.last);
+  CHECK_EQ(sink.segments[1].info.bytes, second.size());
+
+  // Still one valid CMAF track.
+  CHECK_EQ(cmaf_failures(sink), "");
+}
+
+TEST(segmenter_grid_from_an_origin_numbers_segments_by_their_slot) {
+  // An epoch timeline in miniature: the grid starts at media time 0, the recording at 5 s.
+  // 2 s segments, keyframes every second. The first segment starts inside slot 2 (4–6 s), so it
+  // is numbered 2 and ends at the next grid point, 6 s: it lasts 1 s. Then 6–8 s is 3, 8–10 s is 4.
+  Collector sink;
+  SegmenterConfig c;
+  c.segment_ms = 2000;
+  c.grid_origin = 0;
+  c.first_segment = 0;  // segment K covers K × 2 s
+  CHECK_EQ(Segmenter::first_number(c, 450000), uint64_t(2));
+  Segmenter s(c, sink);
+  Camera camera;
+  camera.time = 450000;  // 5 s
+  std::string error;
+  CHECK(camera.run(s, 150, &error) && s.finish(camera.time, &error));
+  CHECK_EQ(error, "");
+  std::string seen;
+  for (const auto& seg : sink.segments)
+    seen += std::to_string(seg.info.number) + "@" + std::to_string(seg.info.start / 90000) + "+" +
+            std::to_string(seg.info.duration / 90000) + " ";
+  CHECK_EQ(seen, "2@5+1 3@6+2 4@8+2 ");
+  CHECK_EQ(s.slots_skipped(), uint64_t(0));  // numbers and slots agree
+
+  // A frame before the origin cannot be on its grid.
+  SegmenterConfig late = c;
+  late.grid_origin = 900000;
+  Collector other;
+  Segmenter t(late, other);
+  Bytes key = {0, 0, 0, 1, 0x65};
+  CHECK(!t.push(key.data(), key.size(), 450000, true, &error));
+  CHECK(error.find("before the grid's origin") != std::string::npos);
+}
+
+TEST(segmenter_last_segment_gets_its_brand_afterwards) {
+  Collector sink;
+  SegmenterConfig c;
+  c.segment_ms = 1000;
+  Segmenter s(c, sink);
+  Camera camera;
+  CHECK(camera.run(s, 45) && s.finish(camera.time));
+  CHECK_EQ(sink.segments.size(), size_t(2));
+  if (sink.segments.size() != 2) return;
+  Bytes last = sink.segments[1].bytes;
+  const size_t before = last.size();
+
+  // styp grows by one brand; everything after it is the same bytes, moved by 4.
+  std::string error;
+  CHECK(add_segment_brand(last, "lmsg", &error));
+  CHECK_EQ(last.size(), before + 4);
+  CHECK_EQ(box_hex(last, "styp"), unspaced("0000001c 73747970 6d736468 00000000 6d736468 636d6673 6c6d7367"));
+  CHECK(std::equal(last.begin() + 28, last.end(), sink.segments[1].bytes.begin() + 24));
+  CHECK(add_segment_brand(last, "lmsg"));  // already there: not twice
+  CHECK_EQ(last.size(), before + 4);
+
+  // A player still reads the track: the offsets in a segment count from its own moof.
+  sink.segments[1].bytes = last;
+  CHECK_EQ(cmaf_failures(sink), "");
+
+  Bytes no_styp = {0, 0, 0, 8, 'm', 'o', 'o', 'f'};
+  CHECK(!add_segment_brand(no_styp, "lmsg", &error));
+  CHECK(error.find("does not start with a styp") != std::string::npos);
 }

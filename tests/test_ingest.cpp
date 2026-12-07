@@ -8,6 +8,7 @@
 
 #include "core/bytes.h"
 #include "ingest/ingest.h"
+#include "mp4/box.h"
 #include "mp4/cmaf.h"
 #include "test.h"
 
@@ -465,4 +466,118 @@ TEST(ingest_stops_at_a_failed_upload) {
   CHECK(s3.add_track(no_rate, &error));
   CHECK(!s3.start(0, kNow, &error));
   CHECK(error.find("bandwidth") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Step C1.15c — what the segments carry for the receiver.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string top_boxes(const Bytes& bytes) {
+  std::string out;
+  mp4::walk(bytes.data(), bytes.size(), [&](const mp4::Box& b) {
+    if (b.depth == 0) out += mp4::fourcc_text(b.type) + " ";
+  });
+  return out;
+}
+
+// The payload of the first box of a type anywhere in `bytes` (after version and flags), as hex.
+std::string payload_hex(const Bytes& bytes, const char (&type)[5]) {
+  std::string out;
+  mp4::walk(bytes.data(), bytes.size(), [&](const mp4::Box& b) {
+    if (out.empty() && b.type == mp4::fourcc(type)) out = to_hex(b.payload, b.payload_size);
+  });
+  return out;
+}
+
+}  // namespace
+
+TEST(ingest_segments_carry_what_dash_if_asks_for) {
+  // 1 s segments of two 500 ms chunks, 3 s of video.
+  Recorder r;
+  IngestConfig c = config(Interface::cmaf);
+  c.cmaf_mpd = false;
+  c.segments.chunk_ms = 500;
+  IngestSession s(c, r);
+  TrackConfig t = track("video");
+  t.average_bitrate = 1500000;
+  std::string error;
+  CHECK(s.add_track(t, &error) && record(s, 1, &error));
+  CHECK_EQ(error, "");
+  CHECK_EQ(r.list.size(), size_t(4));  // header + 3 segments
+  if (r.list.size() != 4) return;
+
+  // The header: btrt with the bandwidth as maximum and the encoder's average.
+  CHECK_EQ(payload_hex(r.list[0].body, "btrt"), "00000000" "001e8480" "0016e360");
+
+  for (size_t i = 1; i < 4; i++) {
+    const Bytes& seg = r.list[i].body;
+    // A prft before every moof; the second chunk marked as a chunk.
+    CHECK_EQ(top_boxes(seg), "styp prft moof mdat styp prft moof mdat ");
+    // Only the last segment says "no more segments".
+    std::string brands = payload_hex(seg, "styp");
+    CHECK_EQ(brands.find("6c6d7367") != std::string::npos, i == 3);  // "lmsg"
+  }
+  // Segment 2 starts at media time 1 s: captured 1 s after the first frame (kNow, a whole second).
+  // prft payload (after version 1 and flags 24): track 1, NTP time, media time.
+  CHECK_EQ(payload_hex(r.list[2].body, "prft"), "00000001" "ecde41c1" "00000000" "0000000000015f90");
+
+  // The same without what C1.15c added: as C1.15b uploaded it.
+  Recorder plain_r;
+  c.producer_times = c.mark_chunks = c.mark_last = false;
+  IngestSession plain(c, plain_r);
+  CHECK(plain.add_track(t, &error) && record(plain, 1, &error));
+  CHECK(plain_r.list.size() == 4 && top_boxes(plain_r.list[3].body) == "styp moof mdat moof mdat ");
+}
+
+TEST(ingest_epoch_timeline_numbers_segments_from_1970) {
+  Recorder r;
+  IngestConfig c = config(Interface::cmaf);  // 1 s segments, with the MPD first
+  c.epoch_timeline = true;
+  IngestSession s(c, r);
+  std::string error;
+  CHECK(s.add_track(track("video"), &error));
+  const uint64_t t0 = 1765000000ull * 90000;  // decode times are capture times: ticks since 1970
+  CHECK(s.start(t0, kNow, &error));
+  Bytes frame = from_hex("00000002 6588");
+  for (uint64_t i = 0; i < 60; i++) CHECK(s.push(0, frame.data(), frame.size(), t0 + i * 3000, i % 30 == 0, kNow, &error));
+  CHECK(s.finish(t0 + 60 * 3000, kNow + 2000, &error));
+  CHECK_EQ(error, "");
+
+  // Segment K covers K × 1 s since 1970: any encoder on the same grid makes the same names.
+  CHECK(r.paths() == std::vector<std::string>({"manifest.mpd", "video/init.cmfv", "video/segment-1765000000.cmfv",
+                                               "video/segment-1765000001.cmfv"}));
+  CHECK(r.text(0).find(" availabilityStartTime=\"1970-01-01T00:00:00.000Z\"") != std::string::npos);
+  CHECK(r.text(0).find(" startNumber=\"0\" duration=\"90000\"/>") != std::string::npos);
+  // prft: the NTP time IS the media time.
+  CHECK_EQ(payload_hex(r.list[2].body, "prft"), "00000001" "ecde41c0" "00000000" "0000907925d29400");
+
+  // Decode times from a camera's own clock (0 at boot) are not an epoch timeline.
+  Recorder r2;
+  IngestSession wrong(c, r2);
+  CHECK(wrong.add_track(track("video"), &error));
+  CHECK(!wrong.start(0, kNow, &error));
+  CHECK(error.find("must count from 1970") != std::string::npos);
+}
+
+TEST(ingest_avc3_track_carries_parameter_sets_before_keyframes) {
+  Recorder r;
+  IngestSession s(config(Interface::hls), r);
+  TrackConfig t = track("video");
+  t.video.avc3 = true;
+  std::string error;
+  CHECK(s.add_track(t, &error) && record(s, 1, &error, 60));
+  CHECK_EQ(error, "");
+  // The header says avc3, and so do the manifests.
+  CHECK(top_boxes(r.list[0].body) == "ftyp moov ");
+  CHECK(payload_hex(r.list[0].body, "avc3") != "");
+  bool master = false;
+  for (size_t i = 0; i < r.list.size(); i++)
+    if (r.list[i].path == "master.m3u8") master = r.text(i).find("CODECS=\"avc3.42C01E\"") != std::string::npos;
+  CHECK(master);
+  // The keyframe's sample starts with the SPS (27 bytes) and the PPS, length-prefixed.
+  const std::string seg = to_hex(r.list[1].body.data(), r.list[1].body.size());
+  CHECK(seg.find("0000001b6742c01e") != std::string::npos);
+  CHECK(seg.find("0000000468ce3c80" "000000026588") != std::string::npos);
 }

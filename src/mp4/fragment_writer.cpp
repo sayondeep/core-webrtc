@@ -99,7 +99,10 @@ bool FragmentWriter::finish_header(uint32_t sequence, uint64_t end_time, Bytes& 
         w.u64(frames_[0].time);
       }
       {
-        auto trun = w.full_box("trun", 0, trun_flags);
+        // Version 1 (C1.15c): composition offsets would be signed. We write none (no B-frames),
+        // so the bytes mean the same — but CMAF 3rd edition §9.2.1 asks video tracks for trun
+        // version 1 OR version 0 with an edit list, and the DASH-IF Conformance Tool checks it.
+        auto trun = w.full_box("trun", 1, trun_flags);
         w.u32(uint32_t(n));
         data_offset_at = w.position();
         w.u32(0);  // data offset: patched below
