@@ -18,6 +18,7 @@ idf_component_register(
     ${WR_ROOT}/src/ice/credentials.cpp
     ${WR_ROOT}/src/ice/candidate.cpp
     ${WR_ROOT}/src/ice/gatherer.cpp
+    ${WR_ROOT}/src/ice/mdns.cpp
     ${WR_ROOT}/src/ice/agent.cpp
     ${WR_ROOT}/src/pc/peer_connection.cpp
     ${WR_ROOT}/src/pc/local_streamer.cpp

@@ -70,6 +70,14 @@ class UdpSocket {
   // Returns false and prints the reason on failure.
   bool bind(uint16_t port, const std::string& ip = "0.0.0.0");
 
+  // Step 39 (mDNS): bind to a port another program also listens on, e.g.
+  // 5353, which the system's mDNS responder (or Matter's) holds too. Adds
+  // SO_REUSEPORT where it exists (macOS, Linux); lwIP shares with SO_REUSEADDR.
+  bool bind_shared(uint16_t port);
+  // Join a multicast group on the interface with address `interface_ip`, and
+  // send multicast from that interface. False if the system refuses.
+  bool join_multicast(const std::string& group, const std::string& interface_ip);
+
   // Returns bytes sent, or -1 on error.
   long send_to(const uint8_t* data, size_t len, const SocketAddr& to);
 

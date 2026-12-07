@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <netdb.h>
 #include <unistd.h>
 
@@ -131,6 +132,39 @@ bool UdpSocket::bind(uint16_t port, const std::string& ip) {
     close();
     return false;
   }
+  return true;
+}
+
+bool UdpSocket::bind_shared(uint16_t port) {
+  close();
+  fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd_ < 0) return false;
+  int one = 1;
+  setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+  setsockopt(fd_, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+  int flags = fcntl(fd_, F_GETFL, 0);
+  fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof addr) < 0) {
+    close();
+    return false;
+  }
+  return true;
+}
+
+bool UdpSocket::join_multicast(const std::string& group, const std::string& interface_ip) {
+  ip_mreq mreq{};
+  in_addr iface{};
+  if (inet_pton(AF_INET, group.c_str(), &mreq.imr_multiaddr) != 1) return false;
+  if (inet_pton(AF_INET, interface_ip.c_str(), &iface) != 1) return false;
+  mreq.imr_interface = iface;
+  if (setsockopt(fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) < 0) return false;
+  setsockopt(fd_, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof iface);
   return true;
 }
 
