@@ -36,6 +36,8 @@ set(CMAF_RECORDER_SOURCES
   src/dash/mpd_writer.cpp
   # C1.15b — DASH-IF Live Media Ingest: what to upload, in which order
   src/ingest/ingest.cpp
+  # C1.15c2 — filler pictures for input loss (P_Skip, grey IDR)
+  src/mp4/filler.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -51,6 +53,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_hls_writer.cpp
   tests/test_dash_writer.cpp
   tests/test_ingest.cpp
+  tests/test_mp4_filler.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

@@ -6,6 +6,7 @@
 
 #include "dash/mpd_writer.h"
 #include "mp4/avc.h"
+#include "mp4/filler.h"
 
 namespace wr::ingest {
 
@@ -186,7 +187,7 @@ std::string expand(const std::string& name_template, const std::string& represen
 class IngestSession::Collector : public mp4::SegmentSink {
  public:
   Collector(IngestSession& session, Track& track) : session_(session), track_(track) {}
-  void on_segment_start(uint64_t, uint64_t) override { bytes_.clear(); }
+  void on_segment_start(uint64_t, uint64_t) override;
   void on_bytes(const uint8_t* data, size_t size) override { bytes_.insert(bytes_.end(), data, data + size); }
   void on_segment_end(const mp4::SegmentInfo& info) override { session_.segment_complete(track_, info, std::move(bytes_)); }
 
@@ -198,6 +199,14 @@ class IngestSession::Collector : public mp4::SegmentSink {
 
 struct IngestSession::Track {
   TrackConfig config;
+  // C1.15c2: input loss.
+  std::optional<mp4::FillerFrames> filler;  // empty: this stream cannot get filler ...
+  std::string no_filler;                    // ... and why
+  uint64_t frame_ticks = 0;                 // between frames: from the frame rate, else as seen
+  bool have_last = false;
+  uint64_t last_time = 0;                   // decode time of the last frame (real or filler)
+  bool segment_real = false;                // the current segment holds a real frame
+  bool awaiting_keyframe = false;           // after filler: real frames wait for a keyframe
   Bytes init;
   std::string codecs;  // "avc1.42C01E"
   uint16_t width = 0, height = 0;
@@ -210,6 +219,11 @@ struct IngestSession::Track {
   bool playlist_sent = false;    // HLS: any playlist went out
   bool target_reported = false;  // HLS: a segment longer than the target was reported
 };
+
+void IngestSession::Collector::on_segment_start(uint64_t, uint64_t) {
+  bytes_.clear();
+  track_.segment_real = false;  // until a real frame goes in
+}
 
 IngestSession::IngestSession(const IngestConfig& config, UploadSink& sink) : config_(config), sink_(sink) {}
 IngestSession::~IngestSession() = default;
@@ -282,6 +296,9 @@ bool IngestSession::add_track(const TrackConfig& t, std::string* error) {
   auto sps = mp4::read_sps(t.video.sps);
   if (!avc || !sps) return fail(error, "track \"" + t.id + "\": unreadable parameter sets");
   track->codecs = mp4::codec_string(*avc, t.video.avc3);
+  // Filler for input loss (C1.15c2): possible for this stream, or why not.
+  track->filler = mp4::FillerFrames::make(t.video.sps, t.video.pps, &track->no_filler);
+  if (t.frame_rate_milli) track->frame_ticks = uint64_t(t.video.timescale) * 1000 / t.frame_rate_milli;
   track->width = uint16_t(sps->width());
   track->height = uint16_t(sps->height());
   const Naming& n = config_.naming;
@@ -432,6 +449,7 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
   const uint64_t first_number = mp4::Segmenter::first_number(sc, first_decode_time);
   started_ = true;
   now_utc_ms_ = utc_ms;
+  first_decode_time_ = first_decode_time;
   const Naming& n = config_.naming;
 
   for (auto& t : tracks_) {
@@ -500,8 +518,26 @@ bool IngestSession::push(size_t track, const uint8_t* sample, size_t size, uint6
   if (!started_ || finished_) return fail(error, started_ ? "push() after finish()" : "push() before start()");
   if (track >= tracks_.size()) return fail(error, "no track " + std::to_string(track));
   now_utc_ms_ = utc_ms;
-  std::string why;
   Track& t = *tracks_[track];
+  // A jump in time: the camera was silent. Fill the gap first (C1.15c2).
+  if (config_.fill_gaps && t.have_last && t.frame_ticks && decode_time > t.last_time + 2 * t.frame_ticks) {
+    if (t.filler) {
+      if (!fill(track, decode_time, utc_ms, error)) return false;
+    } else {
+      problem("track \"" + t.config.id + "\": a gap in the frames, and no filler: " + t.no_filler);
+    }
+  }
+  if (t.awaiting_keyframe) {
+    // Frames before the next keyframe refer to pictures the decoder no longer holds: they are
+    // dropped, and filler takes their place — the track keeps its frame rate.
+    if (t.filler && !fill(track, keyframe ? decode_time : decode_time + 1, utc_ms, error)) return false;
+    if (!keyframe) {
+      problem("track \"" + t.config.id + "\": frames after filler are dropped until the next keyframe");
+      return true;
+    }
+    t.awaiting_keyframe = false;
+    t.segmenter->cut();  // real pictures again: a segment of their own
+  }
   if (t.config.video.avc3 && keyframe) {
     // avc3: a keyframe carries SPS and PPS — the encoder's own, or else the track's.
     if (!mp4::prepend_parameter_sets(t.config.video.sps, t.config.video.pps, sample, size, keyframe_))
@@ -509,11 +545,46 @@ bool IngestSession::push(size_t track, const uint8_t* sample, size_t size, uint6
     sample = keyframe_.data();
     size = keyframe_.size();
   }
+  // The filler continues the numbering of the real frames: it reads each one's slice header.
+  if (t.filler) t.filler->saw(sample, size);
+  if (t.have_last && !t.config.frame_rate_milli && decode_time > t.last_time) t.frame_ticks = decode_time - t.last_time;
+  return push_frame(t, sample, size, decode_time, keyframe, true) || fail(error, error_);
+}
+
+bool IngestSession::push_frame(Track& t, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, bool real) {
+  std::string why;
   if (!t.segmenter->push(sample, size, decode_time, keyframe, &why)) {
     failed_ = true;
-    error_ = "track \"" + tracks_[track]->config.id + "\": " + why;
+    error_ = "track \"" + t.config.id + "\": " + why;
   }
-  return failed_ ? fail(error, error_) : true;
+  if (failed_) return false;
+  if (real) t.segment_real = true;
+  t.have_last = true;
+  t.last_time = decode_time;
+  return true;
+}
+
+bool IngestSession::fill(size_t track, uint64_t until, int64_t utc_ms, std::string* error) {
+  if (failed_) return fail(error, "the session failed earlier: " + error_);
+  if (!started_ || finished_) return fail(error, started_ ? "fill() after finish()" : "fill() before start()");
+  if (track >= tracks_.size()) return fail(error, "no track " + std::to_string(track));
+  Track& t = *tracks_[track];
+  if (!t.filler) return fail(error, "track \"" + t.config.id + "\": " + t.no_filler);
+  if (!t.frame_ticks) return fail(error, "track \"" + t.config.id + "\": filler needs the frame rate (TrackConfig::frame_rate_milli)");
+  now_utc_ms_ = utc_ms;
+  uint64_t next = t.have_last ? t.last_time + t.frame_ticks : first_decode_time_;
+  Bytes sample;
+  std::string why;
+  for (; next < until; next += t.frame_ticks) {
+    // On the first frame at or after a grid point (or when nothing was recorded yet), filler
+    // starts a segment: a grey IDR. Elsewhere the last picture again.
+    const bool key = !t.have_last || next >= t.segmenter->next_boundary();
+    if (key) t.filler->grey(sample);
+    else if (!t.filler->repeat(sample, &why)) return fail(error, "track \"" + t.config.id + "\": " + why);
+    if (!push_frame(t, sample.data(), sample.size(), next, key, false)) return fail(error, error_);
+    t.awaiting_keyframe = true;
+  }
+  return true;
 }
 
 // A segment is complete (called by the segmenter, inside push() or finish()).
@@ -526,18 +597,23 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
   u.path = n.prefix + expand(n.media, t.config.id, info.number);
   u.content_type = content_type_for(u.path);
   u.body = std::move(bytes);
-  // The last segment of the track: "no more segments" (DASH-IF §6.2: lmsg). Its styp left
-  // the segmenter before anyone knew; the whole segment is still here, so the brand goes in now.
+  // Brands added now that the segment is complete; its styp left the segmenter before
+  // anyone knew (the whole segment is still here, and the styp may grow).
+  //   lmsg: the track's last segment — "no more segments" (DASH-IF §6.2).
+  //   slat: a segment of filler only (C1.15c2) — a receiver may replace it later.
   mp4::SegmentInfo sent = info;
-  if (info.last && config_.mark_last && config_.segments.styp) {
+  auto brand = [&](bool wanted, const char (&name)[5]) {
+    if (!wanted || !config_.segments.styp) return true;
     std::string why;
-    if (!mp4::add_segment_brand(u.body, "lmsg", &why)) {
+    if (!mp4::add_segment_brand(u.body, name, &why)) {
       failed_ = true;
       error_ = "track \"" + t.config.id + "\": " + why;
-      return;
+      return false;
     }
     sent.bytes = u.body.size();
-  }
+    return true;
+  };
+  if (!brand(info.last && config_.mark_last, "lmsg") || !brand(!t.segment_real && config_.mark_filler, "slat")) return;
   if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, timescale, sent}, u);
   std::string path = u.path;
   if (!send(std::move(u))) return;
@@ -545,7 +621,7 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
   const bool every = config_.manifest_updates == ManifestUpdates::every_segment;
   if (mpd_) {
     mpd_->add_segment(info.start, info.duration);
-    if (nominal_mpd_out_ && !drift_reported_ && t.segmenter->slots_skipped() != 0) {
+    if (nominal_mpd_out_ && !drift_reported_ && t.segmenter->off_grid()) {
       drift_reported_ = true;
       problem("segment " + std::to_string(info.number) + " starts in grid slot " + std::to_string(info.slot) +
               ": the live MPD already sent (one nominal segment duration) no longer matches the segments — "

@@ -73,6 +73,10 @@
 //                               rules prefer avc1, so avc1 stays the default)
 //   epoch timeline (option)     media time 0 = 1970: segment N covers
 //                               N × SegmentDuration for every encoder (§6.9)
+//   filler + styp slat          when frames stop, the track goes on (SHALL): the
+//                               last picture frozen to the end of its segment,
+//                               then segments of a grey IDR and repeats, each
+//                               marked slat (C1.15c2, see fill())
 
 #pragma once
 
@@ -194,6 +198,9 @@ struct IngestConfig {
   // availabilityStartTime 1970 (DASH-IF §6.2: SHOULD). Two encoders that also
   // place their keyframes on the grid then make the same segments.
   bool epoch_timeline = false;
+  // C1.15c2 — input loss (see fill()).
+  bool fill_gaps = true;    // push() after a jump in time fills the gap first
+  bool mark_filler = true;  // brand slat in the styp of a segment made only of filler
 };
 
 struct TrackConfig {
@@ -251,6 +258,19 @@ class IngestSession {
   bool push(size_t track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
             std::string* error = nullptr);
 
+  // No frame came: keep track `track` going with filler frames up to `until`
+  // (a decode time; frames are made at the track's frame rate, each before
+  // `until`). DASH-IF §6.2: on input loss the source SHALL go on with filler.
+  // Call it from a timer while the camera is silent. What is made:
+  //   - the rest of the current segment: the last picture again (P_Skip);
+  //   - every further segment: a grey IDR, then repeats — marked slat.
+  // Afterwards push() drops frames until a keyframe (the others refer to
+  // pictures the decoder no longer holds) and puts filler in their place; that
+  // keyframe starts a segment.
+  // False (and why) for a stream the filler cannot be written for (see
+  // mp4/filler.h: CABAC, interlaced, ...). `utc_ms`: the wall-clock time now.
+  bool fill(size_t track, uint64_t until, int64_t utc_ms, std::string* error = nullptr);
+
   // The recording ends at `end_time` (gives every track's last frame its
   // duration): the last segments, then the closing manifests.
   bool finish(uint64_t end_time, int64_t utc_ms, std::string* error = nullptr);
@@ -275,6 +295,7 @@ class IngestSession {
   bool send_mpd(bool live_nominal, bool final);
   bool check_names(std::string* error) const;
   bool epoch_check(uint64_t first_decode_time, int64_t utc_ms, uint32_t timescale, std::string* error) const;
+  bool push_frame(Track& track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, bool real);
   void problem(const std::string& text);
 
   IngestConfig config_;
@@ -287,6 +308,7 @@ class IngestSession {
   bool drift_reported_ = false;   // ... and a segment off its grid was reported
   uint64_t uploads_ = 0;
   int64_t now_utc_ms_ = 0;
+  uint64_t first_decode_time_ = 0;
   std::string error_;  // why the session failed (inside a segmenter callback)
   Bytes keyframe_;     // avc3: a keyframe with the parameter sets put in front
   std::vector<std::string> problems_;

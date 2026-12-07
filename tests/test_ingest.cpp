@@ -10,6 +10,10 @@
 #include "ingest/ingest.h"
 #include "mp4/box.h"
 #include "mp4/cmaf.h"
+#include "mp4/filler.h"
+#include "h264/nal.h"
+#include "h264/pcm_encoder.h"
+#include "h264/pps.h"
 #include "test.h"
 
 using namespace wr;
@@ -580,4 +584,107 @@ TEST(ingest_avc3_track_carries_parameter_sets_before_keyframes) {
   const std::string seg = to_hex(r.list[1].body.data(), r.list[1].body.size());
   CHECK(seg.find("0000001b6742c01e") != std::string::npos);
   CHECK(seg.find("0000000468ce3c80" "000000026588") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Step C1.15c2 — input loss: filler, and slat.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A "camera" whose frames are real H.264 (filler pictures of its own: a grey IDR every
+// `gop` frames, repeats between), so the session's filler can read their slice headers.
+struct Camera {
+  std::optional<mp4::FillerFrames> h264 = mp4::FillerFrames::make(track("video").video.sps, track("video").video.pps);
+  Bytes frame;
+  const Bytes& at(uint64_t i, uint64_t gop = 30) {
+    if (i % gop == 0) h264->grey(frame);
+    else h264->repeat(frame);
+    return frame;
+  }
+};
+
+bool has_brand(const Bytes& segment, const char* brand) {
+  return payload_hex(segment, "styp").find(to_hex(reinterpret_cast<const uint8_t*>(brand), 4)) != std::string::npos;
+}
+
+}  // namespace
+
+TEST(ingest_fills_a_gap_frozen_then_grey_segments_marked_slat) {
+  // 1 s segments, 30 fps, a keyframe every second. Real frames for 1.5 s; then the camera is
+  // silent and a timer calls fill() up to 4.2 s; frames come back at 4.2 s — dropped until the
+  // keyframe at 5 s; the recording ends at 6 s.
+  Recorder r;
+  IngestConfig c = config(Interface::cmaf);
+  c.cmaf_mpd = false;
+  std::vector<mp4::SegmentInfo> made;
+  c.on_segment = [&](const SegmentUpload& su, Upload&) { made.push_back(su.segment); };
+  IngestSession s(c, r);
+  Camera camera;
+  std::string error;
+  CHECK(s.add_track(track("video"), &error) && s.start(0, kNow, &error));
+  for (uint64_t i = 0; i < 45; i++) { const Bytes& f = camera.at(i); CHECK(s.push(0, f.data(), f.size(), i * 3000, i % 30 == 0, kNow, &error)); }
+  CHECK(s.fill(0, 126 * 3000, kNow, &error));  // the frames at 45 .. 125
+  for (uint64_t i = 126; i < 180; i++) {
+    const Bytes& f = camera.at(i);
+    CHECK(s.push(0, f.data(), f.size(), i * 3000, i % 30 == 0, kNow, &error));
+  }
+  CHECK(s.finish(180 * 3000, kNow, &error));
+  CHECK_EQ(error, "");
+
+  // Segment by segment: start (s), frames, and its brands.
+  std::string seen;
+  for (size_t k = 0; k < made.size(); k++) {
+    const Bytes& body = r.list[k + 1].body;
+    seen += std::to_string(made[k].start / 90000) + "s:" + std::to_string(made[k].frames) + (has_brand(body, "slat") ? " slat" : "") +
+            (has_brand(body, "lmsg") ? " lmsg" : "") + " | ";
+  }
+  // 1: real. 2: half real, half the last picture frozen — not slat. 3, 4: grey IDR + repeats.
+  // 5: filler — also in place of the camera's frames from 4.2 s, dropped until its keyframe at 5 s.
+  // 6: real again.
+  CHECK_EQ(seen, "0s:30 | 1s:30 | 2s:30 slat | 3s:30 slat | 4s:30 slat | 5s:30 lmsg | ");
+  bool dropped = false;
+  for (const std::string& p : s.problems()) dropped = dropped || p.find("dropped until the next keyframe") != std::string::npos;
+  CHECK(dropped);
+}
+
+TEST(ingest_push_after_a_gap_fills_it_first) {
+  // No timer: the camera just comes back at 3 s with a keyframe. push() sees the jump and fills.
+  Recorder r;
+  IngestConfig c = config(Interface::cmaf);
+  c.cmaf_mpd = false;
+  IngestSession s(c, r);
+  Camera camera;
+  std::string error;
+  CHECK(s.add_track(track("video"), &error) && s.start(0, kNow, &error));
+  for (uint64_t i = 0; i < 120; i++) {
+    if (i >= 45 && i < 90) continue;  // 1.5 s to 3 s: nothing
+    const Bytes& f = camera.at(i);
+    CHECK(s.push(0, f.data(), f.size(), i * 3000, i % 30 == 0, kNow, &error));
+  }
+  CHECK(s.finish(120 * 3000, kNow, &error));
+  CHECK_EQ(error, "");
+  CHECK_EQ(r.list.size(), size_t(5));  // header + 4 segments
+  if (r.list.size() != 5) return;
+  CHECK(!has_brand(r.list[2].body, "slat"));  // 1–2 s: real, then frozen
+  CHECK(has_brand(r.list[3].body, "slat"));   // 2–3 s: filler only
+  CHECK(!has_brand(r.list[4].body, "slat"));  // 3–4 s: the camera again
+
+  // A CABAC stream cannot get filler: the gap stays a gap, and it is said so.
+  TrackConfig cabac = track("video");
+  h264::Pps p = *h264::parse_pps(h264::unescape_rbsp(cabac.video.pps.data() + 1, cabac.video.pps.size() - 1));
+  p.cabac = true;
+  Bytes rbsp = h264::write_pps(p);
+  cabac.video.pps = {0x68};
+  Bytes escaped = h264::escape_rbsp(rbsp.data(), rbsp.size());
+  cabac.video.pps.insert(cabac.video.pps.end(), escaped.begin(), escaped.end());
+  Recorder r2;
+  IngestSession s2(c, r2);
+  CHECK(s2.add_track(cabac, &error) && s2.start(0, kNow, &error));
+  Bytes frame = from_hex("00000002 6588");
+  CHECK(s2.push(0, frame.data(), frame.size(), 0, true, kNow, &error));
+  CHECK(!s2.fill(0, 90000, kNow, &error));
+  CHECK(error.find("CABAC") != std::string::npos);
+  CHECK(s2.push(0, frame.data(), frame.size(), 90000, true, kNow, &error));
+  CHECK(s2.problems().size() == 1 && s2.problems()[0].find("no filler") != std::string::npos);
 }

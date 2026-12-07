@@ -17,6 +17,8 @@
 //     --epoch                     media time 0 = 1970: frame 0 is captured at the next grid point
 //                                 after now, segments are numbered K = time / SegmentDuration (C1.15c)
 //     --plain                     segments without prft, cmfl and lmsg (as before C1.15c)
+//     --gap A:B                   the camera is silent from A to B seconds: a timer calls fill()
+//                                 once per frame time, the frames after B wait for a keyframe (C1.15c2)
 //
 //   <out_dir>/uploads.txt   one line per request, in order, tab-separated:
 //                           number, method, path, content type, body file, extra headers
@@ -106,7 +108,7 @@ int usage() {
   std::fprintf(stderr,
                "usage: cmaf_ingest <in.h264> <out_dir> [--interface cmaf|dash|hls] [--no-mpd] [--manifests every|ends]\n"
                "                   [--segment-ms N] [--chunk-ms N] [--track ID] [--prefix P/] [--first N] [--post] [--fps N]\n"
-               "                   [--avc3] [--epoch] [--plain]\n");
+               "                   [--avc3] [--epoch] [--plain] [--gap A:B]\n");
   return 2;
 }
 
@@ -121,6 +123,7 @@ int main(int argc, char** argv) {
   std::string track_id = "video";
   double fps = 0;
   bool avc3 = false;
+  double gap_from = -1, gap_to = -1;
   for (int i = 3; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -155,6 +158,9 @@ int main(int argc, char** argv) {
       config.epoch_timeline = true;
     } else if (a == "--plain") {
       config.producer_times = config.mark_chunks = config.mark_last = false;
+    } else if (a == "--gap") {
+      std::string v = value();
+      if (std::sscanf(v.c_str(), "%lf:%lf", &gap_from, &gap_to) != 2 || gap_from < 0 || gap_to <= gap_from) return usage();
     } else if (a == "--fps") {
       fps = std::atof(value().c_str());
       if (fps <= 0 || fps > 1000) return usage();
@@ -255,8 +261,13 @@ int main(int argc, char** argv) {
   FolderSink sink(out, list);
   ingest::IngestSession session(config, sink);
   bool ok = session.add_track(track, &error) && session.start(time_of(0), start_ms, &error);
-  for (size_t i = 0; ok && i < frames.size(); i++)
-    ok = session.push(0, frames[i].sample.data(), frames[i].sample.size(), time_of(i), frames[i].keyframe, unix_ms(), &error);
+  for (size_t i = 0; ok && i < frames.size(); i++) {
+    const double seconds = double(i) / fps;
+    if (seconds >= gap_from && seconds < gap_to)  // silence: the timer fills up to this frame's time
+      ok = session.fill(0, time_of(i) + 1, unix_ms(), &error);
+    else
+      ok = session.push(0, frames[i].sample.data(), frames[i].sample.size(), time_of(i), frames[i].keyframe, unix_ms(), &error);
+  }
   ok = ok && session.finish(time_of(frames.size()), unix_ms(), &error);
   std::fclose(list);
   for (const std::string& p : session.problems()) std::printf("PROBLEM: %s\n", p.c_str());

@@ -136,7 +136,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
   } else {
     if (time <= last_time_)
       return fail(error, "decode time " + std::to_string(time) + " does not come after " + std::to_string(last_time_));
-    if (keyframe && time + tolerance_ >= boundary_) {
+    if (keyframe && due(time)) {
       // The segment's grid point has come (or nearly) and here is a keyframe: this frame starts the next one.
       if (!close_chunk(time, error)) return false;
       end_segment(time);
@@ -175,7 +175,8 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
     segment_ = SegmentInfo();
     segment_.number = number;
     segment_.slot = slot;
-    skipped_ = (slot - first_slot_) - (number - first_number_);
+    drift_ = int64_t(slot - first_slot_) - int64_t(number - first_number_);
+    cut_ = false;
     segment_.start = time;
     next_chunk_at_ = time + chunk_ticks_;
     sink_.on_segment_start(number, time);

@@ -173,7 +173,20 @@ class Segmenter {
   // The most video the segmenter has ever held at once, in bytes.
   size_t peak_buffered() const { return peak_; }
   // Grid slots no segment started in so far (see SegmentInfo::slot). 0 while numbers and slots agree.
-  uint64_t slots_skipped() const { return skipped_; }
+  uint64_t slots_skipped() const { return drift_ > 0 ? uint64_t(drift_) : 0; }
+  // Numbers and slots no longer agree, either way: slots skipped, or (after cut()) a
+  // second segment started in the same slot.
+  bool off_grid() const { return drift_ != 0; }
+
+  // C1.15c2. The next keyframe starts a new segment even before its grid point
+  // (real frames that come back after filler start a segment of their own).
+  void cut() { cut_ = true; }
+  // A keyframe at `time` would start a new segment (the grid point has come — or
+  // nearly: up to 5 % early, see the top — or cut()).
+  bool due(uint64_t time) const { return started_ && (cut_ || time + tolerance_ >= boundary_); }
+  // The grid point the current segment is due to end at. (Filler, which makes its
+  // own keyframes, puts them on the first frame at or after it — not early.)
+  uint64_t next_boundary() const { return boundary_; }
 
   // The number the first segment gets if the recording starts at `first_time`.
   static uint64_t first_number(const SegmenterConfig& config, uint64_t first_time);
@@ -197,8 +210,9 @@ class Segmenter {
   uint32_t sequence_ = 0;    // mfhd: counts every moof of the track
   SegmentInfo segment_;
   size_t peak_ = 0;
-  uint64_t skipped_ = 0;
+  int64_t drift_ = 0;                         // slots passed minus numbers used
   uint64_t first_slot_ = 0, first_number_ = 0;  // where the recording started
+  bool cut_ = false;
 };
 
 }  // namespace wr::mp4
