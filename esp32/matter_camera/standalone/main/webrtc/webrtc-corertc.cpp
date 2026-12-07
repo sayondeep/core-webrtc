@@ -91,8 +91,10 @@ void from_streamer(const pc::Message &m)
     }
     case pc::MessageType::Candidate: {
         std::string line = m.candidate.candidate;  // "candidate:..." as Matter's ICECandidateStruct carries it
-        on_matter_thread([hooks, line] {
-            if (hooks->alive && hooks->onICECandidate) hooks->onICECandidate(line);
+        std::string mid = m.candidate.sdp_mid;     // and its media line (SDPMid / SDPMLineIndex)
+        int index = m.candidate.sdp_mline_index;
+        on_matter_thread([hooks, line, mid, index] {
+            if (hooks->alive && hooks->onICECandidate) hooks->onICECandidate(line, mid, index);
         });
         break;
     }

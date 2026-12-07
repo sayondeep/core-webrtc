@@ -26,8 +26,12 @@ enum class MediaType : uint8_t {
 
 using OnLocalDescriptionCallback =
     std::function<void(const std::string &sdp, SDPType type)>;
+// A local candidate and the media line it belongs to: Matter's ICECandidateStruct
+// SDPMid / SDPMLineIndex, which the spec requires ("SHALL specify ... or null if
+// no such association exists"); a browser's addIceCandidate() refuses a
+// candidate that has neither. mid "" / mlineIndex -1: not associated.
 using OnICECandidateCallback =
-    std::function<void(const std::string &candidate)>;
+    std::function<void(const std::string &candidate, const std::string &mid, int mlineIndex)>;
 using OnConnectionStateCallback = std::function<void(bool connected)>;
 using OnTrackCallback = std::function<void(std::shared_ptr<WebRTCTrack> track)>;
 

@@ -88,12 +88,19 @@ public:
         mLocalSdp = localSdp;
     }
 
-    std::vector<std::string> GetCandidates()
+    // A local candidate with its media line (see OnICECandidateCallback).
+    struct LocalCandidate {
+        std::string candidate;
+        std::string mid;      // "" = not associated
+        int mlineIndex = -1;  // -1 = not associated
+    };
+
+    std::vector<LocalCandidate> GetCandidates()
     {
         return mLocalCandidates;
     }
 
-    void SetCandidates(std::vector<std::string> candidates)
+    void SetCandidates(std::vector<LocalCandidate> candidates)
     {
         mLocalCandidates = candidates;
     }
@@ -111,7 +118,7 @@ public:
 
     // WebRTC Callbacks
     void OnLocalDescription(const std::string  &sdp, SDPType type);
-    void OnICECandidate(const std::string  &candidate);
+    void OnICECandidate(const std::string  &candidate, const std::string  &mid, int mlineIndex);
     void OnConnectionStateChanged(bool connected);
     void OnTrack(std::shared_ptr<WebRTCTrack> track);
 
@@ -132,7 +139,7 @@ private:
     std::shared_ptr<WebRTCTrack> mAudioTrack;
     std::string mLocalSdp;
     SDPType mLocalSdpType;
-    std::vector<std::string> mLocalCandidates;
+    std::vector<LocalCandidate> mLocalCandidates;
 
     RequestArgs mRequestArgs;
     OnTransportLocalDescriptionCallback mOnLocalDescription = nullptr;

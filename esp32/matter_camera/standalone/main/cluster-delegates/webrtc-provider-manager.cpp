@@ -996,7 +996,7 @@ CHIP_ERROR WebRTCProviderManager::SendICECandidatesCommand(Messaging::ExchangeMa
         ChipLogError(Camera, "WebTransport not found for the sessionId: %u", sessionId);
         return CHIP_ERROR_INTERNAL;
     }
-    std::vector<std::string> localCandidates = transport->GetCandidates();
+    std::vector<WebrtcTransport::LocalCandidate> localCandidates = transport->GetCandidates();
     // Build the command
     WebRTCTransportRequestor::Commands::ICECandidates::Type command;
 
@@ -1006,8 +1006,21 @@ CHIP_ERROR WebRTCProviderManager::SendICECandidatesCommand(Messaging::ExchangeMa
     }
 
     std::vector<ICECandidateStruct> iceCandidateStructList;
-    for (const auto  &candidate : localCandidates) {
-        ICECandidateStruct iceCandidate = { CharSpan::fromCharString(candidate.c_str()) };
+    for (const auto  &local : localCandidates) {
+        ICECandidateStruct iceCandidate;
+        iceCandidate.candidate = CharSpan::fromCharString(local.candidate.c_str());
+        // The media line the candidate belongs to (spec: SHALL, null only when
+        // there is none). Without it a browser cannot add the candidate.
+        if (local.mid.empty()) {
+            iceCandidate.SDPMid.SetNull();
+        } else {
+            iceCandidate.SDPMid.SetNonNull(CharSpan::fromCharString(local.mid.c_str()));
+        }
+        if (local.mlineIndex < 0) {
+            iceCandidate.SDPMLineIndex.SetNull();
+        } else {
+            iceCandidate.SDPMLineIndex.SetNonNull(static_cast<uint16_t>(local.mlineIndex));
+        }
         iceCandidateStructList.push_back(iceCandidate);
     }
 

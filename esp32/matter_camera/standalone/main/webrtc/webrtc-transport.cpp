@@ -85,8 +85,8 @@ void WebrtcTransport::Start()
     mPeerConnection->SetCallbacks([this](const std::string & sdp, SDPType type) {
         this->OnLocalDescription(sdp, type);
     },
-    [this](const std::string & candidate) {
-        this->OnICECandidate(candidate);
+    [this](const std::string & candidate, const std::string & mid, int mlineIndex) {
+        this->OnICECandidate(candidate, mid, mlineIndex);
     },
     [this](bool connected) {
         this->OnConnectionStateChanged(connected);
@@ -150,10 +150,10 @@ bool WebrtcTransport::ClosePeerConnection()
     return true;
 }
 
-void WebrtcTransport::OnICECandidate(const std::string  &candidate)
+void WebrtcTransport::OnICECandidate(const std::string  &candidate, const std::string  &mid, int mlineIndex)
 {
     ChipLogProgress(Camera, "ICE Candidate received for sessionID: %u", mRequestArgs.sessionId);
-    mLocalCandidates.push_back(candidate);
+    mLocalCandidates.push_back({ candidate, mid, mlineIndex });
     ChipLogProgress(Camera, "Local Candidate:");
     ChipLogProgress(Camera, "%s", candidate.c_str());
 }
