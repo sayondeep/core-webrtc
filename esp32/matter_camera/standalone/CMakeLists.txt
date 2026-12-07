@@ -42,3 +42,9 @@ idf_build_set_property(COMPILE_OPTIONS "-Wno-format-nonliteral;-Wno-format-secur
 # Define BUTTON_VER_MAJOR for button component version 4.x API compatibility
 # Required by esp_lvgl_port component to use the correct button API
 idf_build_set_property(COMPILE_OPTIONS "-DBUTTON_VER_MAJOR=4" APPEND)
+
+# CoreRTC, IDF 6.2: its GCC (esp-16.1) reports connectedhomeip's strlen() on the
+# Wi-Fi station config's ssid/password (declared nonstring) in
+# src/platform/ESP32/ESP32Utils.cpp as an error. Kept as a warning: a 32-byte
+# SSID has no terminating NUL there, so the warning is fair, but it is not ours to change.
+idf_build_set_property(COMPILE_OPTIONS "-Wno-error=stringop-overread" APPEND)
