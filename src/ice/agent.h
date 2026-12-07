@@ -145,7 +145,9 @@ const char* state_name(PairState s);
 const char* state_name(State s);
 
 // Step 18: the answer of Agent::send().
-enum class SendResult { Ok, NoPair, NoConsent, NotAllowed, SocketError };
+// Busy (Step 39): the socket could not take the packet NOW (its link is full);
+// nothing was sent, the caller may try the same packet again shortly.
+enum class SendResult { Ok, NoPair, NoConsent, NotAllowed, SocketError, Busy };
 const char* result_name(SendResult r);
 
 // RFC 8445 §6.1.2.3 — G = priority of the CONTROLLING agent's candidate,
@@ -208,6 +210,7 @@ class Agent {
     uint32_t dropped_unproven = 0;   // right shape, but from an address that proved nothing
     uint32_t dropped_closed = 0;     // arrived after the session had failed
     uint32_t refused = 0;            // send() said no
+    uint32_t busy = 0;               // Step 39: send() found the link full (not in `refused`)
   };
 
   Agent(EventLoop& loop, Config config);

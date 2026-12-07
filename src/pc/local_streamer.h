@@ -154,6 +154,10 @@ class LocalStreamer : public Streamer {
     std::unique_ptr<rtp::Pacer> pacer_;
     std::unique_ptr<rtp::VideoSender> video_sender_;
     Bytes srtp_buf_;  // the packet being sent, encrypted
+    // Step 39: an original the link refused (busy), ALREADY encrypted: the
+    // retry sends these bytes (SRTP never protects one index twice).
+    Bytes held_;
+    int32_t held_seq_ = -1;  // its sequence number; -1 = nothing held
     uint64_t nack_messages_ = 0, resends_sent_ = 0;
     uint64_t srtp_us_ = 0, srtp_packets_ = 0;  // Step 36
     uint64_t send_us_ = 0, send_packets_ = 0;  // Step 38b

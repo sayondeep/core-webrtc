@@ -309,22 +309,40 @@ void LocalStreamer::start_video(Session& s) {
   }
   // Step 39: every viewer's pacer joins the streamer's one group.
   if (!pacer_group_) pacer_group_ = std::make_unique<rtp::PacerGroup>(loop_, pacing_);
-  s.pacer_ = std::make_unique<rtp::Pacer>(*pacer_group_, [this, sp, pc, rtcp](const uint8_t* packet, size_t len, bool resend) {
+  s.pacer_ = std::make_unique<rtp::Pacer>(
+      *pacer_group_, [this, sp, pc, rtcp](const uint8_t* packet, size_t len, bool resend) -> rtp::Pacer::Outcome {
     // An original: encrypted here, as it leaves (so sequence numbers and SRTP
     // indexes stay in step), counted for our SR, kept for resending. A resend
     // comes from the history, encrypted already: sent as it is.
+    //
+    // Step 39: an original the link refused (busy) is encrypted ALREADY, and
+    // SRTP must never protect one index twice (srtp/replay.h: ours refuses).
+    // So its encrypted bytes wait in held_, and the pacer's retry of the same
+    // packet sends exactly those. It is counted (SR, history) only once it
+    // has really left.
     const uint8_t* out = packet;
     size_t out_len = len;
+    const uint16_t seq = uint16_t(packet[2] << 8 | packet[3]);
     if (!resend) {
-      const int64_t t0 = platform::now_us();
-      if (!pc->protect_rtp(packet, len, sp->srtp_buf_)) return false;
-      sp->srtp_us_ += uint64_t(platform::now_us() - t0), sp->srtp_packets_++;
-      rtcp->on_rtp_sent(packet, len);
-      if (sp->history_)
-        sp->history_->store(uint16_t(packet[2] << 8 | packet[3]), sp->srtp_buf_.data(), sp->srtp_buf_.size(), EventLoop::now_ms());
-      out = sp->srtp_buf_.data();
-      out_len = sp->srtp_buf_.size();
+      if (sp->held_seq_ == int32_t(seq)) {
+        out = sp->held_.data(), out_len = sp->held_.size();
+      } else {
+        sp->held_seq_ = -1;  // one held before never came back: the pacer dropped it (too old)
+        const int64_t t0 = platform::now_us();
+        if (!pc->protect_rtp(packet, len, sp->srtp_buf_)) return false;
+        sp->srtp_us_ += uint64_t(platform::now_us() - t0), sp->srtp_packets_++;
+        out = sp->srtp_buf_.data();
+        out_len = sp->srtp_buf_.size();
+      }
     }
+    // The packet has left (or is lost on the way, which the viewer cannot
+    // tell apart): our SR counts it, the history keeps it for a NACK.
+    auto left = [&] {
+      if (resend) return;
+      rtcp->on_rtp_sent(packet, len);
+      if (sp->history_) sp->history_->store(seq, out, out_len, EventLoop::now_ms());
+      sp->held_seq_ = -1;
+    };
     // Step 33: simulated network loss, for testing recovery: the packet
     // "leaves" (counted in our SR, as a real network loss would be) but never
     // arrives. At RANDOM, one in N on average: the first version dropped
@@ -339,13 +357,22 @@ void LocalStreamer::start_video(Session& s) {
     // (Resends can be lost too: then the viewer asks again after an RTT.)
     if (drop_one_in_ > 0 && rng % drop_one_in_ == 0) {
       sp->dropped_on_purpose_++, dropped_on_purpose_++;
+      left();
       return true;
     }
     const int64_t t1 = platform::now_us();
-    bool ok = pc->send_srtp_packet(out, out_len);
+    ice::SendResult r = pc->send_srtp_packet(out, out_len);
     sp->send_us_ += uint64_t(platform::now_us() - t1), sp->send_packets_++;
-    if (ok && resend) sp->resends_sent_++;
-    return ok;
+    if (r == ice::SendResult::Busy) {
+      if (!resend && sp->held_seq_ != int32_t(seq)) {
+        sp->held_.assign(out, out + out_len);
+        sp->held_seq_ = seq;
+      }
+      return rtp::Pacer::Outcome::busy();  // the pacer keeps it and tries again next round
+    }
+    left();
+    if (r == ice::SendResult::Ok && resend) sp->resends_sent_++;
+    return r == ice::SendResult::Ok;
   });
   s.rtcp_->on_nack = [this, sp](const std::vector<uint16_t>& seqs) { nack(*sp, seqs); };
 
@@ -436,9 +463,12 @@ void LocalStreamer::stop_video(Session& s) {
   if (!s.video_sender_) return;
   if (video_bus_) video_bus_->detach(s.video_sender_.get());
   char line[256];
-  std::snprintf(line, sizeof line, "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped)",
+  std::snprintf(line, sizeof line,
+                "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped, "
+                "link busy %llu times)",
                 (unsigned long long)s.video_sender_->frames(), (unsigned long long)s.video_sender_->packets(),
-                (long long)s.pacer_->max_wait_ms(), (unsigned long long)s.pacer_->dropped());
+                (long long)s.pacer_->max_wait_ms(), (unsigned long long)s.pacer_->dropped(),
+                (unsigned long long)s.pacer_->busy());
   log(s, line);
   // Step 32: last words while the connection is still up (on failure or
   // close the send just fails): SR + SDES + BYE.

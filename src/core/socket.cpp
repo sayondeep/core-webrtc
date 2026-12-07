@@ -170,7 +170,12 @@ bool UdpSocket::join_multicast(const std::string& group, const std::string& inte
 
 long UdpSocket::send_to(const uint8_t* data, size_t len, const SocketAddr& to) {
   ssize_t n = ::sendto(fd_, data, len, 0, to.raw(), to.raw_len());
-  if (n < 0) std::perror("sendto");
+  if (n < 0) {
+    // Step 39: "no room right now" (lwIP: the netif refused the packet, its
+    // queue to the Wi-Fi chip is full). Not an error of this packet.
+    if (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOMEM) return kBusy;
+    std::perror("sendto");
+  }
   return long(n);
 }
 

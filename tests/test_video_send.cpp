@@ -162,6 +162,83 @@ TEST(pacer_group_destroyed_first_lets_its_pacers_go) {
   CHECK(sent == 0);
 }
 
+// Step 39: "No buffer space" = the link is full for a moment. The pacer keeps
+// the packet and tries it again next round: nothing lost, order kept.
+TEST(pacer_backs_off_while_the_link_is_busy_and_loses_nothing) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 4'800'000;
+  const int64_t busy_until = platform::now_ms() + 40;  // the Wi-Fi chip's queue is full for 40 ms
+  std::vector<int> order;
+  int refused = 0;
+  rtp::Pacer p(loop, cfg, [&](const uint8_t* d, size_t, bool) -> rtp::Pacer::Outcome {
+    if (platform::now_ms() < busy_until) return ++refused, rtp::Pacer::Outcome::busy();
+    order.push_back(d[0]);
+    return true;
+  });
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 50; i++) {
+    pkt[0] = uint8_t(i);
+    p.enqueue(pkt.data(), pkt.size());
+  }
+  run_until(loop, [&] { return order.size() == 50; }, 3000);
+  CHECK_EQ(order.size(), size_t(50));  // every packet, none lost
+  bool in_order = true;
+  for (size_t i = 0; i < order.size(); i++) in_order = in_order && order[i] == int(i);
+  CHECK(in_order);
+  CHECK(refused >= 5);                     // one try per 5 ms round while busy...
+  CHECK(refused <= 12);                    // ...not the whole queue each round
+  CHECK_EQ(p.busy(), uint64_t(refused));
+  CHECK_EQ(p.dropped(), uint64_t(0));
+  CHECK_EQ(p.sent(), uint64_t(50));
+}
+
+TEST(pacer_drops_what_waited_too_long_when_the_link_stays_busy) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.max_busy_wait_ms = 100;
+  int sent = 0;
+  bool busy = true;
+  rtp::Pacer p(loop, cfg, [&](const uint8_t*, size_t, bool) -> rtp::Pacer::Outcome {
+    if (busy) return rtp::Pacer::Outcome::busy();
+    return ++sent, true;
+  });
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 3; i++) p.enqueue(pkt.data(), pkt.size());
+  run_until(loop, [&] { return p.dropped() >= 3; }, 1000);
+  CHECK_EQ(p.dropped(), uint64_t(3));  // too late to be worth sending
+  CHECK_EQ(p.queued_packets(), size_t(0));
+  busy = false;
+  p.enqueue(pkt.data(), pkt.size());   // the link is back: straight out
+  CHECK_EQ(sent, 1);
+}
+
+TEST(pacer_group_over_a_busy_link_keeps_turns_and_loses_nothing) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 4'800'000;
+  cfg.max_busy_wait_ms = 5000;  // this test is about turns, not about age (60 packets take ~1 s here)
+  rtp::PacerGroup group(loop, cfg);
+  // A link that takes only one packet in three: the shared queue to the C5.
+  int tries = 0, a_sent = 0, b_sent = 0;
+  auto link = [&](int& count) {
+    return [&](const uint8_t*, size_t, bool) -> rtp::Pacer::Outcome {
+      if (++tries % 3 != 0) return rtp::Pacer::Outcome::busy();
+      return ++count, true;
+    };
+  };
+  rtp::Pacer a(group, link(a_sent));
+  rtp::Pacer b(group, link(b_sent));
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 30; i++) a.enqueue(pkt.data(), pkt.size());
+  for (int i = 0; i < 30; i++) b.enqueue(pkt.data(), pkt.size());
+  run_until(loop, [&] { return a_sent + b_sent == 60; }, 5000);
+  CHECK_EQ(a_sent, 30);
+  CHECK_EQ(b_sent, 30);
+  CHECK_EQ(a.dropped() + b.dropped(), uint64_t(0));
+  CHECK(a.busy() > 0 && b.busy() > 0);  // a refused member keeps its turn: both meet the busy link
+}
+
 TEST(pacer_off_sends_everything_at_once) {
   EventLoop loop;
   int sent = 0;

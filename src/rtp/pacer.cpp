@@ -48,7 +48,10 @@ int64_t Pacer::oldest_wait_ms() const {
 void Pacer::enqueue(const uint8_t* packet, size_t len, bool resend) {
   if (!cfg_.enabled) {
     // No pacing: straight out, the way Step 30b's packets would go.
-    if (send_(packet, len, resend)) sent_++;
+    // (No queue to keep a packet in: a busy link loses it, as before Step 39.)
+    Outcome r = send_(packet, len, resend);
+    if (r.kind == Outcome::Sent) sent_++;
+    else if (r.kind == Outcome::Busy) busy_++, dropped_++;
     else send_failures_++;
     count_sent(EventLoop::now_ms());
     return;
@@ -111,7 +114,11 @@ void Pacer::process() {
   const double cap = per_ms * double(cfg_.interval_ms);
   if (budget_bytes_ > cap) budget_bytes_ = cap;
 
-  while (!queue_.empty() && budget_bytes_ > 0) budget_bytes_ -= double(send_front(now));
+  while (!queue_.empty() && budget_bytes_ > 0) {
+    size_t n = send_front(now);
+    if (n == 0) break;  // link busy: next round
+    budget_bytes_ -= double(n);
+  }
   arm();
 }
 
@@ -119,8 +126,25 @@ size_t Pacer::send_front(int64_t now) {
   Item& it = queue_.front();
   int64_t waited = now - it.queued_ms;
   if (waited > max_wait_ms_) max_wait_ms_ = waited;
-  if (send_(it.data.data(), it.data.size(), it.resend)) sent_++;
-  else send_failures_++;
+  Outcome r = send_(it.data.data(), it.data.size(), it.resend);
+  if (r.kind == Outcome::Busy) {
+    busy_++;
+    // Step 39: the link is full. Keep the packet for the next round; drop
+    // every packet at the head that has already waited too long (late video
+    // is worse than lost video), so the queue cannot build up seconds.
+    while (!queue_.empty() && now - queue_.front().queued_ms > cfg_.max_busy_wait_ms) {
+      Item& old = queue_.front();
+      if (old.resend) resends_queued_--;
+      queued_bytes_ -= old.data.size();
+      queue_.pop_front();
+      dropped_++;
+    }
+    return 0;
+  } else if (r.kind == Outcome::Sent) {
+    sent_++;
+  } else {
+    send_failures_++;
+  }
   if (it.resend) resends_queued_--;
   const size_t size = it.data.size();
   queued_bytes_ -= size;
@@ -214,7 +238,14 @@ void PacerGroup::process() {
       continue;
     }
     idle = 0;
-    budget_bytes_ -= double(p->send_front(now));
+    size_t n = p->send_front(now);
+    if (n == 0) {
+      // The link is busy for every member (they share it): next round, and
+      // this member's packet goes first then (its turn is not lost).
+      next_ = (next_ + members_.size() - 1) % members_.size();
+      break;
+    }
+    budget_bytes_ -= double(n);
     if (now - window_start_ms_ >= cfg_.interval_ms) window_start_ms_ = now, window_count_ = 0;
     if (++window_count_ > max_burst_) max_burst_ = window_count_;
   }

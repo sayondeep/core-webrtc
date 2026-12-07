@@ -451,11 +451,11 @@ bool PeerConnection::protect_rtp(const uint8_t* packet, size_t len, Bytes& out) 
   return true;
 }
 
-bool PeerConnection::send_srtp_packet(const uint8_t* packet, size_t len) {
-  if (!srtp_out_.ready() || !agent_) return false;  // keys gone: the session is over
-  if (agent_->send(packet, len) != ice::SendResult::Ok) return false;
-  srtp_stats_.rtp_out++;
-  return true;
+ice::SendResult PeerConnection::send_srtp_packet(const uint8_t* packet, size_t len) {
+  if (!srtp_out_.ready() || !agent_) return ice::SendResult::NoPair;  // keys gone: the session is over
+  ice::SendResult r = agent_->send(packet, len);
+  if (r == ice::SendResult::Ok) srtp_stats_.rtp_out++;
+  return r;
 }
 bool PeerConnection::send_rtcp(const uint8_t* packet, size_t len) { return send_srtp(true, packet, len); }
 

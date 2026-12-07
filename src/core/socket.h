@@ -78,7 +78,10 @@ class UdpSocket {
   // send multicast from that interface. False if the system refuses.
   bool join_multicast(const std::string& group, const std::string& interface_ip);
 
-  // Returns bytes sent, or -1 on error.
+  // Returns bytes sent, -1 on error, or kBusy: the link cannot take the
+  // packet NOW (ENOBUFS / EAGAIN: on the P4, esp-hosted's queue to the Wi-Fi
+  // chip is full). Busy is not printed: the caller can try again shortly.
+  static constexpr long kBusy = -2;
   long send_to(const uint8_t* data, size_t len, const SocketAddr& to);
 
   // Non-blocking receive. Returns bytes received, or -1 if nothing is waiting

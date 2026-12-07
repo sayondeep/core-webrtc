@@ -33,6 +33,7 @@ const char* result_name(SendResult r) {
     case SendResult::NoConsent: return "no consent";
     case SendResult::NotAllowed: return "not DTLS, RTP or RTCP";
     case SendResult::SocketError: return "socket error";
+    case SendResult::Busy: return "link busy";
   }
   return "?";
 }
@@ -355,9 +356,12 @@ SendResult Agent::send(const uint8_t* data, size_t len) {
 
   if (r == SendResult::Ok) {
     const Pair& p = pairs_[selected_];
-    if (gatherer_.bases()[p.base]->socket.send_to(data, len, remotes_[p.remote].addr) < 0) r = SendResult::SocketError;
+    long n = gatherer_.bases()[p.base]->socket.send_to(data, len, remotes_[p.remote].addr);
+    if (n == UdpSocket::kBusy) r = SendResult::Busy;
+    else if (n < 0) r = SendResult::SocketError;
   }
   if (r == SendResult::Ok) data_stats_.sent[size_t(kind)]++;
+  else if (r == SendResult::Busy) data_stats_.busy++;
   else data_stats_.refused++;
   return r;
 }

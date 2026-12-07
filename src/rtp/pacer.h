@@ -49,6 +49,23 @@
 // until the budget is spent, so no viewer waits behind another viewer's
 // whole keyframe. The streamer sets the group's rate for the number of
 // viewers (LocalStreamer::update_pacing_rate).
+//
+// Step 39 — BACKING OFF. On the P4 "sendto: No buffer space available"
+// (ENOBUFS) means esp-hosted's queue to the Wi-Fi chip is full: the LINK is
+// busy for a moment, the packet itself is fine. Dropping it only makes the
+// viewer ask for it again, when the link is already full. So the send
+// function can answer BUSY: the packet stays at the head of its queue, the
+// round ends (the link is shared: no other packet would fit either), and the
+// next round tries it again. The queue (in PSRAM on the P4) absorbs the
+// moment — but only a MOMENT: `max_busy_wait_ms` (250 ms) bounds it. On a
+// busy link every packet that has waited longer is dropped at once
+// (counted). The first version used max_queue_ms (2 s) here: two 1080p
+// viewers asked more than the P4 -> C5 link carries, the queue filled to
+// ~1.7 MB and the picture ran ~2 s behind live. Waiting hides a hiccup; a
+// link that is too slow needs a lower bitrate, not a longer queue.
+//
+//   link full:   pacer ──X  (ENOBUFS)     before: packet lost, NACK, resend
+//                pacer  ·   (wait 5 ms)   now:    same packet, next round
 
 #pragma once
 
@@ -71,11 +88,24 @@ class Pacer {
     uint32_t rate_bps = 10'000'000;  // 2.5 x a 4 Mbit/s video
     int64_t interval_ms = 5;         // how often packets are let out
     int64_t max_queue_ms = 2000;     // never hold a packet longer: speed up instead
+    int64_t max_busy_wait_ms = 250;  // Step 39: on a busy link, drop what has waited longer
     size_t max_queue_bytes = 4 * 1024 * 1024;  // beyond this, new packets are dropped (counted)
     bool enabled = true;             // false: send at once (to compare)
   };
+  // What the send function says about one packet. A plain bool converts:
+  // true = it left; false = it failed and is gone (like a network loss).
+  // Step 39: busy() = the link is full right now: keep it, try again later.
+  struct Outcome {
+    enum Kind : uint8_t { Failed, Sent, Busy } kind;
+    Outcome(bool ok) : kind(ok ? Sent : Failed) {}
+    static Outcome busy() {
+      Outcome o(false);
+      o.kind = Busy;
+      return o;
+    }
+  };
   // `resend`: the packet was queued with resend = true (Step 34).
-  using SendFn = std::function<bool(const uint8_t* packet, size_t len, bool resend)>;
+  using SendFn = std::function<Outcome(const uint8_t* packet, size_t len, bool resend)>;
 
   // A pacer of its own: its own budget and timer.
   Pacer(EventLoop& loop, const Config& config, SendFn send);
@@ -99,7 +129,8 @@ class Pacer {
 
   uint64_t sent() const { return sent_; }
   uint64_t send_failures() const { return send_failures_; }
-  uint64_t dropped() const { return dropped_; }   // queue full
+  uint64_t dropped() const { return dropped_; }   // queue full, or waited too long on a busy link
+  uint64_t busy() const { return busy_; }         // Step 39: tries the link refused (packet kept)
   int64_t max_wait_ms() const { return max_wait_ms_; }  // longest any packet waited
   // The most packets sent within one interval (5 ms) window: the burst the network saw.
   size_t max_burst() const { return max_burst_; }
@@ -114,7 +145,9 @@ class Pacer {
   void process();
   void arm();
   void count_sent(int64_t now);
-  size_t send_front(int64_t now);  // the head of the queue leaves; its size
+  // The head of the queue leaves: its size. 0 = the link is busy (the head
+  // stays, or is dropped if it has waited too long): end the round.
+  size_t send_front(int64_t now);
 
   EventLoop& loop_;
   PacerGroup* group_ = nullptr;  // Step 39: set = the group decides when we send
@@ -127,7 +160,7 @@ class Pacer {
   int64_t last_ms_ = 0;
   EventLoop::TimerId timer_ = 0;
   bool armed_ = false;
-  uint64_t sent_ = 0, send_failures_ = 0, dropped_ = 0;
+  uint64_t sent_ = 0, send_failures_ = 0, dropped_ = 0, busy_ = 0;
   int64_t max_wait_ms_ = 0;
   size_t max_burst_ = 0;
   int64_t window_start_ms_ = 0;
