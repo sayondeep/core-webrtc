@@ -28,6 +28,7 @@ idf_component_register(
     ${ROOT}/tests/test_ice_agent.cpp
     ${ROOT}/tests/test_pc.cpp
     ${ROOT}/tests/test_split.cpp
+    ${ROOT}/tests/test_sessions.cpp
     ${ROOT}/tests/test_demux.cpp
     ${ROOT}/tests/test_dtls_cert.cpp
     ${ROOT}/tests/test_dtls.cpp

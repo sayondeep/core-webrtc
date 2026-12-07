@@ -212,6 +212,7 @@ add_executable(tests
   tests/test_ice_agent.cpp
   tests/test_pc.cpp
   tests/test_split.cpp
+  tests/test_sessions.cpp
   tests/test_demux.cpp
   tests/test_dtls_cert.cpp
   tests/test_dtls.cpp

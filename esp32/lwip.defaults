@@ -1,0 +1,13 @@
+# lwip.defaults — network limits for the WebRTC apps (all ESP apps).
+#
+# Step 38: one camera, several viewers. Every viewer holds sockets of its own:
+#   its WebSocket (the harness)                          1 TCP
+#   its ICE candidates (one host socket per session;     1 UDP
+#   srflx shares it)
+# and the device holds a few more: the web server's listener, the event
+# loop's wake-up socket, a page being loaded (HTTP, short-lived), DNS for
+# STUN (short-lived), a page refused as "full" while it is being closed.
+# With 3 viewers that is ~8 at rest and ~12 at peaks (counted, not yet
+# measured): the IDF default, 10, leaves no room for the peaks. 16 does; a
+# socket slot costs little until a socket is open.
+CONFIG_LWIP_MAX_SOCKETS=16
