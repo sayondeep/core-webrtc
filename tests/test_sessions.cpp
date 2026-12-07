@@ -8,6 +8,7 @@
 // the WebSocket harness (an id per call attempt, stamped by the harness).
 
 #include <algorithm>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -145,16 +146,27 @@ struct Recorder : media::FrameSink {
 
 // The viewer's frames are a contiguous run of what was published: every
 // frame, in order, nothing changed. (Where it starts depends on when it joined.)
+// On failure it prints why, for the best starting point it found.
 bool same_as_published(const Viewer& v, const Recorder& r) {
   if (v.frames.empty()) return false;
   std::vector<Bytes> first = nals(v.frames[0].annex_b);
+  size_t best_k = 0, best_run = 0;
+  std::string best_why = "the first frame was never published";
   for (size_t k = 0; k < r.frames.size(); k++) {
     if (r.frames[k] != first) continue;
-    bool all = true;
-    for (size_t i = 0; i < v.frames.size() && k + i < r.frames.size() && all; i++)
-      all = v.frames[i].complete && !v.frames[i].gap_before && nals(v.frames[i].annex_b) == r.frames[k + i];
-    if (all) return true;
+    size_t i = 0;
+    std::string why;
+    for (; i < v.frames.size() && k + i < r.frames.size(); i++) {
+      if (!v.frames[i].complete) why = "incomplete";
+      else if (v.frames[i].gap_before) why = "gap before it";
+      else if (nals(v.frames[i].annex_b) != r.frames[k + i]) why = "different content";
+      if (!why.empty()) break;
+    }
+    if (why.empty()) return true;
+    if (i >= best_run) best_run = i, best_k = k, best_why = why;
   }
+  std::printf("    viewer #%u: %zu frames, matched from published frame %zu for %zu frames, then frame %zu: %s\n",
+              unsigned(v.id), v.frames.size(), best_k, best_run, best_run, best_why.c_str());
   return false;
 }
 
@@ -170,7 +182,11 @@ TEST(sessions_three_viewers_one_camera_and_a_fourth_refused) {
   EventLoop loop;
   std::string clip_text = test_data("h264_baseline_320x180.h264");
   Bytes clip(clip_text.begin(), clip_text.end());
-  media::FileSource source(loop, clip, 90, /*repeat=*/true);  // 3x real time
+  // Real time (30 fps). At 3x (90 fps) the P4, running three senders AND
+  // three receivers in one loop, now and then overflowed the loopback's small
+  // UDP queue: a frame with a lost packet is not "identical", even when NACK
+  // repairs it a moment later. That is the network's doing, not this test's subject.
+  media::FileSource source(loop, clip, 30, /*repeat=*/true);
   media::FrameBus bus(&source);
   Recorder recorder;
 
@@ -245,7 +261,7 @@ TEST(sessions_three_viewers_one_camera_and_a_fourth_refused) {
   CHECK_EQ(bus.sink_count(), size_t(3));
   CHECK(b.byes.empty());  // it said bye itself: no answer
   size_t a0 = a.frames.size(), b0 = b.frames.size(), c0 = c.frames.size();
-  run_for(loop, 300);
+  run_for(loop, 600);  // ~18 frames at 30 fps
   CHECK(a.frames.size() > a0 + 10 && c.frames.size() > c0 + 10);
   CHECK(b.frames.size() <= b0 + 2);  // at most what was on the wire already
   CHECK(same_as_published(a, recorder) && same_as_published(c, recorder));

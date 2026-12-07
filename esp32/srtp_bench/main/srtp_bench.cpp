@@ -218,5 +218,57 @@ extern "C" void app_main() {
          size_t n = kPacket;
          tx.protect_rtp(pkt, n, sizeof pkt);
        }));
+  // Step 38b — the DTLS handshake's elliptic-curve work, which runs on the
+  // event loop and stalls every other viewer when a new one joins (measured
+  // in the peer: 71-169 ms per handshake datagram). Per operation, P-256:
+  //   key pair   our ECDHE share (one per handshake)
+  //   sign       our ServerKeyExchange / CertificateVerify signature
+  //   verify     the peer's certificate (self-signed) and its signature
+  //   agreement  the ECDHE shared secret
+  std::printf("\nP-256, one operation each (ms), as in a DTLS 1.2 ECDHE-ECDSA handshake\n");
+  auto ms_of = [](const std::function<void()>& fn) {
+    double best = 1e12;
+    for (int round = 0; round < 3; round++) {
+      int64_t t0 = esp_timer_get_time();
+      for (int i = 0; i < 5; i++) fn();
+      double ms = double(esp_timer_get_time() - t0) / 5 / 1000.0;
+      if (ms < best) best = ms;
+    }
+    return best;
+  };
+  psa_key_attributes_t ka = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&ka, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+  psa_set_key_bits(&ka, 256);
+  psa_set_key_usage_flags(&ka, PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_VERIFY_HASH | PSA_KEY_USAGE_DERIVE);
+  psa_set_key_algorithm(&ka, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+  psa_set_key_enrollment_algorithm(&ka, PSA_ALG_ECDH);
+  psa_key_id_t k1 = 0, k2 = 0;
+  std::printf("  %-58s %7.1f ms\n", "key pair (generate)", ms_of([&] {
+                psa_key_id_t k = 0;
+                psa_generate_key(&ka, &k);
+                psa_destroy_key(k);
+              }));
+  psa_generate_key(&ka, &k1);
+  psa_generate_key(&ka, &k2);
+  uint8_t hash[32], sig[64], pub[65], secret[32];
+  std::memset(hash, 0x42, sizeof hash);
+  size_t n = 0;
+  psa_status_t st = psa_sign_hash(k1, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, 32, sig, sizeof sig, &n);
+  std::printf("  (sign: status %d)\n", int(st));
+  std::printf("  %-58s %7.1f ms\n", "ECDSA sign (deterministic, RFC 6979)", ms_of([&] {
+                psa_sign_hash(k1, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, 32, sig, sizeof sig, &n);
+              }));
+  std::printf("  %-58s %7.1f ms\n", "ECDSA verify", ms_of([&] {
+                psa_verify_hash(k1, PSA_ALG_ECDSA(PSA_ALG_SHA_256), hash, 32, sig, 64);
+              }));
+  psa_export_public_key(k2, pub, sizeof pub, &n);
+  st = psa_raw_key_agreement(PSA_ALG_ECDH, k1, pub, 65, secret, sizeof secret, &n);
+  std::printf("  (agreement: status %d)\n", int(st));
+  std::printf("  %-58s %7.1f ms\n", "ECDH agreement", ms_of([&] {
+                psa_raw_key_agreement(PSA_ALG_ECDH, k1, pub, 65, secret, sizeof secret, &n);
+              }));
+  psa_destroy_key(k1);
+  psa_destroy_key(k2);
+
   std::printf("\nSRTP_BENCH_DONE\n");
 }

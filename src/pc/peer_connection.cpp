@@ -237,7 +237,12 @@ void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data
   switch (kind) {
     case ice::PacketKind::Dtls:
       if (dtls_) {
+        // Step 38b: a handshake flight is elliptic-curve work (ECDHE, ECDSA)
+        // on the loop: say when it blocks it noticeably.
+        const int64_t t0 = platform::now_us();
         dtls_->receive(data, len);
+        const int64_t ms = (platform::now_us() - t0) / 1000;
+        if (ms >= 10 && dtls_) log("dtls: one datagram took " + std::to_string(ms) + " ms of the loop");
       } else if (early_dtls_.size() < dtls::Transport::kMaxEarlyDatagrams) {
         // We offered and the answer has not arrived, but the peer's ICE check
         // succeeded and it started DTLS already. RFC 8842 §5.2: be prepared for

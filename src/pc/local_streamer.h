@@ -132,6 +132,9 @@ class LocalStreamer : public Streamer {
     uint64_t nack_messages() const { return nack_messages_; }
     uint64_t resends_sent() const { return resends_sent_; }
     double srtp_us_per_packet() const { return srtp_packets_ ? double(srtp_us_) / double(srtp_packets_) : 0; }
+    // Step 38b: the time to hand one packet to the socket (ICE -> sendto: on the
+    // P4 lwIP and the esp-hosted link to the Wi-Fi chip), microseconds.
+    double send_us_per_packet() const { return send_packets_ ? double(send_us_) / double(send_packets_) : 0; }
     uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
 
    private:
@@ -150,6 +153,7 @@ class LocalStreamer : public Streamer {
     Bytes srtp_buf_;  // the packet being sent, encrypted
     uint64_t nack_messages_ = 0, resends_sent_ = 0;
     uint64_t srtp_us_ = 0, srtp_packets_ = 0;  // Step 36
+    uint64_t send_us_ = 0, send_packets_ = 0;  // Step 38b
     uint32_t drop_rng_ = 0x2545f491;            // Step 33: xorshift32 state, the same for every session
     uint64_t dropped_on_purpose_ = 0;
     // Step 38: lifetime.
@@ -239,6 +243,7 @@ class LocalStreamer : public Streamer {
   void reap();                            // the graveyard, from the loop
   void send(Session& s, Message m);       // stamped with the session; nothing once removed
   void send_offer(Session& s);
+  void handle_message(const Message& m);  // handle(), timed
   void on_state(Session& s, ConnectionState st);
   void start_video(Session& s);  // Step 31
   void stop_video(Session& s);

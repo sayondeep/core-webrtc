@@ -1,8 +1,45 @@
 #include "ice/gatherer.h"
 
+#include <map>
+#include <mutex>
+
 #include "platform/platform.h"
 
 namespace wr::ice {
+
+// Step 38b — STUN server names, resolved once per DEVICE, not once per session.
+// SocketAddr::resolve blocks the event loop; with several viewers that means
+// every viewer's video while a new one starts. lwIP keeps answers too, but
+// not failures: with the DNS server unreachable each new session would block
+// for the whole DNS timeout (seconds). So: answers kept 10 minutes, failures
+// 30 s. One process-wide table (all sessions share the device's network).
+static std::optional<SocketAddr> resolve_cached(const std::string& host, uint16_t port, bool& cached, int64_t& took_ms) {
+  struct Entry {
+    std::optional<SocketAddr> addr;
+    int64_t until_ms;
+  };
+  static std::mutex mutex;
+  static std::map<std::string, Entry> table;
+  const std::string key = host + ":" + std::to_string(port);
+  const int64_t now = platform::now_us() / 1000;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = table.find(key);
+    if (it != table.end() && it->second.until_ms > now) {
+      cached = true;
+      took_ms = 0;
+      return it->second.addr;
+    }
+  }
+  cached = false;
+  const int64_t t0 = platform::now_us();
+  std::optional<SocketAddr> addr = SocketAddr::resolve(host, port);  // BLOCKING
+  took_ms = (platform::now_us() - t0) / 1000;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (table.size() > 16) table.clear();  // a handful of servers per device; bounded anyway
+  table[key] = Entry{addr, now + (addr ? 10 * 60 * 1000 : 30 * 1000)};
+  return addr;
+}
 
 Gatherer::~Gatherer() {
   for (auto& b : bases_) loop_.unwatch(b->socket.fd());
@@ -49,7 +86,12 @@ void Gatherer::start(const GatherConfig& config) {
   // ---- 2. one STUN transaction per (base, server) ----------------------------------------
   for (const StunServer& s : config.stun_servers) {
     std::string name = s.host + ":" + std::to_string(s.port);
-    auto server = SocketAddr::resolve(s.host, s.port);  // blocking DNS lookup (fine for now)
+    // A BLOCKING DNS lookup the first time (nothing else on the loop runs
+    // meanwhile), then from the device's table: see resolve_cached().
+    bool cached = false;
+    int64_t dns_ms = 0;
+    auto server = resolve_cached(s.host, s.port, cached, dns_ms);
+    if (!cached && dns_ms >= 10) log("DNS: " + s.host + " took " + std::to_string(dns_ms) + " ms (the loop was blocked)");
     if (!server || server->family() != AF_INET) {
       log("STUN server " + name + ": no IPv4 address, skipped");
       continue;

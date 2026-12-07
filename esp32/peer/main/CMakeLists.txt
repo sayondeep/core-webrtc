@@ -9,6 +9,7 @@ idf_component_register(
     wr_board
     esp_system
     esp_partition
+    esp_driver_usb_serial_jtag  # Step 38b: the console through a buffer
     wr_camera
   # The test page, served from flash (the board has no web/ folder).
   EMBED_FILES

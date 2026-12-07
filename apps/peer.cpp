@@ -348,11 +348,11 @@ int peer_main(int argc, char** argv) {
       const Last& l = last[id];
       const rtp::Pacer* pq = session->pacer();
       std::printf("#%u video: %3llu frames/s, %4llu packets/s, %6.0f kbit/s | pacer: queue %zu, longest wait %lld ms, "
-                  "biggest burst %zu packets in %lld ms, %llu refused by the socket | SRTP %.0f us per packet\n",
+                  "biggest burst %zu packets in %lld ms, %llu refused by the socket | SRTP %.0f us, send %.0f us per packet\n",
                   unsigned(id), (unsigned long long)(vs->frames() - l.frames), (unsigned long long)(vs->packets() - l.packets),
                   (vs->bytes() - l.bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
                   pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures(),
-                  session->srtp_us_per_packet());
+                  session->srtp_us_per_packet(), session->send_us_per_packet());
       // Step 32: what the viewer's receiver reports say about our stream.
       if (const rtp::RtcpReporter* rc = session->rtcp()) {
         const rtp::RtcpReporter::Remote& r = rc->remote();

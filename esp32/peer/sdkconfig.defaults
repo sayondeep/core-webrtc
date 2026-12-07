@@ -26,3 +26,11 @@ CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_30FPS=y
 CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
 CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
 CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+
+# Step 38b: the console on the P4's own USB link (USB-Serial-JTAG, the port
+# idf.py and our scripts read), and ONLY there. Before, it went to UART0 at
+# 115200 baud as well, which nobody read but every printf waited for: a
+# viewer joining printed 7.2 kB (SDPs, candidates, DTLS) = ~625 ms during which
+# the event loop, and every other viewer's video, stood still.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y

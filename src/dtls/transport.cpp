@@ -37,9 +37,15 @@ const char* state_name(State s) {
 // The suite RFC 8827 §6.5 asks for, and Chrome's first choice in DTLS 1.2.
 static const int kCipherSuites[] = {MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, 0};
 
-// The curves for ECDHE: X25519 (Chrome's choice), P-256 (in hardware on the
-// P4). P-256 must stay in the list: it is also the curve of both certificates.
-static const uint16_t kGroups[] = {MBEDTLS_SSL_IANA_TLS_GROUP_X25519, MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, 0};
+// The curves for ECDHE, in OUR order of preference: P-256 first, then X25519.
+// Step 38b, measured on the P4: P-256 runs on its ECC hardware, X25519 in
+// software. With X25519 first (Chrome's favourite) the handshake steps that
+// do the key exchange held the event loop 89 ms (client: ClientKeyExchange),
+// 64 and 51 ms (server: ServerKeyExchange, reading ClientKeyExchange), every
+// other viewer's video with it; on P-256: 15, 24 and 10 ms. Every browser supports P-256,
+// and it is also the curve of both certificates, so it must stay in the list
+// anyway. (On a desktop both are fast.)
+static const uint16_t kGroups[] = {MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, MBEDTLS_SSL_IANA_TLS_GROUP_X25519, 0};
 
 // use_srtp (RFC 5764): agreed here, keys exported in export_keys(). Without this extension
 // Chrome still reports "connected", but installs no SRTP keys and sends no

@@ -339,7 +339,9 @@ void LocalStreamer::start_video(Session& s) {
       sp->dropped_on_purpose_++, dropped_on_purpose_++;
       return true;
     }
+    const int64_t t1 = platform::now_us();
     bool ok = pc->send_srtp_packet(out, out_len);
+    sp->send_us_ += uint64_t(platform::now_us() - t1), sp->send_packets_++;
     if (ok && resend) sp->resends_sent_++;
     return ok;
   });
@@ -489,10 +491,24 @@ void LocalStreamer::send_offer(Session& s) {
 }
 
 void LocalStreamer::call(SessionId session) {
+  const int64_t t0 = platform::now_us();
   if (Session* s = admit(session)) send_offer(*s);
+  const int64_t ms = (platform::now_us() - t0) / 1000;
+  if (ms >= 10 && !destroying_) log("offer for session " + std::to_string(session) + " took " + std::to_string(ms) + " ms of the loop");
 }
 
 void LocalStreamer::handle(const Message& m) {
+  // Step 38b: how long each message holds the loop (every other session's
+  // video waits meanwhile). Logged when it is noticeable.
+  const int64_t t0 = platform::now_us();
+  handle_message(m);
+  const int64_t ms = (platform::now_us() - t0) / 1000;
+  if (ms >= 10 && !destroying_)
+    log(std::string(type_name(m.type)) + " for session " + std::to_string(m.session) + " took " + std::to_string(ms) +
+        " ms of the loop");
+}
+
+void LocalStreamer::handle_message(const Message& m) {
   std::string error;
   // For a message that needs a session that is not there.
   auto no_session = [&] {

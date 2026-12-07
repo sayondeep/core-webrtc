@@ -9,6 +9,8 @@
 #include <string>
 
 #include "crypto/crc32.h"
+#include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "sdkconfig.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -114,8 +116,17 @@ std::string board_camera_status() {
 // Step 36 — how busy each core is, once a second, from FreeRTOS's run-time
 // counters (the share of time NOT spent in the two IDLE tasks). Printed only
 // while it is worth reading: above 10 % on either core.
+// Step 38b — and WHO is busy: every task above 2 % of a core, with the core
+// it is pinned to ("*" = not pinned, runs on either). The loop, lwIP, esp-hosted
+// and the camera share the chip; the total alone cannot say which one to move.
 static void cpu_report_task(void*) {
   uint32_t last_idle[2] = {0, 0}, last_total = 0;
+  struct Seen {
+    UBaseType_t number;
+    uint32_t runtime;
+  };
+  static Seen seen[40];
+  static size_t seen_n = 0;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000));
     TaskStatus_t tasks[40];
@@ -131,11 +142,29 @@ static void cpu_report_task(void*) {
       double b0 = 100.0 * (1 - (idle[0] - last_idle[0]) / dt), b1 = 100.0 * (1 - (idle[1] - last_idle[1]) / dt);
       // Internal RAM matters apart from the total: DMA buffers (AES, Wi-Fi link)
       // can only come from there, and the 32 MB of PSRAM do not help them.
-      if (b0 > 10 || b1 > 10)
+      if (b0 > 10 || b1 > 10) {
         std::printf("       cpu: core 0 %.0f %% busy, core 1 %.0f %% busy | internal RAM free %u kB (lowest ever %u kB)\n", b0, b1,
                     unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                     unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
+        std::string line = "       tasks:";
+        for (UBaseType_t i = 0; i < n; i++) {
+          if (std::strncmp(tasks[i].pcTaskName, "IDLE", 4) == 0) continue;
+          uint32_t before = uint32_t(tasks[i].ulRunTimeCounter);
+          for (size_t k = 0; k < seen_n; k++)
+            if (seen[k].number == tasks[i].xTaskNumber) before = seen[k].runtime;
+          double pct = 100.0 * double(uint32_t(tasks[i].ulRunTimeCounter) - before) / dt;
+          if (pct < 2) continue;
+          char item[48];
+          const BaseType_t core = xTaskGetCoreID(tasks[i].xHandle);  // the pinned core, or "any"
+          std::snprintf(item, sizeof item, " %s %.0f%% (%s)", tasks[i].pcTaskName, pct,
+                        core == tskNO_AFFINITY ? "*" : (core == 0 ? "0" : "1"));
+          line += item;
+        }
+        std::printf("%s\n", line.c_str());
+      }
     }
+    seen_n = 0;
+    for (UBaseType_t i = 0; i < n && seen_n < 40; i++) seen[seen_n++] = {tasks[i].xTaskNumber, uint32_t(tasks[i].ulRunTimeCounter)};
     last_idle[0] = idle[0], last_idle[1] = idle[1], last_total = uint32_t(total);
   }
 }
@@ -170,7 +199,21 @@ static void peer_task(void*) {
   vTaskDelete(nullptr);
 }
 
+// Step 38b — console output must not hold up the event loop. Without a
+// driver, a printf on the USB-Serial-JTAG console hands the host 64 bytes and
+// waits for it to collect them (~1 ms each): the 2.4 kB of an SDP printout
+// stopped every viewer's video for ~40 ms. With the driver, printf copies into
+// this ring buffer and returns; the USB interrupt drains it. When nobody reads
+// the port, a full buffer is waited on once (50 ms), then output is dropped
+// until there is room again: the board never stalls for a missing monitor.
+static void console_via_driver() {
+  usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+  cfg.tx_buffer_size = 16 * 1024;  // a join's burst of logs (SDPs, candidates, DTLS) fits
+  if (usb_serial_jtag_driver_install(&cfg) == ESP_OK) usb_serial_jtag_vfs_use_driver();
+}
+
 extern "C" void app_main() {
+  console_via_driver();
   // Wi-Fi first, HERE: bringing it up stores settings in flash (NVS), and a
   // task that writes flash needs its stack in internal RAM.
   std::string ip = wr_board::wifi_connect();
