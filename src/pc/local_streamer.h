@@ -49,6 +49,9 @@
 // SRTP keys):
 //
 //   frame bus ──> rtp::VideoSender ──> rtp::Pacer ──> PeerConnection::send_rtp
+//
+// Step 39: every session's pacer is a member of ONE rtp::PacerGroup: the
+// viewers share the link, so they share its budget (see rtp/pacer.h).
 //                 (packets with the       (spread out      (SRTP, then ICE's
 //                  negotiated PT, SSRC)    in time)          selected pair)
 //
@@ -209,6 +212,7 @@ class LocalStreamer : public Streamer {
   const PeerConnection* peer_connection() const { return first() ? first()->peer_connection() : nullptr; }
   const rtp::VideoSender* video_sender() const { return first() ? first()->video_sender() : nullptr; }
   const rtp::Pacer* pacer() const { return first() ? first()->pacer() : nullptr; }
+  const rtp::PacerGroup* pacer_group() const { return pacer_group_.get(); }  // Step 39
   const rtp::RtcpReporter* rtcp() const { return first() ? first()->rtcp() : nullptr; }  // Step 32
   const rtp::KeyframeRequests* keyframe_requests() const { return first() ? first()->keyframe_requests() : nullptr; }
   const rtp::PacketHistory* packet_history() const { return first() ? first()->packet_history() : nullptr; }
@@ -249,6 +253,7 @@ class LocalStreamer : public Streamer {
   void stop_video(Session& s);
   void keyframe_request(Session& s, const char* what);  // Step 33
   void nack(Session& s, const std::vector<uint16_t>& seqs);  // Step 34
+  void update_pacing_rate();  // Step 39: the shared pacer's rate for the viewers now
   void log(const std::string& line) {
     if (on_log && !destroying_) on_log(line);
   }
@@ -258,6 +263,9 @@ class LocalStreamer : public Streamer {
 
   EventLoop& loop_;
   Configuration config_;
+  // Step 39: one budget for every viewer's pacer (rtp/pacer.h). Declared
+  // before the sessions so it is destroyed after their pacers.
+  std::unique_ptr<rtp::PacerGroup> pacer_group_;
   std::map<SessionId, std::unique_ptr<Session>> sessions_;
   std::vector<std::unique_ptr<Session>> graveyard_;  // removed while busy: destroyed by reap()
   EventLoop::TimerId reap_timer_ = 0;

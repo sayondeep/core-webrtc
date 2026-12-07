@@ -307,7 +307,9 @@ void LocalStreamer::start_video(Session& s) {
     hc.max_resend_bps = pacing_.enabled ? pacing_.rate_bps / 2 : 0;
     s.history_ = std::make_unique<rtp::PacketHistory>(hc);
   }
-  s.pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [this, sp, pc, rtcp](const uint8_t* packet, size_t len, bool resend) {
+  // Step 39: every viewer's pacer joins the streamer's one group.
+  if (!pacer_group_) pacer_group_ = std::make_unique<rtp::PacerGroup>(loop_, pacing_);
+  s.pacer_ = std::make_unique<rtp::Pacer>(*pacer_group_, [this, sp, pc, rtcp](const uint8_t* packet, size_t len, bool resend) {
     // An original: encrypted here, as it leaves (so sequence numbers and SRTP
     // indexes stay in step), counted for our SR, kept for resending. A resend
     // comes from the history, encrypted already: sent as it is.
@@ -362,15 +364,16 @@ void LocalStreamer::start_video(Session& s) {
         pacer->enqueue(packet, len);
         // Step 33: a keyframe is handed over; its last packet leaves once the
         // queue ahead of it has drained at the pacing rate.
-        if (last && frame.keyframe) {
-          int64_t ms = pacer->rate() > 0 ? int64_t(pacer->queued_bytes() * 8000 / pacer->rate()) : 0;
-          keyframes->keyframe_sent(ms);
-        }
+        // (Step 39: in the shared group every viewer's queue counts.)
+        if (last && frame.keyframe) keyframes->keyframe_sent(pacer->drain_ms());
       });
-  char line[200];
-  std::snprintf(line, sizeof line, "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s",
+  update_pacing_rate();
+  char line[240];
+  std::snprintf(line, sizeof line,
+                "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s (shared by %zu viewer%s)",
                 p->mid.c_str(), unsigned(p->payload_type), p->codec.c_str(), p->fmtp.c_str(), unsigned(p->ssrc),
-                pacing_.rate_bps / 1e6, pacing_.enabled ? "" : " (pacing OFF)");
+                pacer_group_->rate() / 1e6, pacing_.enabled ? "" : " (pacing OFF)", pacer_group_->members(),
+                pacer_group_->members() == 1 ? "" : "s");
   log(s, line);
   video_bus_->attach(s.video_sender_.get());
   s.rtcp_->start();
@@ -466,10 +469,28 @@ void LocalStreamer::stop_video(Session& s) {
                 (unsigned long long)rc.report_blocks, bye ? "sent" : "not sent (no connection)");
   log(s, line);
   s.video_sender_.reset();
-  s.pacer_.reset();  // cancels its timer; queued packets are dropped
+  s.pacer_.reset();  // leaves the group; its queued packets are dropped
   s.rtcp_.reset();   // after the pacer, which counts into it
   s.keyframes_.reset();
   s.history_.reset();  // after the pacer, which stores into it
+  update_pacing_rate();  // Step 39: one viewer fewer shares the link
+}
+
+// Step 39: the shared pacer's rate. pacing_.rate_bps is the rate for ONE
+// viewer: 2.5 x its bitrate (libwebrtc's pacing factor), room to smooth a
+// keyframe. Each viewer adds a whole stream to the link, but not a whole
+// pacing allowance: the sum of the streams needs headroom (resends, a
+// keyframe in progress), not 2.5 x. So: at least the one-viewer rate, and
+// at least 1.5 x the sum of the bitrates (= 0.6 x pacing_.rate_bps each).
+//   viewers   1     2     3     4         (4 Mbit/s each, pacing_ 10 Mbit/s)
+//   rate     10    12    18    24 Mbit/s  (separate pacers: 10, 20, 30, 40)
+// A keyframe then reaches the second viewer later (they take turns), but
+// the link to the Wi-Fi chip sees one paced stream instead of N bursts.
+void LocalStreamer::update_pacing_rate() {
+  if (!pacer_group_) return;
+  const uint64_t one = pacing_.rate_bps;
+  const uint64_t all = one * 6 / 10 * pacer_group_->members();
+  pacer_group_->set_rate(uint32_t(all > one ? all : one));
 }
 
 void LocalStreamer::send_offer(Session& s) {

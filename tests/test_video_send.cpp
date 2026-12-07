@@ -92,6 +92,76 @@ TEST(pacer_spreads_a_burst_at_its_rate_in_order) {
   CHECK_EQ(p.dropped(), uint64_t(0));
 }
 
+// Step 39: two viewers' pacers in one group share ONE budget and take turns.
+TEST(pacer_group_shares_one_rate_and_the_viewers_take_turns) {
+  // 2 x 60 packets of 1200 bytes, all at once (one keyframe for each viewer),
+  // through ONE budget of 4.8 Mbit/s = 600 bytes per ms: 144 kB in ~240 ms.
+  // Two separate pacers at 4.8 Mbit/s would need only ~120 ms: twice the rate.
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 4'800'000;
+  rtp::PacerGroup group(loop, cfg);
+  std::string order;  // who sent, in sending order: "ABAB..."
+  int64_t first = 0, last = 0;
+  auto sink = [&](char who) {
+    return [&, who](const uint8_t*, size_t, bool) {
+      int64_t now = platform::now_ms();
+      if (order.empty()) first = now;
+      last = now;
+      order += who;
+      return true;
+    };
+  };
+  rtp::Pacer a(group, sink('A'));
+  rtp::Pacer b(group, sink('B'));
+  CHECK_EQ(group.members(), size_t(2));
+  CHECK_EQ(b.rate(), uint32_t(4'800'000));  // a member reports the group's rate
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 60; i++) a.enqueue(pkt.data(), pkt.size());  // A's keyframe first,
+  for (int i = 0; i < 60; i++) b.enqueue(pkt.data(), pkt.size());  // then B's, as the bus hands them out
+  CHECK(order.size() < 10);  // one interval's worth for BOTH together
+  // Both queues count: what is waiting now takes ~240 ms to leave.
+  CHECK(b.drain_ms() > 200 && b.drain_ms() < 260);
+  run_until(loop, [&] { return order.size() == 120; }, 3000);
+  CHECK_EQ(order.size(), size_t(120));
+  // Turns, not "all of A, then all of B": B starts right away.
+  CHECK(order.substr(0, 20).find('B') != std::string::npos);
+  bool alternating = true;  // while both have packets, strictly A, B, A, B ...
+  for (size_t i = 20; i < 100; i++) alternating = alternating && order[i] != order[i + 1];
+  CHECK(alternating);
+  int64_t took = last - first;
+  CHECK(took >= 210 && took < 450);  // ~235 ms: one budget, not two
+  CHECK(group.max_burst() <= 4);     // 3000 bytes per 5 ms interval: 2-3 packets, one may overdraw
+}
+
+TEST(pacer_group_keeps_going_when_a_viewer_leaves_mid_burst) {
+  EventLoop loop;
+  rtp::Pacer::Config cfg;
+  cfg.rate_bps = 4'800'000;
+  rtp::PacerGroup group(loop, cfg);
+  int sent_b = 0;
+  auto a = std::make_unique<rtp::Pacer>(group, [](const uint8_t*, size_t, bool) { return true; });
+  rtp::Pacer b(group, [&](const uint8_t*, size_t, bool) { return ++sent_b, true; });
+  Bytes pkt(1200, 0);
+  for (int i = 0; i < 60; i++) a->enqueue(pkt.data(), pkt.size());
+  for (int i = 0; i < 60; i++) b.enqueue(pkt.data(), pkt.size());
+  run_until(loop, [] { return false; }, 30);
+  a.reset();  // viewer A hangs up: its queue goes with it, the group goes on
+  CHECK_EQ(group.members(), size_t(1));
+  run_until(loop, [&] { return sent_b == 60; }, 2000);
+  CHECK_EQ(sent_b, 60);
+  CHECK_EQ(group.queued_bytes(), size_t(0));
+}
+
+TEST(pacer_group_destroyed_first_lets_its_pacers_go) {
+  EventLoop loop;
+  int sent = 0;
+  auto group = std::make_unique<rtp::PacerGroup>(loop, rtp::Pacer::Config{});
+  rtp::Pacer p(*group, [&](const uint8_t*, size_t, bool) { return ++sent, true; });
+  group.reset();  // must not leave p pointing at it (p's destructor would call back)
+  CHECK(sent == 0);
+}
+
 TEST(pacer_off_sends_everything_at_once) {
   EventLoop loop;
   int sent = 0;

@@ -31,6 +31,24 @@
 // they jump ahead of the media waiting in the queue (in order among
 // themselves), because a frame on the viewer's side is waiting for them. With SRTP, PeerConnection::send_rtp encrypts
 // as they leave, so sequence numbers and SRTP indexes stay in step.
+//
+// Step 39 — ONE BUDGET FOR SEVERAL VIEWERS (PacerGroup). Every viewer has
+// its own pacer (its own queue, resends first, counters), but they all leave
+// through the same Wi-Fi link. One encoder feeds them all, so a keyframe
+// reaches every queue at the same moment; two pacers at 10 Mbit/s each then
+// pour 20 Mbit/s into the link at once. Measured on the P4 + C5 board: the
+// 64-packet queue to the C5 overflowed by hundreds of packets per keyframe.
+//
+//   separate:  viewer A  | | | | | | | |        10 Mbit/s
+//              viewer B  | | | | | | | |        10 Mbit/s   -> 20 Mbit/s on the link
+//   group:     A B A B A B A B A B A B A B A B  one budget  -> the group's rate
+//
+// A PacerGroup owns the budget and the timer; its member pacers only keep
+// their queues. Each round the group grows its budget (the same leaky bucket
+// as above) and lets the members send ONE packet each in turn (round robin)
+// until the budget is spent, so no viewer waits behind another viewer's
+// whole keyframe. The streamer sets the group's rate for the number of
+// viewers (LocalStreamer::update_pacing_rate).
 
 #pragma once
 
@@ -38,11 +56,14 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <vector>
 
 #include "core/bytes.h"
 #include "core/loop.h"
 
 namespace wr::rtp {
+
+class PacerGroup;
 
 class Pacer {
  public:
@@ -56,14 +77,21 @@ class Pacer {
   // `resend`: the packet was queued with resend = true (Step 34).
   using SendFn = std::function<bool(const uint8_t* packet, size_t len, bool resend)>;
 
+  // A pacer of its own: its own budget and timer.
   Pacer(EventLoop& loop, const Config& config, SendFn send);
+  // Step 39: a member of `group`: the group's config, budget and timer.
+  // The group must outlive the pacer (or be destroyed first: it lets go).
+  Pacer(PacerGroup& group, SendFn send);
   ~Pacer();
   Pacer(const Pacer&) = delete;
   Pacer& operator=(const Pacer&) = delete;
 
   void enqueue(const uint8_t* packet, size_t len, bool resend = false);
   void set_rate(uint32_t bps) { cfg_.rate_bps = bps; }
-  uint32_t rate() const { return cfg_.rate_bps; }
+  uint32_t rate() const;  // in a group: the group's (shared) rate
+  // How long until what is queued NOW has left: in a group, every member's
+  // queue counts, since they share the rate.
+  int64_t drain_ms() const;
 
   size_t queued_packets() const { return queue_.size(); }
   size_t queued_bytes() const { return queued_bytes_; }
@@ -77,6 +105,7 @@ class Pacer {
   size_t max_burst() const { return max_burst_; }
 
  private:
+  friend class PacerGroup;
   struct Item {
     Bytes data;
     int64_t queued_ms;
@@ -85,8 +114,10 @@ class Pacer {
   void process();
   void arm();
   void count_sent(int64_t now);
+  size_t send_front(int64_t now);  // the head of the queue leaves; its size
 
   EventLoop& loop_;
+  PacerGroup* group_ = nullptr;  // Step 39: set = the group decides when we send
   Config cfg_;
   SendFn send_;
   std::deque<Item> queue_;
@@ -98,6 +129,44 @@ class Pacer {
   bool armed_ = false;
   uint64_t sent_ = 0, send_failures_ = 0, dropped_ = 0;
   int64_t max_wait_ms_ = 0;
+  size_t max_burst_ = 0;
+  int64_t window_start_ms_ = 0;
+  size_t window_count_ = 0;
+};
+
+// Step 39: one budget and one timer for several pacers (see the top).
+class PacerGroup {
+ public:
+  PacerGroup(EventLoop& loop, const Pacer::Config& config);
+  ~PacerGroup();
+  PacerGroup(const PacerGroup&) = delete;
+  PacerGroup& operator=(const PacerGroup&) = delete;
+
+  void set_rate(uint32_t bps) { cfg_.rate_bps = bps; }
+  uint32_t rate() const { return cfg_.rate_bps; }
+  const Pacer::Config& config() const { return cfg_; }
+  size_t members() const { return members_.size(); }
+  size_t queued_bytes() const;  // all members together
+  // The most packets the whole group sent within one interval: the burst the link saw.
+  size_t max_burst() const { return max_burst_; }
+
+ private:
+  friend class Pacer;
+  void join(Pacer* p) { members_.push_back(p); }
+  void leave(Pacer* p);
+  void kick();  // a member queued a packet
+  void process();
+  void arm();
+  bool any_queued() const;
+
+  EventLoop& loop_;
+  Pacer::Config cfg_;
+  std::vector<Pacer*> members_;
+  size_t next_ = 0;  // whose turn it is (round robin)
+  double budget_bytes_ = 0;
+  int64_t last_ms_ = 0;
+  EventLoop::TimerId timer_ = 0;
+  bool armed_ = false;
   size_t max_burst_ = 0;
   int64_t window_start_ms_ = 0;
   size_t window_count_ = 0;

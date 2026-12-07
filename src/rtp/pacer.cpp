@@ -1,4 +1,4 @@
-// rtp/pacer.cpp — see pacer.h. Step 31.
+// rtp/pacer.cpp — see pacer.h. Step 31; PacerGroup: Step 39.
 
 #include "rtp/pacer.h"
 
@@ -22,8 +22,23 @@ void Pacer::count_sent(int64_t now) {
   if (++window_count_ > max_burst_) max_burst_ = window_count_;
 }
 
+// Step 39: a member of a group. Its own timer and budget stay unused: the
+// group's process() decides when this queue may send.
+Pacer::Pacer(PacerGroup& group, SendFn send) : loop_(group.loop_), group_(&group), cfg_(group.config()), send_(std::move(send)) {
+  group_->join(this);
+}
+
 Pacer::~Pacer() {
   if (armed_) loop_.cancel_timer(timer_);
+  if (group_) group_->leave(this);
+}
+
+uint32_t Pacer::rate() const { return group_ ? group_->rate() : cfg_.rate_bps; }
+
+int64_t Pacer::drain_ms() const {
+  const size_t bytes = group_ ? group_->queued_bytes() : queued_bytes_;
+  const uint32_t r = rate();
+  return r > 0 ? int64_t(uint64_t(bytes) * 8000 / r) : 0;
 }
 
 int64_t Pacer::oldest_wait_ms() const {
@@ -50,6 +65,10 @@ void Pacer::enqueue(const uint8_t* packet, size_t len, bool resend) {
     queue_.push_back({Bytes(packet, packet + len), EventLoop::now_ms(), false});
   }
   queued_bytes_ += len;
+  if (group_) {
+    group_->kick();  // the group decides (the same "no timer = look now" rule)
+    return;
+  }
   // No timer running = nothing is waiting: see at once what the budget allows.
   // (NOT a fresh budget: the sender hands over a frame packet by packet, each
   // into an empty queue, and a reset per packet would let the whole keyframe
@@ -92,17 +111,112 @@ void Pacer::process() {
   const double cap = per_ms * double(cfg_.interval_ms);
   if (budget_bytes_ > cap) budget_bytes_ = cap;
 
-  while (!queue_.empty() && budget_bytes_ > 0) {
-    Item& it = queue_.front();
-    int64_t waited = now - it.queued_ms;
-    if (waited > max_wait_ms_) max_wait_ms_ = waited;
-    if (send_(it.data.data(), it.data.size(), it.resend)) sent_++;
-    else send_failures_++;
-    if (it.resend) resends_queued_--;
-    budget_bytes_ -= double(it.data.size());
-    queued_bytes_ -= it.data.size();
-    queue_.pop_front();
-    count_sent(now);
+  while (!queue_.empty() && budget_bytes_ > 0) budget_bytes_ -= double(send_front(now));
+  arm();
+}
+
+size_t Pacer::send_front(int64_t now) {
+  Item& it = queue_.front();
+  int64_t waited = now - it.queued_ms;
+  if (waited > max_wait_ms_) max_wait_ms_ = waited;
+  if (send_(it.data.data(), it.data.size(), it.resend)) sent_++;
+  else send_failures_++;
+  if (it.resend) resends_queued_--;
+  const size_t size = it.data.size();
+  queued_bytes_ -= size;
+  queue_.pop_front();
+  count_sent(now);
+  return size;
+}
+
+// ---------------------------------------------------------------- PacerGroup (Step 39)
+
+PacerGroup::PacerGroup(EventLoop& loop, const Pacer::Config& config) : loop_(loop), cfg_(config) {
+  if (cfg_.interval_ms < 1) cfg_.interval_ms = 1;
+  last_ms_ = EventLoop::now_ms();
+  budget_bytes_ = cfg_.rate_bps / 8.0 / 1000.0 * double(cfg_.interval_ms);
+}
+
+PacerGroup::~PacerGroup() {
+  if (armed_) loop_.cancel_timer(timer_);
+  for (Pacer* p : members_) p->group_ = nullptr;  // a pacer outliving us must not call back
+}
+
+void PacerGroup::leave(Pacer* p) {
+  for (size_t i = 0; i < members_.size(); i++) {
+    if (members_[i] != p) continue;
+    members_.erase(members_.begin() + long(i));
+    if (next_ > i) next_--;  // the turn stays with the same member
+    break;
+  }
+  if (next_ >= members_.size()) next_ = 0;
+}
+
+size_t PacerGroup::queued_bytes() const {
+  size_t n = 0;
+  for (const Pacer* p : members_) n += p->queued_bytes_;
+  return n;
+}
+
+bool PacerGroup::any_queued() const {
+  for (const Pacer* p : members_)
+    if (!p->queue_.empty()) return true;
+  return false;
+}
+
+void PacerGroup::kick() {
+  if (!armed_) process();
+}
+
+void PacerGroup::arm() {
+  if (armed_ || !any_queued()) return;
+  armed_ = true;
+  timer_ = loop_.add_timer(cfg_.interval_ms, [this] {
+    armed_ = false;
+    process();
+  });
+}
+
+// The same leaky bucket as Pacer::process, over all members' queues: the
+// rate rises if the oldest packet anywhere is about to wait too long, and
+// the members take turns, one packet each, while the budget lasts.
+void PacerGroup::process() {
+  const int64_t now = EventLoop::now_ms();
+  int64_t elapsed = now - last_ms_;
+  last_ms_ = now;
+  if (elapsed < 0) elapsed = 0;
+
+  double rate = cfg_.rate_bps;
+  int64_t oldest = -1;
+  for (const Pacer* p : members_)
+    if (!p->queue_.empty() && (oldest < 0 || p->queue_.front().queued_ms < oldest)) oldest = p->queue_.front().queued_ms;
+  if (oldest >= 0) {
+    int64_t left = cfg_.max_queue_ms - (now - oldest);
+    if (left < cfg_.interval_ms) left = cfg_.interval_ms;
+    double needed = double(queued_bytes()) * 8.0 * 1000.0 / double(left);
+    if (needed > rate) rate = needed;
+  }
+
+  const double per_ms = rate / 8.0 / 1000.0;
+  budget_bytes_ += per_ms * double(elapsed);
+  const double cap = per_ms * double(cfg_.interval_ms);
+  if (budget_bytes_ > cap) budget_bytes_ = cap;
+
+  // Round robin: `idle` counts the members in a row with nothing to send;
+  // when it reaches the member count, every queue is empty.
+  size_t idle = 0;
+  while (budget_bytes_ > 0 && !members_.empty() && idle < members_.size()) {
+    if (next_ >= members_.size()) next_ = 0;
+    Pacer* p = members_[next_];
+    next_ = (next_ + 1) % members_.size();
+    if (p->queue_.empty()) {
+      idle++;
+      continue;
+    }
+    idle = 0;
+    budget_bytes_ -= double(p->send_front(now));
+    if (now - window_start_ms_ >= cfg_.interval_ms) window_start_ms_ = now, window_count_ = 0;
+    if (++window_count_ > max_burst_) max_burst_ = window_count_;
   }
   arm();
 }
