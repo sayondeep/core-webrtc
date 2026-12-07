@@ -8,15 +8,11 @@
 
 #include "webrtc-provider-manager.h"
 
-#include "webrtc-kvs_esp_port.h"
-#include "webrtc-kvs_esp_port_utils.h"
 #include <app/server/Server.h>
 #include <controller/InvokeInteraction.h>
 #include <iostream>
 #include <lib/support/logging/CHIPLogging.h>
 #include <webrtc-transport.h>
-#include <webrtc_bridge.h>
-#include "matter_signaling.h"
 
 using namespace chip;
 using namespace chip::app;

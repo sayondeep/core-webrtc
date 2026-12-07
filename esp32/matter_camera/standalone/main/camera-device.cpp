@@ -12,7 +12,6 @@
 #include <cstring>
 
 #include "esp_log.h"
-#include "video_capture.h"
 
 // Default JPEG quality (1-100) used for CaptureSnapshot requests.
 static constexpr uint8_t kSnapshotQuality = 50;
@@ -131,32 +130,10 @@ CameraError CameraDevice::CaptureSnapshot(const chip::app::DataModel::Nullable<u
         return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
     }
 
-    // Grab a JPEG frame directly from the local camera pipeline. This handles all
-    // camera states internally (H264 streaming active, idle-but-initialized, or
-    // uninitialized) and downscales to the matched resolution when possible.
-    uint8_t * jpeg_buf = nullptr;
-    size_t jpeg_len    = 0;
-    esp_err_t err      = video_capture_get_snapshot_scaled(&jpeg_buf, &jpeg_len, kSnapshotQuality, matchedRes.width,
-                                                           matchedRes.height, kSnapshotTimeoutMs);
-
-    if (err != ESP_OK || jpeg_buf == nullptr || jpeg_len == 0) {
-        ESP_LOGE("CameraDevice::CaptureSnapshot", "Snapshot failed: status=%s, buf=%p, len=%zu", esp_err_to_name(err),
-                 jpeg_buf, jpeg_len);
-        if (jpeg_buf) {
-            video_capture_snapshot_free(jpeg_buf);
-        }
-        return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
-    }
-
-    // Copy the JPEG data into the output, then release the source buffer.
-    outImageSnapshot.data.assign(jpeg_buf, jpeg_buf + jpeg_len);
-    video_capture_snapshot_free(jpeg_buf);
-
-    outImageSnapshot.imageRes   = matchedRes;
-    outImageSnapshot.imageCodec = matchedCodec;
-
-    ESP_LOGI("CameraDevice::CaptureSnapshot", "Snapshot captured successfully: %zu bytes", jpeg_len);
-    return CameraError::SUCCESS;
+    // KVS's capture pipeline (video_capture) took the snapshot here. Not yet
+    // with CoreRTC's camera: refused for now.
+    ESP_LOGW("CameraDevice::CaptureSnapshot", "Snapshot not supported yet");
+    return CameraError::ERROR_CAPTURE_SNAPSHOT_FAILED;
 }
 
 // Allocate snapshot stream

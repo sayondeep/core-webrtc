@@ -31,10 +31,6 @@
 #include "camera-app.h"
 #include "camera-device.h"
 
-#include "esp_webrtc_time.h"
-#include "esp_work_queue.h"
-
-#include "webrtc_init.h"
 
 #if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
 /* On P4 the BLE controller lives on the C6 co-processor and is driven over the
@@ -68,10 +64,8 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
     switch (event->Type) {
     case chip::DeviceLayer::DeviceEventType::kInterfaceIpAddressChanged:
         ESP_LOGI(TAG, "Interface IP Address changed");
-        esp_webrtc_time_sntp_time_sync_no_wait();
         if (!is_wifi_connected) {
             is_wifi_connected = true;
-            webrtc_init();
         }
         break;
 
@@ -184,14 +178,6 @@ extern "C" void app_main()
 
     /* Initialize the ESP NVS layer */
     nvs_flash_init();
-
-    // Initialize work queue with larger stack size for WebRTC callbacks
-    // The default 16KB is insufficient for deep call chains in kvs_initializePeerConnection
-    // WebRTC operations require significant stack space for peer connection initialization
-    esp_work_queue_config_t work_queue_config = ESP_WORK_QUEUE_CONFIG_DEFAULT();
-    work_queue_config.stack_size = 48 * 1024; // Increase to 48KB for WebRTC operations
-    esp_work_queue_init_with_config(&work_queue_config);
-    esp_work_queue_start();
 
     /* Initialize driver */
     app_driver_handle_t button_handle = app_driver_button_init();

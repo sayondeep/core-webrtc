@@ -1,23 +1,21 @@
 dependencies:
   espressif/esp_hosted:
-    override_path: ${KVS_SDK_PATH}/components/esp_hosted
+    # esp-hosted-mcu v2.13.1 checked out at ESP_HOSTED_PATH, in a folder named
+    # esp_hosted (an override takes the folder's name). It must match the
+    # C5's slave firmware (esp32/c5_slave, 2.13). An override path, as the
+    # example had for KVS's copy, because connectedhomeip's chip component
+    # pins ~2.7.0 for the P4.
+    override_path: ${ESP_HOSTED_PATH}
     version: "*"
     rules:
       - if: "target in [esp32p4]"
 
   espressif/esp_wifi_remote:
+    # esp-wifi-remote at tag wifi_remote-v1.6.5 (components/esp_wifi_remote) at
+    # ESP_WIFI_REMOTE_PATH, as our other apps resolve from the registry.
+    # connectedhomeip's chip component pins ^0.7.0, which predates IDF 6.2
+    # (6.2 has Wi-Fi remoting built in; 1.6.5 then registers an empty component).
+    override_path: ${ESP_WIFI_REMOTE_PATH}
     version: "*"
     rules:
       - if: "target in [esp32p4]"
-
-  esp_webrtc_utils:
-    path: ${KVS_SDK_PATH}/components/esp_webrtc_utils
-    version: "*"
-
-  kvs_webrtc:
-    path: ${KVS_SDK_PATH}/components/kvs_webrtc
-    version: "*"
-
-  app_webrtc:
-    path: ${KVS_SDK_PATH}/components/app_webrtc
-    version: "*"
