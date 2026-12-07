@@ -12,7 +12,15 @@
 #     set-target esp32p4 build
 #
 # The C5 runs esp-hosted slave firmware 2.13 with Wi-Fi AND the Bluetooth LE
-# controller (HCI over SDIO): esp32/c5_slave in this repository.
+# controller (HCI over SDIO), using its PSRAM: esp32/c5_slave, see esp32/README.md.
+#
+# connectedhomeip must include PR #74685 ("[ESP32] stop using single part psa
+# aead", merged as 3ad48f5): esp-matter 427fce1's connectedhomeip (99a81bd)
+# predates it. Without it every Matter message larger than a UDP packet fails
+# to encrypt (CHIP_ERROR_INVALID_ARGUMENT): the controller's first read after
+# commissioning, and the WebRTC SDP commands. In an older checkout, delete the
+# line chip_gn_arg_bool("chip_crypto_psa_aead_single_part" "true") from
+# connectedhomeip/config/esp32/components/chip/CMakeLists.txt.
 #
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
