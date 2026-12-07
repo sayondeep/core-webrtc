@@ -9,6 +9,7 @@
 #include <string>
 
 #include "crypto/crc32.h"
+#include "sdkconfig.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -18,6 +19,13 @@
 #include "http/http.h"
 #include "wr_board.h"
 #include "wr_camera.h"
+
+// Step 38: several viewers need sockets (esp32/lwip.defaults). A board
+// sdkconfig made before that file existed keeps the old 10: say so here
+// rather than fail at run time when the third viewer's page loads.
+#if CONFIG_LWIP_MAX_SOCKETS < 16
+#error "CONFIG_LWIP_MAX_SOCKETS < 16: set CONFIG_LWIP_MAX_SOCKETS=16 in this board's sdkconfig (see esp32/lwip.defaults)"
+#endif
 
 int peer_main(int argc, char** argv);  // apps/peer.cpp
 

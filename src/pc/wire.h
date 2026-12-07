@@ -6,17 +6,25 @@
 // and a C6, or a Linux board and an ESP32) built by different compilers. So
 // the layout is DEFINED here, never "whatever the struct looks like in memory".
 //
-//   message = version(1) type(1) fields...
+//   message = version(1) type(1) session(u16) fields...
 //
-//   version  = 1. A receiver that sees another number drops the message.
+//   version  = 2 (Step 38 added the session and the Bye reason; 1 was Steps
+//              17b-37). A receiver that sees another number drops the
+//              message: both parts are always built from the same sources.
 //   type     = pc::MessageType (the numbers in pc/messages.h)
+//   session  = pc::SessionId: which viewer's session (0 for IceServers,
+//              Ready, Hello: they are about the device, not a session)
 //   fields, by type:
 //     Offer, Answer     sdp: str32
 //     Candidate         candidate: str16, sdp_mid: str16, sdp_mline_index: u16,
 //                       username_fragment: str16
+//     Bye               reason: u8 (pc::EndReason; a number this build does
+//                       not know is read as Unknown — the session ends anyway)
 //     IceServers        policy: u8 (0 all, 1 relay), count: u8,
 //                       count x { host: str16, port: u16 }
-//     EndOfCandidates, RequestOffer, Bye, Ready     (nothing)
+//     Ready             epoch: u32, max_sessions: u8
+//     Hello             epoch: u32
+//     EndOfCandidates, RequestOffer     (nothing)
 //
 //   u16 / u32  big-endian ("network order", like STUN and RTP)
 //   str16      u16 length + that many bytes        str32   u32 length + bytes
@@ -37,7 +45,7 @@
 
 namespace wr::pc {
 
-constexpr uint8_t kWireVersion = 1;
+constexpr uint8_t kWireVersion = 2;
 constexpr size_t kMaxWireSdp = 64 * 1024;  // same limit as the SDP parser
 constexpr size_t kMaxWireString = 1024;
 constexpr size_t kMaxWireIceServers = 16;

@@ -29,19 +29,30 @@ static Message msg(MessageType t) {
 
 TEST(wire_exact_bytes) {
   // Two machines must agree on every byte, so pin them down.
-  CHECK_EQ(to_hex(pc::encode(msg(MessageType::Bye)).data(), 2), std::string("0106"));    // version 1, type 6
-  CHECK_EQ(to_hex(pc::encode(msg(MessageType::Ready)).data(), 2), std::string("0108"));
+  // Version 2 (Step 38): version, type, session (u16), fields.
+  Message bye = msg(MessageType::Bye);
+  bye.session = 0x1234;
+  bye.reason = pc::EndReason::OutOfResources;
+  Bytes b = pc::encode(bye);
+  CHECK_EQ(to_hex(b.data(), b.size()), std::string("02" "06" "1234" "02"));  // version 2, type 6, session, reason 2
+
+  Message ready = msg(MessageType::Ready);
+  ready.epoch = 0xa1b2c3d4;
+  ready.max_sessions = 3;
+  b = pc::encode(ready);
+  CHECK_EQ(to_hex(b.data(), b.size()), std::string("0208" "0000" "a1b2c3d4" "03"));  // no session: 0
 
   Message offer = msg(MessageType::Offer);
+  offer.session = 7;
   offer.sdp = "v=0\r\n";
-  Bytes b = pc::encode(offer);
-  CHECK_EQ(to_hex(b.data(), b.size()), std::string("0101" "00000005" "763d300d0a"));     // str32
+  b = pc::encode(offer);
+  CHECK_EQ(to_hex(b.data(), b.size()), std::string("0201" "0007" "00000005" "763d300d0a"));  // str32
 
   Message ice = msg(MessageType::IceServers);
   ice.policy = ice::TransportPolicy::Relay;
   ice.stun_servers.push_back({"ab", 3478});
   b = pc::encode(ice);
-  CHECK_EQ(to_hex(b.data(), b.size()), std::string("0107" "01" "01" "0002" "6162" "0d96"));  // 3478 = 0x0d96
+  CHECK_EQ(to_hex(b.data(), b.size()), std::string("0207" "0000" "01" "01" "0002" "6162" "0d96"));  // 3478 = 0x0d96
 }
 
 TEST(wire_roundtrip_every_type) {
@@ -67,30 +78,57 @@ TEST(wire_roundtrip_every_type) {
   CHECK_EQ(int(back->stun_servers[1].port), 3478);
   CHECK(back->policy == ice::TransportPolicy::All);
 
-  for (MessageType t : {MessageType::EndOfCandidates, MessageType::RequestOffer, MessageType::Bye, MessageType::Ready}) {
-    back = pc::decode(pc::encode(msg(t)));
-    CHECK(back.has_value() && back->type == t);
+  for (MessageType t : {MessageType::EndOfCandidates, MessageType::RequestOffer, MessageType::Bye, MessageType::Ready,
+                        MessageType::Hello}) {
+    Message m = msg(t);
+    m.session = t == MessageType::Ready || t == MessageType::Hello ? 0 : 65535;
+    m.epoch = t == MessageType::Ready || t == MessageType::Hello ? 0xfeedf00d : 0;
+    back = pc::decode(pc::encode(m));
+    CHECK(back.has_value() && back->type == t && back->session == m.session && back->epoch == m.epoch);
   }
+  // Step 38: the session and the reason come back.
+  for (pc::EndReason r : {pc::EndReason::Unknown, pc::EndReason::Hangup, pc::EndReason::OutOfResources,
+                          pc::EndReason::Replaced, pc::EndReason::Failed, pc::EndReason::SetupTimeout}) {
+    Message bye = msg(MessageType::Bye);
+    bye.session = 4711;
+    bye.reason = r;
+    back = pc::decode(pc::encode(bye));
+    CHECK(back.has_value() && back->session == 4711 && back->reason == r);
+  }
+  Message ready = msg(MessageType::Ready);
+  ready.max_sessions = 3;
+  back = pc::decode(pc::encode(ready));
+  CHECK(back.has_value() && back->max_sessions == 3);
 }
 
 TEST(wire_rejects_what_it_does_not_understand) {
   std::string why;
-  CHECK(!pc::decode(from_hex("01"), &why).has_value());        // no type
-  CHECK(!pc::decode(from_hex("0206"), &why).has_value());      // version 2
+  CHECK(!pc::decode(from_hex("02"), &why).has_value());          // no type
+  CHECK(!pc::decode(from_hex("0206"), &why).has_value());        // no session
+  CHECK_EQ(why, std::string("shorter than the header"));
+  CHECK(!pc::decode(from_hex("0106000000"), &why).has_value());  // version 1 (Steps 17b-37): a bye then
   CHECK_EQ(why, std::string("unknown wire version"));
-  CHECK(!pc::decode(from_hex("0163"), &why).has_value());      // type 99
-  CHECK(!pc::decode(from_hex("0100"), &why).has_value());      // type 0
-  CHECK(!pc::decode(from_hex("010600"), &why).has_value());    // a byte too many
+  CHECK(!pc::decode(from_hex("02630000"), &why).has_value());    // type 99
+  CHECK(!pc::decode(from_hex("02000000"), &why).has_value());    // type 0
+  CHECK(!pc::decode(from_hex("0206000000" "00"), &why).has_value());  // a byte too many
   CHECK_EQ(why, std::string("bytes left over after the message"));
-  CHECK(!pc::decode(from_hex("010100000005763d30"), &why).has_value());   // sdp claims 5 bytes, 3 follow
-  CHECK(!pc::decode(from_hex("0101ffffffff"), &why).has_value());         // sdp claims 4 GB
-  CHECK(!pc::decode(from_hex("01070211"), &why).has_value());             // policy 2
-  CHECK(!pc::decode(from_hex("010700ff"), &why).has_value());             // 255 servers
+  CHECK(!pc::decode(from_hex("02010000" "00000005763d30"), &why).has_value());  // sdp claims 5 bytes, 3 follow
+  CHECK(!pc::decode(from_hex("02010000" "ffffffff"), &why).has_value());        // sdp claims 4 GB
+  CHECK(!pc::decode(from_hex("02070000" "0211"), &why).has_value());            // policy 2
+  CHECK(!pc::decode(from_hex("02070000" "00ff"), &why).has_value());            // 255 servers
+  // A reason this build does not know (a newer sender): the bye still counts.
+  auto later = pc::decode(from_hex("02060005" "c8"), &why);
+  CHECK(later.has_value() && later->session == 5 && later->reason == pc::EndReason::Unknown);
   // Every prefix of a valid message is invalid, never a crash.
   Message cand = msg(MessageType::Candidate);
   cand.candidate = {"candidate:1 1 udp 1 10.0.0.1 9 typ host", "0", 0, "ab"};
-  Bytes full = pc::encode(cand);
-  for (size_t n = 0; n < full.size(); n++) CHECK(!pc::decode(full.data(), n).has_value());
+  Message ready = msg(MessageType::Ready);
+  ready.epoch = 1;
+  Message bye = msg(MessageType::Bye);
+  for (const Message* m : {&cand, &ready, &bye}) {
+    Bytes full = pc::encode(*m);
+    for (size_t n = 0; n < full.size(); n++) CHECK(!pc::decode(full.data(), n).has_value());
+  }
 }
 
 // ---- framing on a byte stream ---------------------------------------------------------------
@@ -226,19 +264,41 @@ TEST(split_bye_while_held_drops_the_session) {
   link::InProcessLink s(loop), c(loop);
   link::InProcessLink::pair(s, c);
   pc::BridgeStreamer bridge_streamer(s);
-  Message offer = msg(MessageType::Offer);
-  offer.sdp = "v=0\r\n";
-  bridge_streamer.handle(offer);
-  bridge_streamer.handle(msg(MessageType::EndOfCandidates));
+  auto in = [](MessageType t, pc::SessionId session) {
+    Message m = msg(t);
+    m.session = session;
+    if (t == MessageType::Offer || t == MessageType::Answer) m.sdp = "v=0\r\n";
+    return m;
+  };
+  bridge_streamer.handle(in(MessageType::Offer, 1));
+  bridge_streamer.handle(in(MessageType::EndOfCandidates, 1));
   CHECK_EQ(bridge_streamer.held(), size_t(2));
-  bridge_streamer.handle(msg(MessageType::Answer));  // makes no sense without a streamer: not kept
+  bridge_streamer.handle(in(MessageType::Answer, 9));  // no such session, held or running: not kept
   CHECK_EQ(bridge_streamer.held(), size_t(2));
-  bridge_streamer.handle(offer);                     // a new attempt replaces the old one
+  bridge_streamer.handle(in(MessageType::Offer, 1));   // a new attempt replaces the old one
   CHECK_EQ(bridge_streamer.held(), size_t(1));
-  bridge_streamer.handle(msg(MessageType::Bye));     // the viewer gave up
+  bridge_streamer.handle(in(MessageType::Bye, 1));     // the viewer gave up
   CHECK_EQ(bridge_streamer.held(), size_t(0));
-  for (size_t i = 0; i < 100; i++) bridge_streamer.handle(msg(MessageType::Candidate));
-  CHECK(bridge_streamer.held() <= pc::BridgeStreamer::kMaxHeld);  // bounded
+  for (size_t i = 0; i < 100; i++) bridge_streamer.handle(in(MessageType::Candidate, 1));
+  CHECK_EQ(bridge_streamer.held(), size_t(0));         // candidates of no session: not kept
+
+  // Step 38: per session. Viewer 2's offer or bye never touches viewer 3's.
+  bridge_streamer.handle(in(MessageType::Offer, 2));
+  bridge_streamer.handle(in(MessageType::Offer, 3));
+  bridge_streamer.handle(in(MessageType::Candidate, 3));
+  bridge_streamer.handle(in(MessageType::Offer, 2));   // 2 starts over: 3 keeps its two
+  CHECK_EQ(bridge_streamer.held(pc::SessionId(2)), size_t(1));
+  CHECK_EQ(bridge_streamer.held(pc::SessionId(3)), size_t(2));
+  bridge_streamer.handle(in(MessageType::Bye, 2));
+  CHECK_EQ(bridge_streamer.held(), size_t(2));
+  // Bounded, per session and in sessions.
+  for (size_t i = 0; i < 100; i++) bridge_streamer.handle(in(MessageType::Candidate, 3));
+  CHECK_EQ(bridge_streamer.held(pc::SessionId(3)), pc::BridgeStreamer::kMaxHeldPerSession);
+  for (pc::SessionId id = 100; id < 140; id++) bridge_streamer.handle(in(MessageType::RequestOffer, id));
+  CHECK(bridge_streamer.held() <= pc::BridgeStreamer::kMaxHeldSessions * pc::BridgeStreamer::kMaxHeldPerSession);
+  size_t sessions_held = 0;
+  for (pc::SessionId id = 100; id < 140; id++) sessions_held += bridge_streamer.held(id) > 0;
+  CHECK_EQ(sessions_held + 1, pc::BridgeStreamer::kMaxHeldSessions);  // + session 3
 }
 
 // ---- the same call over real TCP, with the programs "started" in the wrong order -------------------

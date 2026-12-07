@@ -12,8 +12,21 @@ const char* type_name(MessageType t) {
     case MessageType::Bye: return "bye";
     case MessageType::IceServers: return "ice-servers";
     case MessageType::Ready: return "ready";
+    case MessageType::Hello: return "hello";
   }
   return "?";
+}
+
+const char* reason_name(EndReason r) {
+  switch (r) {
+    case EndReason::Unknown: return "unknown";
+    case EndReason::Hangup: return "hangup";
+    case EndReason::OutOfResources: return "out-of-resources";
+    case EndReason::Replaced: return "replaced";
+    case EndReason::Failed: return "failed";
+    case EndReason::SetupTimeout: return "setup-timeout";
+  }
+  return "unknown";
 }
 
 }  // namespace wr::pc

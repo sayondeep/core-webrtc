@@ -65,202 +65,61 @@ bool use_profile_level_of(sdp::MediaCapability& video, const uint8_t* annex_b, s
   return true;
 }
 
-LocalStreamer::~LocalStreamer() { stop_video(); }
+// ---------------------------------------------------------------- sessions (Step 38)
 
-void LocalStreamer::start_video() {
-  if (!video_bus_ || video_sender_ || !pc_) return;
-  std::optional<SendParameters> p = pc_->send_parameters("video");
-  if (!p) return log("video: the negotiation left us nothing to send");
-  if (p->codec != "H264") return log("video: the answer chose " + p->codec + ", we only have H264");
-
-  PeerConnection* pc = pc_.get();
-  // Step 32: our RTCP for this stream. Its RTP clock is the sender's (the
-  // same capture-time mapping as the packets' timestamps).
-  rtp::RtcpReporter::Config rc;
-  rc.ssrc = p->ssrc;
-  rc.cname = p->cname;
-  rc.interval_ms = rtcp_interval_ms_;
-  rtcp_ = std::make_unique<rtp::RtcpReporter>(
-      loop_, rc, [pc](const uint8_t* packet, size_t len) { return pc->send_rtcp(packet, len); },
-      [this](int64_t now_us) { return video_sender_ ? video_sender_->timestamp_for(now_us) : 0; });
-  rtcp_->on_log = [this](const std::string& s) { log(s); };
-  rtp::RtcpReporter* rtcp = rtcp_.get();
-  // Step 34: the packets we sent, encrypted, for resending after a NACK. At
-  // most half the pacing rate may go to resends (loss often means congestion).
-  if (retransmission_on_) {
-    rtp::PacketHistory::Config hc;
-    hc.max_resend_bps = pacing_.enabled ? pacing_.rate_bps / 2 : 0;
-    history_ = std::make_unique<rtp::PacketHistory>(hc);
-  }
-  pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [this, pc, rtcp](const uint8_t* packet, size_t len, bool resend) {
-    // An original: encrypted here, as it leaves (so sequence numbers and SRTP
-    // indexes stay in step), counted for our SR, kept for resending. A resend
-    // comes from the history, encrypted already: sent as it is.
-    const uint8_t* out = packet;
-    size_t out_len = len;
-    if (!resend) {
-      const int64_t t0 = platform::now_us();
-      if (!pc->protect_rtp(packet, len, srtp_buf_)) return false;
-      srtp_us_ += uint64_t(platform::now_us() - t0), srtp_packets_++;
-      rtcp->on_rtp_sent(packet, len);
-      if (history_) history_->store(uint16_t(packet[2] << 8 | packet[3]), srtp_buf_.data(), srtp_buf_.size(), EventLoop::now_ms());
-      out = srtp_buf_.data();
-      out_len = srtp_buf_.size();
-    }
-    // Step 33: simulated network loss, for testing recovery: the packet
-    // "leaves" (counted in our SR, as a real network loss would be) but never
-    // arrives. At RANDOM, one in N on average: the first version dropped
-    // exactly every Nth packet, and with N = 200 and a GOP of ~196 packets
-    // (an 80-packet keyframe + 29 small P-frames) it hit EVERY keyframe in a
-    // row — the picture never came back, and it looked like a Chrome bug.
-    // xorshift32 from a fixed seed: the same losses on every run.
-    if (drop_one_in_ > 0) {
-      drop_rng_ ^= drop_rng_ << 13, drop_rng_ ^= drop_rng_ >> 17, drop_rng_ ^= drop_rng_ << 5;
-    }
-    // (Resends can be lost too: then the viewer asks again after an RTT.)
-    if (drop_one_in_ > 0 && drop_rng_ % drop_one_in_ == 0) {
-      dropped_on_purpose_++;
-      return true;
-    }
-    bool ok = pc->send_srtp_packet(out, out_len);
-    if (ok && resend) resends_sent_++;
-    return ok;
-  });
-  rtcp_->on_nack = [this](const std::vector<uint16_t>& seqs) { nack(seqs); };
-
-  // Step 33: keyframe requests (PLI, FIR, joining) go through the limiter to the bus.
-  keyframes_ = std::make_unique<rtp::KeyframeRequests>(loop_, rtp::KeyframeRequests::Config{},
-                                                       [this] { video_bus_->request_keyframe(); });
-  rtcp_->on_keyframe_request = [this](const char* what) { keyframe_request(what); };
-  rtp::VideoSender::Config vc;
-  vc.payload_type = p->payload_type;
-  vc.ssrc = p->ssrc;  // the receiver matches our packets to the m-line by it
-  rtp::Pacer* pacer = pacer_.get();
-  rtp::KeyframeRequests* keyframes = keyframes_.get();
-  video_sender_ = std::make_unique<rtp::VideoSender>(
-      vc, [pacer, keyframes](const uint8_t* packet, size_t len, const media::Frame& frame, bool last) {
-        pacer->enqueue(packet, len);
-        // Step 33: a keyframe is handed over; its last packet leaves once the
-        // queue ahead of it has drained at the pacing rate.
-        if (last && frame.keyframe) {
-          int64_t ms = pacer->rate() > 0 ? int64_t(pacer->queued_bytes() * 8000 / pacer->rate()) : 0;
-          keyframes->keyframe_sent(ms);
-        }
-      });
-  char line[200];
-  std::snprintf(line, sizeof line, "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s",
-                p->mid.c_str(), unsigned(p->payload_type), p->codec.c_str(), p->fmtp.c_str(), unsigned(p->ssrc),
-                pacing_.rate_bps / 1e6, pacing_.enabled ? "" : " (pacing OFF)");
-  log(line);
-  video_bus_->attach(video_sender_.get());
-  rtcp_->start();
-  // The viewer can decode nothing before a keyframe. As the FIRST sink we
-  // just started the source, and a source starts with one. Joining a stream
-  // that already runs (other viewers, the recorder), we must ask for one —
-  // asking always would make a file source skip ahead, and an encoder send
-  // two keyframes in a row.
-  if (video_bus_->sink_count() > 1) keyframe_request("join");
+// Every session sends its own stream: its own SSRC (RFC 3550: one per
+// source, chosen at random) and CNAME (libwebrtc: one per PeerConnection).
+static void fresh_identity(sdp::MediaCapability& m) {
+  uint8_t r[12];
+  platform::fill_random(r, sizeof r);
+  m.ssrc = uint32_t(r[0]) << 24 | uint32_t(r[1]) << 16 | uint32_t(r[2]) << 8 | r[3];
+  m.cname = to_hex(r + 4, 8);
 }
 
-// Step 34: the viewer is missing these packets. Each one that the history
-// still has (and may resend) goes back into the pacer, ahead of new media.
-void LocalStreamer::nack(const std::vector<uint16_t>& seqs) {
-  nack_messages_++;
-  if (!history_ || !pacer_) {
-    if (nack_messages_ <= 3) log("nack: " + std::to_string(seqs.size()) + " packets asked for -> ignored (resending switched off)");
-    return;
-  }
-  const int64_t now = EventLoop::now_ms();
-  const int64_t rtt_ms = rtcp_ && rtcp_->remote().rtt_us >= 0 ? rtcp_->remote().rtt_us / 1000 : -1;
-  int resent = 0;
-  std::string other;
-  for (uint16_t seq : seqs) {
-    const Bytes* packet = nullptr;
-    rtp::PacketHistory::Verdict v = history_->request(seq, rtt_ms, now, &packet);
-    if (v == rtp::PacketHistory::Verdict::Resend) {
-      pacer_->enqueue(packet->data(), packet->size(), /*resend=*/true);
-      resent++;
-    } else if (other.size() < 120) {
-      other += " " + std::to_string(seq) + ": " + rtp::PacketHistory::verdict_name(v) + ";";
-    }
-  }
-  // The first ones, and any that could not be served, for learning; then quiet.
-  if (nack_messages_ <= 5 || (!other.empty() && nack_messages_ <= 50)) {
-    std::string first = std::to_string(seqs.front()) + (seqs.size() > 1 ? "..." + std::to_string(seqs.back()) : "");
-    log("nack: viewer misses " + std::to_string(seqs.size()) + " (" + first + ") -> " + std::to_string(resent) + " resent" +
-        (rtt_ms >= 0 ? " (RTT " + std::to_string(rtt_ms) + " ms)" : "") + other);
+LocalStreamer::~LocalStreamer() {
+  // Nothing goes out from here: no messages, no callbacks, no logs. The
+  // program's objects that would receive them may be gone already.
+  destroying_ = true;
+  if (reap_timer_) loop_.cancel_timer(reap_timer_);
+  std::vector<std::unique_ptr<Session>> all = std::move(graveyard_);
+  for (auto& entry : sessions_) all.push_back(std::move(entry.second));
+  sessions_.clear();
+  for (auto& s : all) {
+    s->removed_ = true;
+    bury(std::move(s));
   }
 }
 
-// Step 33: one request, through the limiter, logged with what became of it.
-void LocalStreamer::keyframe_request(const char* what) {
-  if (!keyframes_) return;
-  if (!keyframe_requests_on_) {
-    log(std::string("keyframe: ") + what + " from the viewer -> ignored (keyframe requests switched off)");
-    return;
-  }
-  int64_t rtt_ms = rtcp_ && rtcp_->remote().rtt_us >= 0 ? rtcp_->remote().rtt_us / 1000 : -1;
-  rtp::KeyframeRequests::Outcome o = keyframes_->request(rtt_ms);
-  // Every forwarded one; the others only at first (on a lossy link they come in dozens).
-  if (o == rtp::KeyframeRequests::Outcome::Forwarded || keyframes_->counters().requests <= 10)
-    log(std::string("keyframe: ") + what + (std::string(what) == "join" ? "" : " from the viewer") + " -> " +
-        rtp::KeyframeRequests::outcome_name(o) +
-        (rtt_ms >= 0 ? " (RTT " + std::to_string(rtt_ms) + " ms)" : ""));
+const LocalStreamer::Session* LocalStreamer::session(SessionId id) const {
+  auto it = sessions_.find(id);
+  return it == sessions_.end() ? nullptr : it->second.get();
 }
 
-void LocalStreamer::stop_video() {
-  if (!video_sender_) return;
-  if (video_bus_) video_bus_->detach(video_sender_.get());
-  char line[256];
-  std::snprintf(line, sizeof line, "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped)",
-                (unsigned long long)video_sender_->frames(), (unsigned long long)video_sender_->packets(),
-                (long long)pacer_->max_wait_ms(), (unsigned long long)pacer_->dropped());
-  log(line);
-  // Step 32: last words while the connection is still up (on failure or
-  // close the send just fails): SR + SDES + BYE.
-  if (keyframes_) {
-    const rtp::KeyframeRequests::Counters& k = keyframes_->counters();
-    std::snprintf(line, sizeof line,
-                  "keyframe: %llu requests -> %llu passed on, %llu deferred, %llu already coming, %llu stale; "
-                  "%llu keyframes sent (slowest answer %lld ms); %llu packets dropped on purpose",
-                  (unsigned long long)k.requests, (unsigned long long)k.forwarded, (unsigned long long)k.deferred,
-                  (unsigned long long)k.already_coming, (unsigned long long)k.stale, (unsigned long long)k.keyframes,
-                  (long long)k.max_response_ms, (unsigned long long)dropped_on_purpose_);
-    log(line);
-  }
-  if (history_) {
-    const rtp::PacketHistory::Counters& h = history_->counters();
-    std::snprintf(line, sizeof line,
-                  "nack: %llu NACKs asked for %llu packets -> %llu resent (%llu sent), %llu not in the history, %llu too soon, "
-                  "%llu over budget; history peak %zu packets, %zu kB",
-                  (unsigned long long)nack_messages_, (unsigned long long)h.requested, (unsigned long long)h.resent,
-                  (unsigned long long)resends_sent_, (unsigned long long)h.not_found, (unsigned long long)h.too_soon,
-                  (unsigned long long)h.rate_limited, h.peak_packets, h.peak_bytes / 1024);
-    log(line);
-  }
-  bool bye = rtcp_->send_bye();
-  const rtp::RtcpReporter::Counters& rc = rtcp_->counters();
-  std::snprintf(line, sizeof line, "rtcp: %llu reports sent (%llu SR), %llu received (%llu blocks about us), BYE %s",
-                (unsigned long long)rc.sent, (unsigned long long)rc.sender_reports, (unsigned long long)rc.received,
-                (unsigned long long)rc.report_blocks, bye ? "sent" : "not sent (no connection)");
-  log(line);
-  video_sender_.reset();
-  pacer_.reset();  // cancels its timer; queued packets are dropped
-  rtcp_.reset();   // after the pacer, which counts into it
-  keyframes_.reset();
-  history_.reset();  // after the pacer, which stores into it
-  nack_messages_ = resends_sent_ = 0;
-  srtp_us_ = srtp_packets_ = 0;
+LocalStreamer::Session* LocalStreamer::find(SessionId id) {
+  auto it = sessions_.find(id);
+  return it == sessions_.end() ? nullptr : it->second.get();
 }
 
-void LocalStreamer::close_peer_connection() {
-  stop_video();  // before the PeerConnection it sends through goes away
-  if (pc_) pc_->close();
-  pc_.reset();
+std::vector<SessionId> LocalStreamer::session_ids() const {
+  std::vector<SessionId> ids;
+  for (const auto& entry : sessions_) ids.push_back(entry.first);
+  return ids;
 }
 
-void LocalStreamer::new_peer_connection() {
-  close_peer_connection();
+LocalStreamer::Session* LocalStreamer::admit(SessionId id) {
+  // The same viewer starting over: its old attempt goes, quietly (it knows).
+  if (Session* old = find(id)) remove(*old, EndReason::Replaced, false);
+  if (sessions_.size() >= max_sessions_) {
+    refused_++;
+    log("session " + std::to_string(id) + " refused: already serving " + std::to_string(sessions_.size()) +
+        " viewer(s), the most we take");
+    Message bye;
+    bye.type = MessageType::Bye;
+    bye.session = id;
+    bye.reason = EndReason::OutOfResources;
+    if (on_message) on_message(bye);
+    return nullptr;
+  }
   // Step 19: one certificate for the device, made before the first call and
   // shared by every session after it. (On a microcontroller, making a key pair
   // for each call would only add delay to the call setup.)
@@ -274,83 +133,427 @@ void LocalStreamer::new_peer_connection() {
     else
       log("dtls: NO certificate: " + why);
   }
-  pc_ = std::make_unique<PeerConnection>(loop_, config_);  // one call = one PeerConnection
-  pc_->on_log = [this](const std::string& s) { log(s); };
+  std::unique_ptr<Session> owned(new Session(id));
+  Session& s = *owned;
+  s.config_ = config_;
+  for (sdp::MediaCapability& m : s.config_.media)
+    if (m.can_send) fresh_identity(m);
+  // In the table BEFORE the first PeerConnection call: whatever runs from
+  // inside it (a callback, a Bye) must find the session.
+  sessions_[id] = std::move(owned);
+  s.pc_ = std::make_unique<PeerConnection>(loop_, s.config_);  // one call = one PeerConnection
+  hook_up(s);
+  if (sessions_.size() > 1) log(s, "session begins: " + std::to_string(sessions_.size()) + " viewers now");
+  // A session that never gets connected (the viewer vanished mid-setup, no
+  // path at all) must not hold its slot for ever.
+  if (setup_timeout_ms_ > 0) {
+    Session* sp = &s;
+    s.setup_timer_ = loop_.add_timer(setup_timeout_ms_, [this, sp] {
+      sp->setup_timer_ = 0;
+      if (sp->connected_ || sp->removed_) return;
+      log(*sp, "not connected " + std::to_string(setup_timeout_ms_) + " ms after it began");
+      remove(*sp, EndReason::SetupTimeout, true);
+    });
+  }
+  return &s;
+}
+
+void LocalStreamer::hook_up(Session& s) {
+  Session* sp = &s;  // stable: the Session lives in a unique_ptr
+  PeerConnection& pc = *s.pc_;
+  pc.on_log = [this, sp](const std::string& line) { log(*sp, line); };
   // Trickle ICE: each local candidate becomes a message the moment it is found.
-  pc_->on_ice_candidate = [this](const IceCandidate& c) {
+  pc.on_ice_candidate = [this, sp](const IceCandidate& c) {
+    Busy busy(*sp);
     Message m;
     m.type = MessageType::Candidate;
     m.candidate = c;
-    if (on_message) on_message(m);
+    send(*sp, m);
   };
-  pc_->on_ice_gathering_complete = [this] {
+  pc.on_ice_gathering_complete = [this, sp] {
+    Busy busy(*sp);
     Message m;
     m.type = MessageType::EndOfCandidates;
-    if (on_message) on_message(m);
+    send(*sp, m);
   };
   // Step 32: the viewer's RTCP, decrypted, to this stream's reporter.
-  pc_->on_rtcp = [this](const uint8_t* p, size_t n) {
-    if (rtcp_) rtcp_->on_rtcp(p, n);
+  pc.on_rtcp = [sp](const uint8_t* p, size_t n) {
+    Busy busy(*sp);
+    if (sp->rtcp_) sp->rtcp_->on_rtcp(p, n);
   };
-  pc_->on_ice_connection_state = [this](ice::State s) {
-    if (on_ice_connection_state) on_ice_connection_state(s);
+  pc.on_ice_connection_state = [this, sp](ice::State st) {
+    Busy busy(*sp);
+    if (sp->removed_) return;
+    if (st == ice::State::Connected) sp->had_ice_path_ = true;
+    if (on_ice_connection_state) on_ice_connection_state(sp->id_, st);
   };
-  pc_->on_connection_state = [this](ConnectionState s) {
-    if (on_connection_state) on_connection_state(s);
-    // Step 31: media flows exactly while the connection is up. (Called from
-    // inside the PeerConnection: attaching and detaching are fine here,
-    // destroying the PeerConnection would not be.)
-    if (s == ConnectionState::Connected) start_video();
-    else if (s == ConnectionState::Failed || s == ConnectionState::Closed) stop_video();
+  pc.on_connection_state = [this, sp](ConnectionState st) {
+    Busy busy(*sp);
+    if (sp->removed_) return;  // our own close() while removing it
+    on_state(*sp, st);
   };
 }
 
-void LocalStreamer::send_offer() {
-  new_peer_connection();
+void LocalStreamer::on_state(Session& s, ConnectionState st) {
+  if (on_connection_state) on_connection_state(s.id_, st);  // the program hears it first
+  if (s.removed_) return;
+  switch (st) {
+    case ConnectionState::Connected:
+      // Step 31: media flows exactly while the connection is up. (Called from
+      // inside the PeerConnection: attaching and detaching are fine here,
+      // destroying the PeerConnection would not be.)
+      s.connected_ = true;
+      if (s.setup_timer_) loop_.cancel_timer(s.setup_timer_), s.setup_timer_ = 0;
+      start_video(s);
+      break;
+    case ConnectionState::Failed: {
+      stop_video(s);
+      // Step 38: a failed session frees its slot — when it cannot come back.
+      // DTLS refused, or ICE lost the path it had (consent): over. ICE that
+      // never found a path may still find one (a late candidate revives the
+      // checks), so that one waits for the setup deadline.
+      const dtls::Transport* d = s.pc_->dtls();
+      if ((d && d->state() == dtls::State::Failed) || s.had_ice_path_) remove(s, EndReason::Failed, true);
+      else log(s, "no path yet: waiting for more candidates until the setup deadline");
+      break;
+    }
+    case ConnectionState::Closed:
+      // We never get here for our own close() (removed_ is set before it):
+      // the viewer closed DTLS (close_notify). It hung up.
+      remove(s, EndReason::Hangup, true);
+      break;
+    default:
+      break;
+  }
+}
+
+void LocalStreamer::send(Session& s, Message m) {
+  if (s.removed_ || destroying_) return;
+  m.session = s.id_;
+  if (on_message) on_message(m);
+}
+
+// Take a session out. Safe from anywhere, including from inside its own
+// PeerConnection's callbacks (then it is busy, and destroyed from the loop).
+void LocalStreamer::remove(Session& s, EndReason reason, bool tell_viewer) {
+  if (s.removed_) return;
+  s.removed_ = true;  // first: from now on it sends nothing and ignores its callbacks
+  const SessionId id = s.id_;
+  if (s.setup_timer_) loop_.cancel_timer(s.setup_timer_), s.setup_timer_ = 0;
+  stop_video(s);  // also fine inside a callback: the frame bus is not the PeerConnection
+  log(s, std::string("session ends: ") + reason_name(reason));
+  std::unique_ptr<Session> owned;
+  auto it = sessions_.find(id);
+  if (it != sessions_.end() && it->second.get() == &s) {
+    owned = std::move(it->second);
+    sessions_.erase(it);
+  }
+  if (owned && owned->busy_ > 0) {
+    graveyard_.push_back(std::move(owned));
+    if (!reap_timer_) reap_timer_ = loop_.add_timer(0, [this] {
+      reap_timer_ = 0;
+      reap();
+    });
+  } else if (owned) {
+    bury(std::move(owned));
+  }
+  // LAST: these may run anything, also this streamer again (a signaling part
+  // that answers at once). The session is out of the table already.
+  if (on_session_ended) on_session_ended(id, reason);
+  if (tell_viewer && !destroying_) {
+    Message bye;
+    bye.type = MessageType::Bye;
+    bye.session = id;
+    bye.reason = reason;
+    if (on_message) on_message(bye);
+  }
+}
+
+void LocalStreamer::bury(std::unique_ptr<Session> s) {
+  if (s->setup_timer_) loop_.cancel_timer(s->setup_timer_), s->setup_timer_ = 0;
+  stop_video(*s);  // before the PeerConnection it sends through goes away
+  if (s->pc_) s->pc_->close();  // fires "closed": ignored, the session is removed
+}  // destroyed here
+
+void LocalStreamer::reap() {
+  std::vector<std::unique_ptr<Session>> dead;
+  dead.swap(graveyard_);
+  for (auto& s : dead) bury(std::move(s));
+}
+
+void LocalStreamer::start_video(Session& s) {
+  if (!video_bus_ || s.video_sender_ || !s.pc_) return;
+  std::optional<SendParameters> p = s.pc_->send_parameters("video");
+  if (!p) return log(s, "video: the negotiation left us nothing to send");
+  if (p->codec != "H264") return log(s, "video: the answer chose " + p->codec + ", we only have H264");
+
+  Session* sp = &s;  // stable: sessions live in unique_ptrs
+  PeerConnection* pc = s.pc_.get();
+  // Step 32: our RTCP for this stream. Its RTP clock is the sender's (the
+  // same capture-time mapping as the packets' timestamps).
+  rtp::RtcpReporter::Config rc;
+  rc.ssrc = p->ssrc;
+  rc.cname = p->cname;
+  rc.interval_ms = rtcp_interval_ms_;
+  s.rtcp_ = std::make_unique<rtp::RtcpReporter>(
+      loop_, rc, [pc](const uint8_t* packet, size_t len) { return pc->send_rtcp(packet, len); },
+      [sp](int64_t now_us) { return sp->video_sender_ ? sp->video_sender_->timestamp_for(now_us) : 0; });
+  s.rtcp_->on_log = [this, sp](const std::string& line) { log(*sp, line); };
+  rtp::RtcpReporter* rtcp = s.rtcp_.get();
+  // Step 34: the packets we sent, encrypted, for resending after a NACK. At
+  // most half the pacing rate may go to resends (loss often means congestion).
+  if (retransmission_on_) {
+    rtp::PacketHistory::Config hc;
+    hc.max_resend_bps = pacing_.enabled ? pacing_.rate_bps / 2 : 0;
+    s.history_ = std::make_unique<rtp::PacketHistory>(hc);
+  }
+  s.pacer_ = std::make_unique<rtp::Pacer>(loop_, pacing_, [this, sp, pc, rtcp](const uint8_t* packet, size_t len, bool resend) {
+    // An original: encrypted here, as it leaves (so sequence numbers and SRTP
+    // indexes stay in step), counted for our SR, kept for resending. A resend
+    // comes from the history, encrypted already: sent as it is.
+    const uint8_t* out = packet;
+    size_t out_len = len;
+    if (!resend) {
+      const int64_t t0 = platform::now_us();
+      if (!pc->protect_rtp(packet, len, sp->srtp_buf_)) return false;
+      sp->srtp_us_ += uint64_t(platform::now_us() - t0), sp->srtp_packets_++;
+      rtcp->on_rtp_sent(packet, len);
+      if (sp->history_)
+        sp->history_->store(uint16_t(packet[2] << 8 | packet[3]), sp->srtp_buf_.data(), sp->srtp_buf_.size(), EventLoop::now_ms());
+      out = sp->srtp_buf_.data();
+      out_len = sp->srtp_buf_.size();
+    }
+    // Step 33: simulated network loss, for testing recovery: the packet
+    // "leaves" (counted in our SR, as a real network loss would be) but never
+    // arrives. At RANDOM, one in N on average: the first version dropped
+    // exactly every Nth packet, and with N = 200 and a GOP of ~196 packets
+    // (an 80-packet keyframe + 29 small P-frames) it hit EVERY keyframe in a
+    // row — the picture never came back, and it looked like a Chrome bug.
+    // xorshift32 from a fixed seed: the same losses on every run.
+    uint32_t& rng = sp->drop_rng_;
+    if (drop_one_in_ > 0) {
+      rng ^= rng << 13, rng ^= rng >> 17, rng ^= rng << 5;
+    }
+    // (Resends can be lost too: then the viewer asks again after an RTT.)
+    if (drop_one_in_ > 0 && rng % drop_one_in_ == 0) {
+      sp->dropped_on_purpose_++, dropped_on_purpose_++;
+      return true;
+    }
+    bool ok = pc->send_srtp_packet(out, out_len);
+    if (ok && resend) sp->resends_sent_++;
+    return ok;
+  });
+  s.rtcp_->on_nack = [this, sp](const std::vector<uint16_t>& seqs) { nack(*sp, seqs); };
+
+  // Step 33: keyframe requests (PLI, FIR, joining) go through the limiter to the bus.
+  // Step 38: one encoder for every viewer: the keyframe one asks for, all get.
+  s.keyframes_ = std::make_unique<rtp::KeyframeRequests>(loop_, rtp::KeyframeRequests::Config{},
+                                                         [this] { video_bus_->request_keyframe(); });
+  s.rtcp_->on_keyframe_request = [this, sp](const char* what) { keyframe_request(*sp, what); };
+  rtp::VideoSender::Config vc;
+  vc.payload_type = p->payload_type;
+  vc.ssrc = p->ssrc;  // the receiver matches our packets to the m-line by it
+  rtp::Pacer* pacer = s.pacer_.get();
+  rtp::KeyframeRequests* keyframes = s.keyframes_.get();
+  s.video_sender_ = std::make_unique<rtp::VideoSender>(
+      vc, [pacer, keyframes](const uint8_t* packet, size_t len, const media::Frame& frame, bool last) {
+        pacer->enqueue(packet, len);
+        // Step 33: a keyframe is handed over; its last packet leaves once the
+        // queue ahead of it has drained at the pacing rate.
+        if (last && frame.keyframe) {
+          int64_t ms = pacer->rate() > 0 ? int64_t(pacer->queued_bytes() * 8000 / pacer->rate()) : 0;
+          keyframes->keyframe_sent(ms);
+        }
+      });
+  char line[200];
+  std::snprintf(line, sizeof line, "video: sending mid %s, payload type %u (%s %s), SSRC %08x, paced at %.1f Mbit/s%s",
+                p->mid.c_str(), unsigned(p->payload_type), p->codec.c_str(), p->fmtp.c_str(), unsigned(p->ssrc),
+                pacing_.rate_bps / 1e6, pacing_.enabled ? "" : " (pacing OFF)");
+  log(s, line);
+  video_bus_->attach(s.video_sender_.get());
+  s.rtcp_->start();
+  // The viewer can decode nothing before a keyframe. As the FIRST sink we
+  // just started the source, and a source starts with one. Joining a stream
+  // that already runs (other viewers, the recorder), we must ask for one —
+  // asking always would make a file source skip ahead, and an encoder send
+  // two keyframes in a row.
+  if (video_bus_->sink_count() > 1) keyframe_request(s, "join");
+}
+
+// Step 34: the viewer is missing these packets. Each one that the history
+// still has (and may resend) goes back into the pacer, ahead of new media.
+void LocalStreamer::nack(Session& s, const std::vector<uint16_t>& seqs) {
+  uint64_t& nack_messages_ = s.nack_messages_;
+  nack_messages_++;
+  if (!s.history_ || !s.pacer_) {
+    if (nack_messages_ <= 3) log(s, "nack: " + std::to_string(seqs.size()) + " packets asked for -> ignored (resending switched off)");
+    return;
+  }
+  const int64_t now = EventLoop::now_ms();
+  const int64_t rtt_ms = s.rtcp_ && s.rtcp_->remote().rtt_us >= 0 ? s.rtcp_->remote().rtt_us / 1000 : -1;
+  int resent = 0;
+  std::string other;
+  for (uint16_t seq : seqs) {
+    const Bytes* packet = nullptr;
+    rtp::PacketHistory::Verdict v = s.history_->request(seq, rtt_ms, now, &packet);
+    if (v == rtp::PacketHistory::Verdict::Resend) {
+      s.pacer_->enqueue(packet->data(), packet->size(), /*resend=*/true);
+      resent++;
+    } else if (other.size() < 120) {
+      other += " " + std::to_string(seq) + ": " + rtp::PacketHistory::verdict_name(v) + ";";
+    }
+  }
+  // The first ones, and any that could not be served, for learning; then quiet.
+  if (nack_messages_ <= 5 || (!other.empty() && nack_messages_ <= 50)) {
+    std::string first = std::to_string(seqs.front()) + (seqs.size() > 1 ? "..." + std::to_string(seqs.back()) : "");
+    log(s, "nack: viewer misses " + std::to_string(seqs.size()) + " (" + first + ") -> " + std::to_string(resent) + " resent" +
+        (rtt_ms >= 0 ? " (RTT " + std::to_string(rtt_ms) + " ms)" : "") + other);
+  }
+}
+
+// Step 33: one request, through the limiter, logged with what became of it.
+void LocalStreamer::keyframe_request(Session& s, const char* what) {
+  if (!s.keyframes_) return;
+  if (!keyframe_requests_on_) {
+    log(s, std::string("keyframe: ") + what + " from the viewer -> ignored (keyframe requests switched off)");
+    return;
+  }
+  int64_t rtt_ms = s.rtcp_ && s.rtcp_->remote().rtt_us >= 0 ? s.rtcp_->remote().rtt_us / 1000 : -1;
+  rtp::KeyframeRequests::Outcome o = s.keyframes_->request(rtt_ms);
+  // Every forwarded one; the others only at first (on a lossy link they come in dozens).
+  if (o == rtp::KeyframeRequests::Outcome::Forwarded || s.keyframes_->counters().requests <= 10)
+    log(s, std::string("keyframe: ") + what + (std::string(what) == "join" ? "" : " from the viewer") + " -> " +
+        rtp::KeyframeRequests::outcome_name(o) +
+        (rtt_ms >= 0 ? " (RTT " + std::to_string(rtt_ms) + " ms)" : ""));
+}
+
+void LocalStreamer::stop_video(Session& s) {
+  if (!s.video_sender_) return;
+  if (video_bus_) video_bus_->detach(s.video_sender_.get());
+  char line[256];
+  std::snprintf(line, sizeof line, "video: stopped after %llu frames, %llu packets (pacer: longest wait %lld ms, %llu dropped)",
+                (unsigned long long)s.video_sender_->frames(), (unsigned long long)s.video_sender_->packets(),
+                (long long)s.pacer_->max_wait_ms(), (unsigned long long)s.pacer_->dropped());
+  log(s, line);
+  // Step 32: last words while the connection is still up (on failure or
+  // close the send just fails): SR + SDES + BYE.
+  if (s.keyframes_) {
+    const rtp::KeyframeRequests::Counters& k = s.keyframes_->counters();
+    std::snprintf(line, sizeof line,
+                  "keyframe: %llu requests -> %llu passed on, %llu deferred, %llu already coming, %llu stale; "
+                  "%llu keyframes sent (slowest answer %lld ms); %llu packets dropped on purpose",
+                  (unsigned long long)k.requests, (unsigned long long)k.forwarded, (unsigned long long)k.deferred,
+                  (unsigned long long)k.already_coming, (unsigned long long)k.stale, (unsigned long long)k.keyframes,
+                  (long long)k.max_response_ms, (unsigned long long)s.dropped_on_purpose_);
+    log(s, line);
+  }
+  if (s.history_) {
+    const rtp::PacketHistory::Counters& h = s.history_->counters();
+    std::snprintf(line, sizeof line,
+                  "nack: %llu NACKs asked for %llu packets -> %llu resent (%llu sent), %llu not in the history, %llu too soon, "
+                  "%llu over budget; history peak %zu packets, %zu kB",
+                  (unsigned long long)s.nack_messages_, (unsigned long long)h.requested, (unsigned long long)h.resent,
+                  (unsigned long long)s.resends_sent_, (unsigned long long)h.not_found, (unsigned long long)h.too_soon,
+                  (unsigned long long)h.rate_limited, h.peak_packets, h.peak_bytes / 1024);
+    log(s, line);
+  }
+  bool bye = s.rtcp_->send_bye();
+  const rtp::RtcpReporter::Counters& rc = s.rtcp_->counters();
+  std::snprintf(line, sizeof line, "rtcp: %llu reports sent (%llu SR), %llu received (%llu blocks about us), BYE %s",
+                (unsigned long long)rc.sent, (unsigned long long)rc.sender_reports, (unsigned long long)rc.received,
+                (unsigned long long)rc.report_blocks, bye ? "sent" : "not sent (no connection)");
+  log(s, line);
+  s.video_sender_.reset();
+  s.pacer_.reset();  // cancels its timer; queued packets are dropped
+  s.rtcp_.reset();   // after the pacer, which counts into it
+  s.keyframes_.reset();
+  s.history_.reset();  // after the pacer, which stores into it
+}
+
+void LocalStreamer::send_offer(Session& s) {
+  Busy busy(s);
   std::string error;
-  auto offer = pc_->create_offer(&error);
-  if (!offer || !pc_->set_local_description(*offer, &error)) return log("cannot offer: " + error);
+  auto offer = s.pc_->create_offer(&error);
+  bool ok = offer && s.pc_->set_local_description(*offer, &error);
+  if (s.removed_) return;
+  if (!ok) {
+    log(s, "cannot offer: " + error);
+    return remove(s, EndReason::Failed, true);
+  }
   Message m;
   m.type = MessageType::Offer;
   m.sdp = offer->sdp;
   // The offer goes out BEFORE any candidate: set_local_description started the
   // gathering, but candidates are reported from the event loop, never from inside it.
-  if (on_message) on_message(m);
+  send(s, m);
+}
+
+void LocalStreamer::call(SessionId session) {
+  if (Session* s = admit(session)) send_offer(*s);
 }
 
 void LocalStreamer::handle(const Message& m) {
   std::string error;
+  // For a message that needs a session that is not there.
+  auto no_session = [&] {
+    if (++unknown_session_logs_ <= 10)
+      log(std::string(type_name(m.type)) + " for session " + std::to_string(m.session) + ", which does not exist: ignored");
+  };
   switch (m.type) {
     case MessageType::Offer: {
-      new_peer_connection();  // their offer replaces whatever we had
-      if (!pc_->set_remote_description({SdpType::Offer, m.sdp}, &error)) return log("offer rejected: " + error);
-      auto answer = pc_->create_answer(&error);
-      if (!answer || !pc_->set_local_description(*answer, &error)) return log("cannot answer: " + error);
+      Session* s = admit(m.session);  // their offer replaces what this viewer had
+      if (!s) return;
+      Busy busy(*s);
+      bool ok = s->pc_->set_remote_description({SdpType::Offer, m.sdp}, &error);
+      if (s->removed_) return;
+      if (!ok) {
+        log(*s, "offer rejected: " + error);
+        return remove(*s, EndReason::Failed, true);
+      }
+      auto answer = s->pc_->create_answer(&error);
+      ok = answer && s->pc_->set_local_description(*answer, &error);
+      if (s->removed_) return;
+      if (!ok) {
+        log(*s, "cannot answer: " + error);
+        return remove(*s, EndReason::Failed, true);
+      }
       Message out;
       out.type = MessageType::Answer;
       out.sdp = answer->sdp;
-      if (on_message) on_message(out);
+      send(*s, out);
       break;
     }
     case MessageType::RequestOffer:
-      send_offer();
+      call(m.session);
       break;
-    case MessageType::Answer:
-      if (!pc_) return log("answer, but there is no session: ignored");
-      if (!pc_->set_remote_description({SdpType::Answer, m.sdp}, &error)) return log("answer rejected: " + error);
-      log("negotiation complete");
+    case MessageType::Answer: {
+      Session* s = find(m.session);
+      if (!s) return no_session();
+      Busy busy(*s);
+      bool ok = s->pc_->set_remote_description({SdpType::Answer, m.sdp}, &error);
+      if (s->removed_) return;
+      if (!ok) {
+        log(*s, "answer rejected: " + error);
+        return remove(*s, EndReason::Failed, true);
+      }
+      log(*s, "negotiation complete");
       break;
-    case MessageType::Candidate:
-      if (!pc_) return log("candidate, but there is no session: ignored");
+    }
+    case MessageType::Candidate: {
+      Session* s = find(m.session);
+      if (!s) return no_session();
+      Busy busy(*s);
       // Not an error for the session: e.g. a browser's mDNS candidate, which we
       // cannot use (its address shows up later as peer-reflexive).
-      if (!pc_->add_ice_candidate(m.candidate, &error)) log("remote candidate skipped: " + error);
+      if (!s->pc_->add_ice_candidate(m.candidate, &error) && !s->removed_) log(*s, "remote candidate skipped: " + error);
       break;
+    }
     case MessageType::EndOfCandidates:
-      if (pc_) pc_->end_of_remote_candidates();
+      if (Session* s = find(m.session)) s->pc_->end_of_remote_candidates();
       break;
     case MessageType::Bye:
-      close_peer_connection();
+      // An unknown session: quiet (it ended already, from our side or theirs).
+      if (Session* s = find(m.session)) remove(*s, m.reason, false);
       break;
     case MessageType::IceServers:
       // For the sessions that START after this; a running one keeps its own.
@@ -360,7 +563,8 @@ void LocalStreamer::handle(const Message& m) {
           (m.policy == ice::TransportPolicy::All ? "all" : "relay"));
       break;
     case MessageType::Ready:
-      break;  // ours to send, not to receive
+    case MessageType::Hello:
+      break;  // between the bridges (pc/bridge.h), never for us
   }
 }
 

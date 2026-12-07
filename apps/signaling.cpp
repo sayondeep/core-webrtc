@@ -92,22 +92,27 @@ int main(int argc, char** argv) {
   auto tap = [](bool to_streamer, const pc::Message& m) {
     const char* arrow = to_streamer ? "viewer -> streamer" : "streamer -> viewer";
     if (m.type == pc::MessageType::Offer || m.type == pc::MessageType::Answer)
-      std::printf("%s  %s (%zu bytes of SDP, not read here)\n", arrow, pc::type_name(m.type), m.sdp.size());
+      std::printf("#%u %s  %s (%zu bytes of SDP, not read here)\n", unsigned(m.session), arrow, pc::type_name(m.type), m.sdp.size());
+    else if (m.type == pc::MessageType::Bye)
+      std::printf("#%u %s  bye (%s)\n", unsigned(m.session), arrow, pc::reason_name(m.reason));
     else
-      std::printf("%s  %s\n", arrow, pc::type_name(m.type));
+      std::printf("#%u %s  %s\n", unsigned(m.session), arrow, pc::type_name(m.type));
   };
   pc::connect(signaling, streamer, tap);
 
-  signaling.on_viewer_joined = [&] {
-    std::printf("viewer connected\n");
+  signaling.on_viewer_joined = [&](pc::SessionId id) {
+    std::printf("#%u viewer connected (%zu page(s) open)\n", unsigned(id), signaling.viewers());
     if (!call_on_connect) return;
     // Flow 3 in split form: we cannot call into the streamer, but we can ASK it.
     pc::Message req;
     req.type = pc::MessageType::RequestOffer;
+    req.session = id;
     tap(true, req);
     streamer.handle(req);
   };
-  signaling.on_viewer_left = [] { std::printf("viewer left\n"); };
+  signaling.on_viewer_left = [&](pc::SessionId id) {
+    std::printf("#%u viewer left (%zu page(s) open)\n", unsigned(id), signaling.viewers());
+  };
 
   if (!signaling.listen(port)) return 1;
   std::printf("signaling part: page on http://localhost:%u/call.html?role=viewer\n"

@@ -13,8 +13,36 @@
 // and each PeerConnection event into a Message: on_ice_candidate -> Candidate,
 // gathering complete -> EndOfCandidates.
 //
-// One viewer at a time for now: a new Offer or RequestOffer replaces the
-// session. (Several viewers at once: Step 38.)
+// Step 38 — SEVERAL VIEWERS. Every message names its session (pc/messages.h);
+// the streamer keeps a table of them, one Session per viewer, each with its
+// own PeerConnection, sender, pacer, RTCP, keyframe limiter and history:
+//
+//                          ┌> Session 17: VideoSender -> Pacer -> PeerConnection ~~> viewer A
+//   camera -> FrameBus ────┼> Session 18: VideoSender -> Pacer -> PeerConnection ~~> viewer B
+//            (one encoder) └> Session 23: ...
+//
+// One encoder for all: each viewer's sender packetizes the same frames (its
+// own SSRC, sequence numbers, SRTP keys), and a keyframe asked for by one
+// viewer goes to everybody.
+//
+//   - Offer / RequestOffer for a session we have: it is replaced (one viewer
+//     starting over). For a new one when the table is full (max_sessions):
+//     Bye{OutOfResources}, nothing created.
+//   - A session ENDS (and its slot is free) when signaling says Bye, or by
+//     itself, and then the streamer says Bye towards the viewer:
+//       DTLS failed, or ICE lost a path it had (consent)     -> Failed
+//       the viewer closed DTLS (close_notify)                -> Hangup
+//       not connected within the setup timeout               -> SetupTimeout
+//       the offer or answer could not be used                -> Failed
+//   - REMOVING one safely. peer_connection.h: never close or destroy a
+//     PeerConnection from inside one of its own callbacks; but a session may
+//     have to go exactly there (it failed; or a Bye arrives re-entrantly: we
+//     send a candidate, the WebSocket send fails, the harness reports the
+//     viewer gone, and handle(Bye) runs before on_ice_candidate returns).
+//     So each Session counts how deep we are inside its code (busy). Not
+//     busy: closed and destroyed at once. Busy: video stopped at once, the
+//     object moved to a graveyard and destroyed from the event loop a moment
+//     later, when nothing of it is on the stack.
 //
 // Step 31 — VIDEO. Given a frame bus (set_video), the streamer starts sending
 // the moment the connection is "connected" (ICE has a path AND DTLS made the
@@ -53,6 +81,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -90,8 +119,51 @@ bool use_profile_level_of(sdp::MediaCapability& video, const uint8_t* annex_b, s
 
 class LocalStreamer : public Streamer {
  public:
+  // One viewer's session (Step 38). Read-only from outside.
+  class Session {
+   public:
+    SessionId id() const { return id_; }
+    const PeerConnection* peer_connection() const { return pc_.get(); }
+    const rtp::VideoSender* video_sender() const { return video_sender_.get(); }
+    const rtp::Pacer* pacer() const { return pacer_.get(); }
+    const rtp::RtcpReporter* rtcp() const { return rtcp_.get(); }
+    const rtp::KeyframeRequests* keyframe_requests() const { return keyframes_.get(); }
+    const rtp::PacketHistory* packet_history() const { return history_.get(); }
+    uint64_t nack_messages() const { return nack_messages_; }
+    uint64_t resends_sent() const { return resends_sent_; }
+    double srtp_us_per_packet() const { return srtp_packets_ ? double(srtp_us_) / double(srtp_packets_) : 0; }
+    uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
+
+   private:
+    friend class LocalStreamer;
+    explicit Session(SessionId id) : id_(id) {}
+
+    SessionId id_;
+    Configuration config_;  // the device's, with this session's own SSRC and CNAME
+    std::unique_ptr<PeerConnection> pc_;
+    // Destroyed before pc_ (they send through it): see stop_video().
+    std::unique_ptr<rtp::RtcpReporter> rtcp_;           // Step 32. Before pacer_: the pacer counts into it
+    std::unique_ptr<rtp::KeyframeRequests> keyframes_;  // Step 33
+    std::unique_ptr<rtp::PacketHistory> history_;       // Step 34. Before pacer_: the pacer stores into it
+    std::unique_ptr<rtp::Pacer> pacer_;
+    std::unique_ptr<rtp::VideoSender> video_sender_;
+    Bytes srtp_buf_;  // the packet being sent, encrypted
+    uint64_t nack_messages_ = 0, resends_sent_ = 0;
+    uint64_t srtp_us_ = 0, srtp_packets_ = 0;  // Step 36
+    uint32_t drop_rng_ = 0x2545f491;            // Step 33: xorshift32 state, the same for every session
+    uint64_t dropped_on_purpose_ = 0;
+    // Step 38: lifetime.
+    int busy_ = 0;               // how many of our frames for this session are on the stack
+    bool removed_ = false;       // out of the table: no messages, no callbacks any more
+    bool had_ice_path_ = false;  // ICE was connected once (so "failed" means: path lost)
+    bool connected_ = false;     // "connected" was reached (the setup deadline is met)
+    EventLoop::TimerId setup_timer_ = 0;
+  };
+
   LocalStreamer(EventLoop& loop, Configuration config) : loop_(loop), config_(std::move(config)) {}
   ~LocalStreamer();
+  LocalStreamer(const LocalStreamer&) = delete;
+  LocalStreamer& operator=(const LocalStreamer&) = delete;
 
   // Step 31: where the video comes from, and how fast to pace it. Call before
   // the first session; the bus must outlive the streamer.
@@ -99,72 +171,104 @@ class LocalStreamer : public Streamer {
     video_bus_ = bus;
     pacing_ = pacing;
   }
-  const rtp::VideoSender* video_sender() const { return video_sender_.get(); }
-  const rtp::Pacer* pacer() const { return pacer_.get(); }
-  const rtp::RtcpReporter* rtcp() const { return rtcp_.get(); }  // Step 32
   // Step 32: how often to send SR (1 s, randomised 0.5-1.5x). Tests use less.
   void set_rtcp_interval_ms(int64_t ms) { rtcp_interval_ms_ = ms; }
   // Step 33: for testing recovery, lose RTP packets on purpose, at random, one in N on average (0: none).
+  // Every session draws from the same fixed seed: one viewer gets the same losses on every run.
   void set_loss_simulation(uint32_t one_in_n) { drop_one_in_ = one_in_n; }
   // Step 33: false = ignore the viewer's PLI / FIR (only to show what they are for).
   // Chrome sends PLI even when the SDP did not agree on it, so leaving them out
   // of the SDP is not enough to switch them off.
   void set_keyframe_requests(bool on) { keyframe_requests_on_ = on; }
-  const rtp::KeyframeRequests* keyframe_requests() const { return keyframes_.get(); }
   // Step 34: false = no history, NACKs ignored (to compare). Before the session.
   void set_retransmission(bool on) { retransmission_on_ = on; }
-  const rtp::PacketHistory* packet_history() const { return history_.get(); }
-  uint64_t nack_messages() const { return nack_messages_; }
-  uint64_t resends_sent() const { return resends_sent_; }
-  // Step 36: what SRTP costs here, measured where it happens: the average
-  // time to encrypt + sign one packet (microseconds), since the session began.
-  double srtp_us_per_packet() const { return srtp_packets_ ? double(srtp_us_) / double(srtp_packets_) : 0; }
-  uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }
+  // Step 38: how many viewers at once (default 3: what the P4 can encrypt, Step 36).
+  void set_max_sessions(size_t n) { max_sessions_ = n; }
+  size_t max_sessions() const { return max_sessions_; }
+  // Step 38: a session that is not "connected" this long after it began is ended (SetupTimeout).
+  void set_setup_timeout_ms(int64_t ms) { setup_timeout_ms_ = ms; }
 
   void handle(const Message& m) override;
 
-  // Start a call from our side, without being asked (flow 3: the camera offers).
-  void call() { send_offer(); }
+  // Start a call from our side, without being asked (flow 3: the camera offers),
+  // in the session the signaling part named.
+  void call(SessionId session = 0);
+
+  // Step 38: the sessions. A pointer is valid until the next message or loop turn.
+  const Session* session(SessionId id) const;
+  std::vector<SessionId> session_ids() const;
+  size_t session_count() const { return sessions_.size(); }
+  uint64_t sessions_refused() const { return refused_; }
+
+  // The FIRST session's (lowest id; nullptr / 0 with none): what a program
+  // or test with one viewer at a time reads.
+  const PeerConnection* peer_connection() const { return first() ? first()->peer_connection() : nullptr; }
+  const rtp::VideoSender* video_sender() const { return first() ? first()->video_sender() : nullptr; }
+  const rtp::Pacer* pacer() const { return first() ? first()->pacer() : nullptr; }
+  const rtp::RtcpReporter* rtcp() const { return first() ? first()->rtcp() : nullptr; }  // Step 32
+  const rtp::KeyframeRequests* keyframe_requests() const { return first() ? first()->keyframe_requests() : nullptr; }
+  const rtp::PacketHistory* packet_history() const { return first() ? first()->packet_history() : nullptr; }
+  uint64_t nack_messages() const { return first() ? first()->nack_messages() : 0; }
+  uint64_t resends_sent() const { return first() ? first()->resends_sent() : 0; }
+  // Step 36: what SRTP costs here, measured where it happens: the average
+  // time to encrypt + sign one packet (microseconds), since the session began.
+  double srtp_us_per_packet() const { return first() ? first()->srtp_us_per_packet() : 0; }
+  uint64_t dropped_on_purpose() const { return dropped_on_purpose_; }  // all sessions
 
   std::function<void(const std::string&)> on_log;
-  std::function<void(ice::State)> on_ice_connection_state;
-  std::function<void(ConnectionState)> on_connection_state;  // Step 20: ICE + DTLS
+  std::function<void(SessionId, ice::State)> on_ice_connection_state;
+  std::function<void(SessionId, ConnectionState)> on_connection_state;  // Step 20: ICE + DTLS
+  std::function<void(SessionId, EndReason)> on_session_ended;           // Step 38: removed, for whatever reason
 
-  const PeerConnection* peer_connection() const { return pc_.get(); }
   const Configuration& configuration() const { return config_; }
 
  private:
-  void new_peer_connection();
-  void close_peer_connection();
-  void send_offer();
-  void start_video();  // Step 31
-  void stop_video();
-  void keyframe_request(const char* what);  // Step 33
-  void nack(const std::vector<uint16_t>& seqs);  // Step 34
-  void log(const std::string& s) {
-    if (on_log) on_log(s);
+  // Marks a Session busy while one of our frames for it is on the stack.
+  struct Busy {
+    explicit Busy(Session& s) : s_(s) { s_.busy_++; }
+    ~Busy() { s_.busy_--; }
+    Session& s_;
+  };
+
+  const Session* first() const { return sessions_.empty() ? nullptr : sessions_.begin()->second.get(); }
+  Session* find(SessionId id);
+  Session* admit(SessionId id);  // a new session, or nullptr (refused: Bye{OutOfResources} sent)
+  void hook_up(Session& s);      // its PeerConnection's callbacks
+  void remove(Session& s, EndReason reason, bool tell_viewer);
+  void bury(std::unique_ptr<Session> s);  // close and destroy, now
+  void reap();                            // the graveyard, from the loop
+  void send(Session& s, Message m);       // stamped with the session; nothing once removed
+  void send_offer(Session& s);
+  void on_state(Session& s, ConnectionState st);
+  void start_video(Session& s);  // Step 31
+  void stop_video(Session& s);
+  void keyframe_request(Session& s, const char* what);  // Step 33
+  void nack(Session& s, const std::vector<uint16_t>& seqs);  // Step 34
+  void log(const std::string& line) {
+    if (on_log && !destroying_) on_log(line);
+  }
+  void log(const Session& s, const std::string& line) {
+    log(s.id_ == 0 ? line : "#" + std::to_string(s.id_) + " " + line);
   }
 
   EventLoop& loop_;
   Configuration config_;
-  std::unique_ptr<PeerConnection> pc_;
-  // Step 31. Destroyed before pc_ (they send through it): see stop_video().
+  std::map<SessionId, std::unique_ptr<Session>> sessions_;
+  std::vector<std::unique_ptr<Session>> graveyard_;  // removed while busy: destroyed by reap()
+  EventLoop::TimerId reap_timer_ = 0;
+  size_t max_sessions_ = 3;
+  int64_t setup_timeout_ms_ = 30000;
+  uint64_t refused_ = 0;
+  uint64_t unknown_session_logs_ = 0;
+  bool destroying_ = false;
+  // Step 31
   media::FrameBus* video_bus_ = nullptr;
   rtp::Pacer::Config pacing_;
   int64_t rtcp_interval_ms_ = 1000;
-  std::unique_ptr<rtp::RtcpReporter> rtcp_;  // Step 32. Before pacer_: the pacer counts into it
-  std::unique_ptr<rtp::KeyframeRequests> keyframes_;  // Step 33
-  std::unique_ptr<rtp::PacketHistory> history_;       // Step 34. Before pacer_: the pacer stores into it
-  bool retransmission_on_ = true;
-  Bytes srtp_buf_;  // the packet being sent, encrypted
-  uint64_t nack_messages_ = 0, resends_sent_ = 0;
-  uint64_t srtp_us_ = 0, srtp_packets_ = 0;  // Step 36
-  uint32_t drop_one_in_ = 0;
-  uint32_t drop_rng_ = 0x2545f491;  // xorshift32 state
+  bool retransmission_on_ = true;  // Step 34
+  uint32_t drop_one_in_ = 0;       // Step 33
   bool keyframe_requests_on_ = true;
   uint64_t dropped_on_purpose_ = 0;
-  std::unique_ptr<rtp::Pacer> pacer_;
-  std::unique_ptr<rtp::VideoSender> video_sender_;
 };
 
 }  // namespace wr::pc

@@ -359,7 +359,7 @@ TEST(a_late_joiner_gets_a_keyframe_at_once) {
   streamer.set_video(&bus, pacing);
   streamer.on_log = [&](const std::string& s) { log.push_back(s); };
   int64_t connected_ms = -1, picture_ms = -1;
-  streamer.on_connection_state = [&](pc::ConnectionState s) {
+  streamer.on_connection_state = [&](pc::SessionId, pc::ConnectionState s) {
     if (s == pc::ConnectionState::Connected) connected_ms = EventLoop::now_ms();
   };
   pc::PeerConnection viewer(loop, view);

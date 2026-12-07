@@ -72,27 +72,34 @@ int streamer_main(int argc, char** argv) {
   pc::Configuration config;
   config.media.push_back(pc::camera_video_capability());
   pc::LocalStreamer streamer(loop, config);
+  signaling.set_max_sessions(uint8_t(streamer.max_sessions()));  // told to the signaling side in Ready
   streamer.on_log = [](const std::string& s) { std::printf("   %s\n", s.c_str()); };
-  streamer.on_ice_connection_state = [&](ice::State s) {
-    if (s == ice::State::Connected) {
-      const ice::Agent* agent = streamer.peer_connection()->ice_agent();
-      std::printf("ICE CONNECTED: selected pair %s, we are %s\n", agent->describe(*agent->selected()).c_str(),
+  // Step 38: every line about a session says which one ("#4711").
+  streamer.on_ice_connection_state = [&](pc::SessionId id, ice::State s) {
+    const pc::LocalStreamer::Session* session = streamer.session(id);
+    const ice::Agent* agent = session && session->peer_connection() ? session->peer_connection()->ice_agent() : nullptr;
+    if (s == ice::State::Connected && agent && agent->selected()) {
+      std::printf("#%u ICE CONNECTED: selected pair %s, we are %s\n", unsigned(id), agent->describe(*agent->selected()).c_str(),
                   ice::role_name(agent->role()));
     } else if (s == ice::State::Failed) {
-      std::printf("ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n");
+      std::printf("#%u ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n", unsigned(id));
     }
   };
   // Step 20: "connected" = ICE has a path AND the DTLS handshake is done.
-  streamer.on_connection_state = [&](pc::ConnectionState s) {
-    const pc::PeerConnection* pc = streamer.peer_connection();
+  streamer.on_connection_state = [&](pc::SessionId id, pc::ConnectionState s) {
+    const pc::LocalStreamer::Session* session = streamer.session(id);
+    const pc::PeerConnection* pc = session ? session->peer_connection() : nullptr;
     const dtls::Transport* d = pc ? pc->dtls() : nullptr;
     if (s == pc::ConnectionState::Connected && d)
-      std::printf("DTLS CONNECTED (%s, %s): %s, %s, SRTP profile 0x%04x, handshake %lld ms\n", dtls::role_name(d->role()),
+      std::printf("#%u DTLS CONNECTED (%s, %s): %s, %s, SRTP profile 0x%04x, handshake %lld ms\n", unsigned(id), dtls::role_name(d->role()),
                   d->role() == dtls::Role::Client ? "we sent the ClientHello" : "the viewer sent the ClientHello",
                   d->result().version.c_str(), d->result().cipher_suite.c_str(), unsigned(d->result().srtp_profile),
                   static_cast<long long>(d->result().handshake_ms));
     else if (s == pc::ConnectionState::Failed)
-      std::printf("CONNECTION FAILED%s%s\n", d && !d->error().empty() ? ": " : "", d ? d->error().c_str() : "");
+      std::printf("#%u CONNECTION FAILED%s%s\n", unsigned(id), d && !d->error().empty() ? ": " : "", d ? d->error().c_str() : "");
+  };
+  streamer.on_session_ended = [&](pc::SessionId id, pc::EndReason why) {
+    std::printf("#%u SESSION ENDED (%s): %zu viewer(s) left\n", unsigned(id), pc::reason_name(why), streamer.session_count());
   };
 
   pc::connect(signaling, streamer, [](bool to_streamer, const pc::Message& m) {
@@ -100,14 +107,17 @@ int streamer_main(int argc, char** argv) {
     switch (m.type) {
       case pc::MessageType::Offer:
       case pc::MessageType::Answer:
-        std::printf("\n%s %s\n", arrow, pc::type_name(m.type));
+        std::printf("\n#%u %s %s\n", unsigned(m.session), arrow, pc::type_name(m.type));
         print_sdp(to_streamer ? "their SDP" : "our SDP", m.sdp);
         break;
       case pc::MessageType::Candidate:
-        std::printf("%s candidate %s\n", arrow, m.candidate.candidate.c_str());
+        std::printf("#%u %s candidate %s\n", unsigned(m.session), arrow, m.candidate.candidate.c_str());
+        break;
+      case pc::MessageType::Bye:
+        std::printf("#%u %s bye (%s)\n", unsigned(m.session), arrow, pc::reason_name(m.reason));
         break;
       default:
-        std::printf("%s %s\n", arrow, pc::type_name(m.type));
+        std::printf("#%u %s %s\n", unsigned(m.session), arrow, pc::type_name(m.type));
     }
   });
 

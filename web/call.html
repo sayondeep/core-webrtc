@@ -138,15 +138,24 @@ ws.onmessage = (e) => {
 async function onMessage(m) {
   log('<- ' + describe(m), 'in', m.sdp);
   switch (m.type) {
-    case 'welcome':       if (m.peers > 0) await peerPresent(); break;
+    case 'welcome':
+      // Step 38: a camera serves several pages; ours is this session (it changes with each new call).
+      if (m.session !== undefined) log('the camera calls this page session #' + m.session);
+      if (m.peers > 0) await peerPresent();
+      break;
     case 'peer-joined':   await peerPresent(); break;
     case 'offer':         await answerOffer(m); break;
     case 'answer':        await pc.setRemoteDescription(m); break;
     case 'candidate':     if (pc) await pc.addIceCandidate(m.candidate ?? undefined); break;
     case 'request-offer': if (role === 'camera') await sendOffer(); break;
     case 'bye':
+      // Step 38: the camera says why it ended the call.
+      if (m.reason === 'out-of-resources') log('the camera is busy: it already serves as many viewers as it can', 'bad');
+      else if (m.reason) log('the camera ended the call: ' + m.reason, m.reason === 'hangup' ? 'sys' : 'bad');
+      hangUp(false);
+      break;
     case 'peer-left':     hangUp(false); break;
-    case 'full':          log('this room already has two peers', 'bad'); break;
+    case 'full':          log('no room: too many pages are connected already', 'bad'); break;
   }
 }
 

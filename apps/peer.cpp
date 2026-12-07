@@ -26,6 +26,8 @@
 //   --drop N                           -> Step 33: lose one RTP packet in N on purpose, at random (recovery test)
 //   --no-pli                           -> Step 33: do not list PLI/FIR in the SDP and ignore them (to compare)
 //   --no-nack                          -> Step 34: do not list NACK in the SDP, keep no history, resend nothing
+//   --max-viewers N                    -> Step 38: serve at most N viewers at once (default 3); more pages
+//                                         may connect, the camera answers them "out-of-resources"
 //
 // Since Step 17a this file holds no WebRTC logic. It only WIRES two parts
 // (pc/parts.h) inside one program — the "together" flavour:
@@ -50,6 +52,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -133,6 +136,7 @@ int peer_main(int argc, char** argv) {
   uint32_t drop_one_in = 0;
   bool keyframe_requests = true;
   bool retransmission = true;  // Step 34
+  size_t max_viewers = 3;      // Step 38
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--call") == 0) call_on_connect = true;
     else if (std::strcmp(argv[i], "--no-stun") == 0) config.ice.stun_servers.clear();
@@ -145,6 +149,7 @@ int peer_main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--no-pace") == 0) pacing.enabled = false;
     else if (std::strcmp(argv[i], "--gop") == 0 && i + 1 < argc) gop = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--drop") == 0 && i + 1 < argc) drop_one_in = uint32_t(std::atoi(argv[++i]));
+    else if (std::strcmp(argv[i], "--max-viewers") == 0 && i + 1 < argc) max_viewers = size_t(std::atoi(argv[++i]));
     else if (std::strcmp(argv[i], "--no-pli") == 0) {
       auto& fb = config.media[0].codecs[0].rtcp_fb;
       fb.erase(std::remove_if(fb.begin(), fb.end(), [](const std::string& f) { return f != "nack"; }), fb.end());
@@ -263,31 +268,38 @@ int peer_main(int argc, char** argv) {
   streamer.set_video(&bus, pacing);
   streamer.set_keyframe_requests(keyframe_requests);
   streamer.set_retransmission(retransmission);
+  streamer.set_max_sessions(max_viewers);
   if (drop_one_in) {
     streamer.set_loss_simulation(drop_one_in);
     std::printf("video: losing one RTP packet in %u on purpose, at random (--drop)\n", unsigned(drop_one_in));
   }
   streamer.on_log = [](const std::string& s) { std::printf("   %s\n", s.c_str()); };
-  streamer.on_ice_connection_state = [&](ice::State s) {
-    if (s == ice::State::Connected) {
-      const ice::Agent* agent = streamer.peer_connection()->ice_agent();
-      std::printf("ICE CONNECTED: selected pair %s, we are %s\n", agent->describe(*agent->selected()).c_str(),
+  // Step 38: every line about a session says which one ("#4711").
+  streamer.on_ice_connection_state = [&](pc::SessionId id, ice::State s) {
+    const pc::LocalStreamer::Session* session = streamer.session(id);
+    const ice::Agent* agent = session && session->peer_connection() ? session->peer_connection()->ice_agent() : nullptr;
+    if (s == ice::State::Connected && agent && agent->selected()) {
+      std::printf("#%u ICE CONNECTED: selected pair %s, we are %s\n", unsigned(id), agent->describe(*agent->selected()).c_str(),
                   ice::role_name(agent->role()));
     } else if (s == ice::State::Failed) {
-      std::printf("ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n");
+      std::printf("#%u ICE FAILED: no working pair, or consent expired (the viewer is gone) -> stop sending\n", unsigned(id));
     }
   };
   // Step 20: "connected" = ICE has a path AND the DTLS handshake is done.
-  streamer.on_connection_state = [&](pc::ConnectionState s) {
-    const pc::PeerConnection* pc = streamer.peer_connection();
+  streamer.on_connection_state = [&](pc::SessionId id, pc::ConnectionState s) {
+    const pc::LocalStreamer::Session* session = streamer.session(id);
+    const pc::PeerConnection* pc = session ? session->peer_connection() : nullptr;
     const dtls::Transport* d = pc ? pc->dtls() : nullptr;
     if (s == pc::ConnectionState::Connected && d)
-      std::printf("DTLS CONNECTED (%s, %s): %s, %s, SRTP profile 0x%04x, handshake %lld ms\n", dtls::role_name(d->role()),
+      std::printf("#%u DTLS CONNECTED (%s, %s): %s, %s, SRTP profile 0x%04x, handshake %lld ms\n", unsigned(id), dtls::role_name(d->role()),
                   d->role() == dtls::Role::Client ? "we sent the ClientHello" : "the viewer sent the ClientHello",
                   d->result().version.c_str(), d->result().cipher_suite.c_str(), unsigned(d->result().srtp_profile),
                   static_cast<long long>(d->result().handshake_ms));
     else if (s == pc::ConnectionState::Failed)
-      std::printf("CONNECTION FAILED%s%s\n", d && !d->error().empty() ? ": " : "", d ? d->error().c_str() : "");
+      std::printf("#%u CONNECTION FAILED%s%s\n", unsigned(id), d && !d->error().empty() ? ": " : "", d ? d->error().c_str() : "");
+  };
+  streamer.on_session_ended = [&](pc::SessionId id, pc::EndReason why) {
+    std::printf("#%u SESSION ENDED (%s): %zu viewer(s) left\n", unsigned(id), pc::reason_name(why), streamer.session_count());
   };
 
   // ---- together: wire them, and watch every message that crosses ---------------------------------
@@ -296,36 +308,53 @@ int peer_main(int argc, char** argv) {
     switch (m.type) {
       case pc::MessageType::Offer:
       case pc::MessageType::Answer:
-        std::printf("\n%s %s\n", arrow, pc::type_name(m.type));
+        std::printf("\n#%u %s %s\n", unsigned(m.session), arrow, pc::type_name(m.type));
         print_sdp(to_streamer ? "their SDP" : "our SDP", m.sdp);
         break;
       case pc::MessageType::Candidate:
-        std::printf("%s candidate %s\n", arrow, m.candidate.candidate.c_str());
+        std::printf("#%u %s candidate %s\n", unsigned(m.session), arrow, m.candidate.candidate.c_str());
+        break;
+      case pc::MessageType::Bye:
+        std::printf("#%u %s bye (%s)\n", unsigned(m.session), arrow, pc::reason_name(m.reason));
         break;
       default:
-        std::printf("%s %s\n", arrow, pc::type_name(m.type));
+        std::printf("#%u %s %s\n", unsigned(m.session), arrow, pc::type_name(m.type));
     }
   });
 
-  signaling.on_viewer_joined = [&] {
-    std::printf("viewer connected\n");
-    if (call_on_connect) streamer.call();  // flow 3: the camera starts the session
+  signaling.on_viewer_joined = [&](pc::SessionId id) {
+    std::printf("#%u viewer connected (%zu page(s) open)\n", unsigned(id), signaling.viewers());
+    if (call_on_connect) streamer.call(id);  // flow 3: the camera starts the session
   };
-  signaling.on_viewer_left = [] { std::printf("viewer left\n"); };
+  signaling.on_viewer_left = [&](pc::SessionId id) {
+    std::printf("#%u viewer left (%zu page(s) open)\n", unsigned(id), signaling.viewers());
+  };
 
   // Once a second while video flows: what left, and what the pacer did.
-  uint64_t last_packets = 0, last_bytes = 0, last_frames = 0;
+  // Step 38: one block per session (counted per session id: a new
+  // session starts from 0), and the camera's own lines once.
+  struct Last {
+    uint64_t packets = 0, bytes = 0, frames = 0;
+  };
+  std::map<pc::SessionId, Last> last;
   std::function<void()> report = [&] {
-    if (const rtp::VideoSender* vs = streamer.video_sender()) {
-      const rtp::Pacer* pq = streamer.pacer();
-      std::printf("video: %3llu frames/s, %4llu packets/s, %6.0f kbit/s | pacer: queue %zu, longest wait %lld ms, "
+    bool any = false;
+    std::map<pc::SessionId, Last> now;
+    for (pc::SessionId id : streamer.session_ids()) {
+      const pc::LocalStreamer::Session* session = streamer.session(id);
+      const rtp::VideoSender* vs = session->video_sender();
+      if (!vs) continue;
+      any = true;
+      const Last& l = last[id];
+      const rtp::Pacer* pq = session->pacer();
+      std::printf("#%u video: %3llu frames/s, %4llu packets/s, %6.0f kbit/s | pacer: queue %zu, longest wait %lld ms, "
                   "biggest burst %zu packets in %lld ms, %llu refused by the socket | SRTP %.0f us per packet\n",
-                  (unsigned long long)(vs->frames() - last_frames), (unsigned long long)(vs->packets() - last_packets),
-                  (vs->bytes() - last_bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
+                  unsigned(id), (unsigned long long)(vs->frames() - l.frames), (unsigned long long)(vs->packets() - l.packets),
+                  (vs->bytes() - l.bytes) * 8 / 1000.0, pq->queued_packets(), (long long)pq->max_wait_ms(),
                   pq->max_burst(), (long long)pacing.interval_ms, (unsigned long long)pq->send_failures(),
-                  streamer.srtp_us_per_packet());
+                  session->srtp_us_per_packet());
       // Step 32: what the viewer's receiver reports say about our stream.
-      if (const rtp::RtcpReporter* rc = streamer.rtcp()) {
+      if (const rtp::RtcpReporter* rc = session->rtcp()) {
         const rtp::RtcpReporter::Remote& r = rc->remote();
         const rtp::RtcpReporter::Counters& n = rc->counters();
         if (r.valid)
@@ -337,18 +366,18 @@ int peer_main(int argc, char** argv) {
                       unsigned(r.highest_seq), (unsigned long long)n.sender_reports, (unsigned long long)n.received,
                       (unsigned long long)n.pli, (unsigned long long)n.nack_messages, (unsigned long long)n.twcc,
                       (unsigned long long)n.remb);
-        if (const rtp::KeyframeRequests* k = streamer.keyframe_requests())
+        if (const rtp::KeyframeRequests* k = session->keyframe_requests())
           std::printf("       keyframe: %llu requests -> %llu passed on (%llu deferred, %llu already coming, %llu stale), "
                       "%llu keyframes sent (last answer %lld ms after the request), %llu packets dropped on purpose\n",
                       (unsigned long long)k->counters().requests, (unsigned long long)k->counters().forwarded,
                       (unsigned long long)k->counters().deferred, (unsigned long long)k->counters().already_coming,
                       (unsigned long long)k->counters().stale, (unsigned long long)k->counters().keyframes,
                       (long long)k->counters().last_response_ms,
-                      (unsigned long long)streamer.dropped_on_purpose());
-        if (const rtp::PacketHistory* h = streamer.packet_history())
+                      (unsigned long long)session->dropped_on_purpose());
+        if (const rtp::PacketHistory* h = session->packet_history())
           std::printf("       nack: %llu NACKs, %llu packets asked for -> %llu resent, %llu not in the history, "
                       "%llu too soon, %llu over budget | history %zu packets, %zu kB\n",
-                      (unsigned long long)streamer.nack_messages(), (unsigned long long)h->counters().requested,
+                      (unsigned long long)session->nack_messages(), (unsigned long long)h->counters().requested,
                       (unsigned long long)h->counters().resent, (unsigned long long)h->counters().not_found,
                       (unsigned long long)h->counters().too_soon, (unsigned long long)h->counters().rate_limited,
                       h->packets(), h->bytes() / 1024);
@@ -356,6 +385,10 @@ int peer_main(int argc, char** argv) {
           std::printf("       rtcp: SR sent %llu, no report about our stream yet (RTCP in %llu)\n",
                       (unsigned long long)n.sender_reports, (unsigned long long)n.received);
       }
+      now[id] = Last{vs->packets(), vs->bytes(), vs->frames()};
+    }
+    last = now;  // ended sessions are forgotten
+    if (any) {
       if (camera_source)
         std::printf("       camera: %u frames, %u pictures dropped (loop behind), %u misses, %u keyframe requests, "
                     "%.1f ms dequeue -> frame%s\n",
@@ -371,9 +404,6 @@ int peer_main(int argc, char** argv) {
       if (encoder)
         std::printf("       encoder: %.1f ms to draw + encode the last picture, %u pictures dropped\n",
                     encoder->last_frame_us() / 1000.0, unsigned(encoder->frames_dropped()));
-      last_frames = vs->frames(), last_packets = vs->packets(), last_bytes = vs->bytes();
-    } else {
-      last_frames = last_packets = last_bytes = 0;
     }
     loop.add_timer(1000, report);
   };

@@ -12,6 +12,7 @@ Bytes encode(const Message& m) {
   ByteWriter w;
   w.u8(kWireVersion);
   w.u8(uint8_t(m.type));
+  w.u16(m.session);
   switch (m.type) {
     case MessageType::Offer:
     case MessageType::Answer:
@@ -34,10 +35,18 @@ Bytes encode(const Message& m) {
       }
       break;
     }
+    case MessageType::Bye:
+      w.u8(uint8_t(m.reason));
+      break;
+    case MessageType::Ready:
+      w.u32(m.epoch);
+      w.u8(m.max_sessions);
+      break;
+    case MessageType::Hello:
+      w.u32(m.epoch);
+      break;
     case MessageType::EndOfCandidates:
     case MessageType::RequestOffer:
-    case MessageType::Bye:
-    case MessageType::Ready:
       break;
   }
   return w.buffer();
@@ -64,10 +73,12 @@ std::optional<Message> decode(const uint8_t* data, size_t len, std::string* erro
   ByteReader r(data, len);
   uint8_t version = r.u8();
   uint8_t type = r.u8();
-  if (!r.ok()) return no("shorter than the 2-byte header");
+  if (!r.ok()) return no("shorter than the header");
   if (version != kWireVersion) return no("unknown wire version");
-
   Message m;
+  m.session = r.u16();
+  if (!r.ok()) return no("shorter than the header");
+
   switch (MessageType(type)) {
     case MessageType::Offer:
     case MessageType::Answer: {
@@ -94,10 +105,21 @@ std::optional<Message> decode(const uint8_t* data, size_t len, std::string* erro
       }
       break;
     }
+    case MessageType::Bye: {
+      uint8_t reason = r.u8();
+      // Only ever added to: a newer sender may know reasons we do not.
+      m.reason = reason <= uint8_t(EndReason::SetupTimeout) ? EndReason(reason) : EndReason::Unknown;
+      break;
+    }
+    case MessageType::Ready:
+      m.epoch = r.u32();
+      m.max_sessions = r.u8();
+      break;
+    case MessageType::Hello:
+      m.epoch = r.u32();
+      break;
     case MessageType::EndOfCandidates:
     case MessageType::RequestOffer:
-    case MessageType::Bye:
-    case MessageType::Ready:
       break;
     default:
       return no("unknown message type");
