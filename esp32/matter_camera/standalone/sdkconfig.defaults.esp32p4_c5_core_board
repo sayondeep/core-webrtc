@@ -8,12 +8,13 @@
 # ESP_WIFI_REMOTE_PATH pointing at esp-hosted-mcu v2.13.1 and esp-wifi-remote
 # 1.6.5 checkouts: see main/idf_component.yml):
 #   idf.py -B build_p4_c5 -D SDKCONFIG=sdkconfig.esp32p4_c5_core_board \
-#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
+#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;../../psram.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
 #     set-target esp32p4 build
 #
-# ../../mbedtls.defaults and ../../lwip.defaults are CoreRTC's (esp32/): what its
-# DTLS needs from Mbed TLS (DTLS-SRTP, writing the device's own certificate)
-# and enough sockets for its sessions.
+# ../../mbedtls.defaults, ../../lwip.defaults and ../../psram.defaults are
+# CoreRTC's (esp32/): what its DTLS needs from Mbed TLS (DTLS-SRTP, writing
+# the device's own certificate), enough sockets for its sessions, and PSRAM
+# for its ordinary allocations (see "PSRAM for malloc" below).
 #
 # The C5 runs esp-hosted slave firmware 2.13 with Wi-Fi AND the Bluetooth LE
 # controller (HCI over SDIO), using its PSRAM: esp32/c5_slave, see esp32/README.md.
@@ -71,3 +72,14 @@ CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
 #
 CONFIG_SPIRAM=y
 CONFIG_FREERTOS_HZ=1000
+
+#
+# PSRAM for malloc. The base config lets only code that ASKS for PSRAM use it
+# (SPIRAM_USE_CAPS_ALLOC; Matter does, CHIP_MEM_ALLOC_MODE_EXTERNAL). CoreRTC's
+# plain new/malloc then all landed in ~225 KiB of internal RAM: frame copies
+# (a 1080p keyframe ~200 kB), the pacer queue, the resend history (~600 kB at
+# 4 Mbit/s). The first frames after "connected" exhausted it: std::bad_alloc,
+# abort() on the camera's core. With malloc allowed into PSRAM, psram.defaults'
+# policy applies: everything to PSRAM first, 128 KiB internal kept for DMA.
+#
+CONFIG_SPIRAM_USE_MALLOC=y
