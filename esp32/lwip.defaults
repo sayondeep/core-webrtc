@@ -11,3 +11,10 @@
 # measured): the IDF default, 10, leaves no room for the peaks. 16 does; a
 # socket slot costs little until a socket is open.
 CONFIG_LWIP_MAX_SOCKETS=16
+
+# Step 38b: sendto() runs lwIP in the CALLER's task, under a lock, instead of
+# posting the packet to the tcpip task and waiting for it: two task switches
+# fewer per packet. Measured on the peer (P4, 3 viewers at ~2.4 Mbit/s):
+# 258 -> 208 us per packet handed to the socket, the tcpip task's ~6 % of a
+# core gone, core 0 57 -> 54 %.
+CONFIG_LWIP_TCPIP_CORE_LOCKING=y
