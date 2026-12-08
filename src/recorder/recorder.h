@@ -94,6 +94,13 @@ struct RecorderConfig {
   // On the recorder's thread when a clip needs a keyframe now (e.g. FrameBus::request_keyframe()).
   // Without it, a clip begins at the next keyframe the encoder makes on its own.
   std::function<void()> on_keyframe_needed;
+  // C1.25c — during a clip, also ask for a keyframe ahead of every multiple of this since the
+  // clip's first frame (give the segment duration): each segment then starts on its grid point,
+  // not at whatever keyframe the encoder makes after it, so a manifest that states one nominal
+  // duration is exact (players that seek by it land where the media is). 0: only the clip's first
+  // keyframe is asked for. Asked `keyframe_lead_ms` early: about the encoder's reaction time.
+  int64_t keyframe_every_ms = 0;
+  int64_t keyframe_lead_ms = 80;
   size_t frame_queue_bytes = 4u << 20;
   std::function<int64_t()> utc_now_ms;  // empty: the system clock
   EventLoop* loop = nullptr;        // run on this loop (its thread); null: the recorder's own thread
@@ -235,6 +242,7 @@ class Recorder {
   EventLoop::TimerId clip_timer_ = 0;
   int64_t first_capture_us_ = 0;
   int64_t last_capture_us_ = 0;
+  int64_t next_keyframe_us_ = 0;  // keyframe_every_ms: the next grid point to ask a keyframe for
   int64_t utc0_ = 0;
   size_t problems_seen_ = 0;
   uint64_t reported_drops_ = 0;

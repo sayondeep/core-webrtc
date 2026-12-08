@@ -521,6 +521,37 @@ TEST(recorder_clip_waits_for_a_keyframe_that_was_not_made_on_request) {
   CHECK_EQ(r.rec->stats().frames, uint64_t(15));
 }
 
+// C1.25c: keyframes asked for at every segment boundary — segments start on their grid points,
+// not at whatever keyframe the encoder makes after them (here every 1.5 s against 1 s segments).
+TEST(recorder_clip_asks_for_a_keyframe_at_every_segment_boundary) {
+  for (bool align : {false, true}) {
+    ClipRig r([align](RecorderConfig& c) {
+      if (align) c.keyframe_every_ms = 1000, c.keyframe_lead_ms = 34;  // one frame ahead: this camera obeys at once
+    });
+    r.camera.gop = 45;
+    r.rec->begin_clip(3000);
+    r.run();
+    for (int i = 0; i < 100; i++) {  // frame by frame: the camera sees each request before its next frame
+      r.camera.push(1);
+      r.run(1);
+    }
+    r.run(20);
+    CHECK_EQ(r.rec->stats().frames, uint64_t(90));
+    // The clip's own keyframe, then one ahead of 1 s and of 2 s; none for 3 s (the clip ends there).
+    CHECK_EQ(r.camera.requests, align ? 3 : 1);
+    r.rec->stop(3000);
+    run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
+    const auto& store = r.server.server.store;
+    if (align) {
+      // Cut at 1 s and 2 s exactly: three segments of 30 frames.
+      for (int n = 1; n <= 3; n++) CHECK(store.count("clip_1/video/segment-" + std::to_string(n) + ".cmfv") == 1);
+    } else {
+      // Cut at the encoder's 1.5 s keyframe: two segments (1.5 s each), numbered by their slots.
+      CHECK(store.count("clip_1/video/segment-3.cmfv") == 0);
+    }
+  }
+}
+
 TEST(recorder_clip_ends_on_request_is_cancelled_or_ended_by_the_clock) {
   // end_clip() before the keyframe came: cancelled. After: ended.
   {

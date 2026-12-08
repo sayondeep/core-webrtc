@@ -189,6 +189,50 @@ TEST(dash_timeline_says_where_a_segment_is_missing) {
   }
 }
 
+// C1.25c: mimeType also on the Representation, as FFmpeg writes it; our parser
+// (and any player) reads the same Representation.
+TEST(dash_mime_type_on_the_representation_too) {
+  MpdConfig c = video();
+  c.mime_type_on_representation = true;
+  MpdWriter w(c);
+  w.add_segment(0, 180000);
+  std::string text, error;
+  CHECK(w.write(MpdType::static_presentation, SegmentTiming::nominal_duration, 0, text, &error));
+  CHECK(text.find("<Representation id=\"" + c.representation_id + "\" mimeType=\"video/mp4\"") != std::string::npos);
+  CHECK(text.find("<AdaptationSet id=\"0\" contentType=\"video\" mimeType=\"video/mp4\"") != std::string::npos);
+  auto mpd = parse_mpd(text);
+  CHECK(mpd && mpd->periods.size() == 1 && mpd->periods[0].sets[0].representations.size() == 1);
+}
+
+// C1.25c: a nominal MPD only as exact as nominal_max_offset allows (a seeking player lands by it).
+TEST(dash_nominal_duration_refused_beyond_the_allowed_offset) {
+  MpdConfig c = video();
+  c.nominal_duration = 180000;  // 2 s at 90 kHz
+  c.nominal_max_offset = 3000;  // one frame at 30 fps
+  {
+    MpdWriter w(c);
+    w.add_segment(0, 183000);       // the second starts one frame late: allowed
+    w.add_segment(183000, 177000);
+    std::string text, error;
+    CHECK(w.write(MpdType::static_presentation, SegmentTiming::nominal_duration, 0, text, &error));
+  }
+  {
+    MpdWriter w(c);
+    w.add_segment(0, 186000);       // two frames late: refused, with the reason
+    w.add_segment(186000, 174000);
+    std::string text, error;
+    CHECK(!w.write(MpdType::static_presentation, SegmentTiming::nominal_duration, 0, text, &error));
+    CHECK(error.find("more than 3000 ticks") != std::string::npos);
+    CHECK(w.write(MpdType::static_presentation, SegmentTiming::timeline, 0, text, &error));  // the timeline still can
+  }
+  c.nominal_max_offset = 0;  // the default: half a duration
+  MpdWriter w(c);
+  w.add_segment(0, 186000);
+  w.add_segment(186000, 174000);
+  std::string text, error;
+  CHECK(w.write(MpdType::static_presentation, SegmentTiming::nominal_duration, 0, text, &error));
+}
+
 TEST(dash_presentation_time_offset_starts_the_period_at_the_first_tfdt) {
   // A recording whose media clock starts at 10 s (as Apple's HLS example does).
   MpdConfig c = video();

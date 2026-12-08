@@ -86,6 +86,11 @@ size_t count(const std::string& text, const std::string& what) {
 TEST(ingest_names_relative_paths_and_types) {
   CHECK_EQ(expand("$RepresentationID$/segment-$Number$.cmfv", "video", 7), "video/segment-7.cmfv");
   CHECK_EQ(expand("$Time$.m4s", "x", 1), "$Time$.m4s");  // unknown: left alone (validate() refuses it)
+  // C1.25c: only the id; $Number$ stays for the player.
+  CHECK_EQ(expand_id("$RepresentationID$/segment_$Number$.m4s", "video"), "video/segment_$Number$.m4s");
+  CHECK_EQ(expand_id("$RepresentationID$/$RepresentationID$.init", "cam"), "cam/cam.init");
+  CHECK_EQ(expand_id("$RepresentationID$.m4s", "$RepresentationID$"), "$RepresentationID$.m4s");  // no endless loop
+  CHECK_EQ(expand_id("init.mp4", "video"), "init.mp4");
 
   CHECK_EQ(relative_path("video.m3u8", "video/init.cmfv"), "video/init.cmfv");
   CHECK_EQ(relative_path("session_1/video/index.m3u8", "session_1/video/segment_1001.m4s"), "segment_1001.m4s");
@@ -189,6 +194,32 @@ TEST(ingest_refuses_track_ids_whose_files_would_collide) {
   CHECK(!s.start(0, kNow, &error));
   CHECK(error.find("too coarse") != std::string::npos);
   CHECK(r.list.empty());  // refused before anything went out
+}
+
+// C1.25c: the MPD with the track's id written into its templates; the files keep
+// their names. An id that would read as a variable cannot get in at all.
+TEST(ingest_mpd_names_expanded_changes_the_mpd_not_the_files) {
+  Recorder r;
+  std::string error;
+  IngestConfig c = config(Interface::dash);
+  c.mpd_names_expanded = true;
+  IngestSession s(c, r);
+  CHECK(s.add_track(track("cam"), &error));
+  CHECK(record(s, 1, &error));
+  CHECK_EQ(error, "");
+  bool init_sent = false;
+  for (const auto& p : r.paths()) init_sent = init_sent || p == "cam/init.cmfv";
+  CHECK(init_sent);
+  if (r.list.empty()) return;
+  const std::string last = r.text(r.list.size() - 1);
+  CHECK(last.find("initialization=\"cam/init.cmfv\"") != std::string::npos);
+  CHECK(last.find("media=\"cam/segment-$Number$.cmfv\"") != std::string::npos);
+  CHECK(last.find("$RepresentationID$") == std::string::npos);
+
+  Recorder r2;
+  IngestSession s2(c, r2);
+  CHECK(!s2.add_track(track("a$Number$"), &error));
+  CHECK(error.find("letters, digits") != std::string::npos);
 }
 
 // DASH-IF §6.2: Interface-1 — the MPD first (it names the tracks), then the
@@ -380,6 +411,52 @@ TEST(ingest_dash_updates_the_live_mpd_after_every_segment) {
         std::string::npos);
   CHECK(r.text(6).find("type=\"static\"") != std::string::npos);
   CHECK(r.text(6).find("<S t=\"0\" d=\"90000\" r=\"2\"/>") != std::string::npos);  // three segments of 1 s
+}
+
+// C1.25c: the last MPD as FFmpeg writes it — one nominal duration, mimeType on the
+// Representation — when the segments allow it; else it keeps its timeline.
+TEST(ingest_dash_final_mpd_nominal_when_the_segments_allow_it) {
+  Recorder r;
+  std::string error;
+  IngestConfig c = config(Interface::dash);
+  c.mpd_final_nominal = true;
+  c.mpd_mime_on_representation = true;
+  IngestSession s(c, r);
+  CHECK(s.add_track(track("video"), &error));
+  CHECK(record(s, 1, &error));  // three segments of exactly 1 s
+  CHECK_EQ(error, "");
+  if (r.list.empty()) return;
+  const std::string last = r.text(r.list.size() - 1);
+  CHECK(last.find("type=\"static\"") != std::string::npos);
+  CHECK(last.find("duration=\"90000\"") != std::string::npos);
+  CHECK(last.find("<SegmentTimeline>") == std::string::npos);
+  CHECK(last.find("mediaPresentationDuration=\"PT3.000S\"") != std::string::npos);
+  CHECK(last.find("<Representation id=\"video\" mimeType=\"video/mp4\"") != std::string::npos);
+
+  // A keyframe every 1.667 s under 1 s segments: the second starts 0.667 s from its place.
+  Recorder r2;
+  IngestSession s2(c, r2);
+  CHECK(s2.add_track(track("video"), &error));
+  CHECK(record(s2, 1, &error, 150, 50));
+  CHECK_EQ(error, "");
+  if (r2.list.empty()) return;
+  const std::string last2 = r2.text(r2.list.size() - 1);
+  CHECK(last2.find("type=\"static\"") != std::string::npos);
+  CHECK(last2.find("<SegmentTimeline>") != std::string::npos);
+  CHECK(last2.find("<S t=\"0\" d=\"150000\" r=\"2\"/>") != std::string::npos);
+
+  // A keyframe every 1.1 s: the second segment starts 0.1 s (three frames) late — DASH would still
+  // allow it, a seeking player would skip 0.1 s: the timeline.
+  Recorder r3;
+  IngestSession s3(c, r3);
+  CHECK(s3.add_track(track("video"), &error));
+  CHECK(record(s3, 1, &error, 90, 33));
+  CHECK_EQ(error, "");
+  if (r3.list.empty()) return;
+  const std::string last3 = r3.text(r3.list.size() - 1);
+  CHECK(last3.find("<SegmentTimeline>") != std::string::npos);
+  CHECK(s3.problems().size() == 1 && s3.problems()[0].find("the last MPD has a timeline") != std::string::npos);
+  CHECK(s.problems().empty());  // the exact one: nominal, nothing to report
 }
 
 // DASH, start and end: a live MPD with one nominal duration first (players

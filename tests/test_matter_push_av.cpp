@@ -3,6 +3,7 @@
 // examples (PushAVStreamTransport.adoc, "S:line"), paths relative to the
 // publishing point. The spec's examples with audio wait for audio (C1.28).
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -204,12 +205,39 @@ TEST(matter_dash_manifest_dynamic_first_static_last) {
   CHECK(r.text(0).find("type=\"dynamic\"") != std::string::npos);
   CHECK(r.text(0).find("<SegmentTemplate") != std::string::npos);
   CHECK(r.text(0).find("startNumber=\"1001\"") != std::string::npos);
-  // The templates as a player reads them; $RepresentationID$ is the track name.
-  CHECK(r.text(0).find("media=\"$RepresentationID$/segment_$Number$.m4s\"") != std::string::npos);
-  CHECK(r.text(0).find("initialization=\"$RepresentationID$/$RepresentationID$.init\"") != std::string::npos);
+  // C1.25c: the track name written in, as upstream's camera does (SmartThings matches names
+  // literally); $Number$ stays for the player.
+  CHECK(r.text(0).find("media=\"video/segment_$Number$.m4s\"") != std::string::npos);
+  CHECK(r.text(0).find("initialization=\"video/video.init\"") != std::string::npos);
+  CHECK(r.text(5).find("media=\"video/segment_$Number$.m4s\"") != std::string::npos);
+  CHECK(r.text(5).find("initialization=\"video/video.init\"") != std::string::npos);
+  CHECK(r.text(5).find("$RepresentationID$") == std::string::npos);
   CHECK(r.text(0).find("<Representation id=\"video\"") != std::string::npos);
   CHECK(r.text(5).find("type=\"static\"") != std::string::npos);
   CHECK(r.text(5).find("<S t=\"0\" d=\"90000\" r=\"2\"/>") != std::string::npos);
+
+  // C1.25c, upstream_style: the last MPD as upstream's camera uploads it (FFmpeg): one nominal
+  // duration, no timeline, mimeType on the Representation.
+  Recorder u;
+  TransportConfig uc = config(CmafInterface::interface2_dash);
+  uc.upstream_style = true;
+  Transport ut(uc, u);
+  CHECK(record(ut, 1, 3, &error));
+  if (u.list.size() != 6) return;
+  CHECK(u.text(5).find("type=\"static\"") != std::string::npos);
+  CHECK(u.text(5).find("duration=\"90000\"") != std::string::npos);
+  CHECK(u.text(5).find("<SegmentTimeline>") == std::string::npos);
+  CHECK(u.text(5).find("<Representation id=\"video\" mimeType=\"video/mp4\"") != std::string::npos);
+  CHECK(u.text(5).find("initialization=\"video/video.init\"") != std::string::npos);
+  // ... and a sidx in each segment (upstream_style), none in the spec's form.
+  auto has_sidx = [](const std::vector<uint8_t>& b) {
+    const char k[] = {'s', 'i', 'd', 'x'};
+    return std::search(b.begin(), b.end(), k, k + 4) != b.end();
+  };
+  for (size_t i = 2; i <= 4; i++) {
+    CHECK(has_sidx(u.list[i].body));
+    CHECK(!has_sidx(r.list[i].body));
+  }
 }
 
 TEST(matter_trigger_starts_a_new_session_at_the_next_segment) {

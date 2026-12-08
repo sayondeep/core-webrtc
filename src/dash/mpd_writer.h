@@ -79,6 +79,9 @@ struct MpdConfig {
   std::string adaptation_set_id = "0";
   std::string representation_id = "video";
   std::string mime_type = "video/mp4";
+  // C1.25c: mimeType also on the Representation (the AdaptationSet keeps it), as FFmpeg writes it.
+  // Valid either way; a receiver that reads only the Representation's own attributes needs it.
+  bool mime_type_on_representation = false;
   std::string codecs;                 // RFC 6381: "avc1.42C01F"
   uint32_t bandwidth = 0;             // bits per second: the encoder's (peak) bitrate
   uint32_t width = 0, height = 0;     // 0 = not stated
@@ -91,6 +94,11 @@ struct MpdConfig {
   uint64_t start_number = 1;          // $Number$ of the first segment
   uint64_t presentation_time_offset = 0;  // the media time at the Period's start: the first tfdt
   uint64_t nominal_duration = 0;      // ticks; needed for SegmentTiming::nominal_duration
+  // With a nominal duration and segments written: how far (ticks) a segment may start from its
+  // nominal place. 0: half a duration, DASH's limit (a player still fetches the right segment
+  // when it plays through). A player that SEEKS by the nominal places skips media up to that far
+  // (C1.25c, dash.js): one frame keeps a nominal MPD exact enough to seek by.
+  uint64_t nominal_max_offset = 0;
 
   // Live (dynamic) only.
   int64_t availability_start_ms = 0;  // UTC wall-clock time of the Period's start; required

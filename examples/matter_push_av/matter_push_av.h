@@ -81,6 +81,18 @@ struct TransportConfig {
   //    "resend objects that got 400/403" turn one refusal into two. Set: neither (UploadRules).
   //    The spec's upload order (S:142) describes the normal flow; it says nothing about retries.
   bool reference_server = false;
+  // C1.25c — segments and MPD as upstream's Linux camera uploads them (FFmpeg's DASH muxer with
+  // +cmaf+dash, use_timeline=0), for receivers built against that camera:
+  //  - a sidx in every (unchunked) segment, styp brand msix (SegmenterConfig::index);
+  //  - mimeType also on the Representation (IngestConfig::mpd_mime_on_representation);
+  //  - with upstream_nominal: the last DASH MPD with one nominal segment duration instead of
+  //    S:158's SegmentTimeline (IngestConfig::mpd_final_nominal) — only when every segment starts
+  //    within a frame of its nominal place; else the timeline.
+  // SmartThings: without the sidx its server refuses segments ("duration could not be parsed");
+  // the spec's MPD alone it cannot serve ("segment had no definition in the mpd"); all three
+  // together it plays. Off: the spec and DASH-IF as written.
+  bool upstream_style = false;
+  bool upstream_nominal = true;
 };
 
 constexpr uint32_t kFirstSegment = 1001;  // S:95: every track of every session starts here

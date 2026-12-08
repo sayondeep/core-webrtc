@@ -106,9 +106,11 @@ bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, st
     for (size_t k = 0; k < segments_.size(); k++) {
       const uint64_t place = pto + (c.start_number + k - start_number) * c.nominal_duration, start = segments_[k].start;
       const uint64_t off = start > place ? start - place : place - start;
-      if (2 * off > c.nominal_duration)
+      if (c.nominal_max_offset ? off > c.nominal_max_offset : 2 * off > c.nominal_duration)
         return fail(error, "segment " + std::to_string(c.start_number + k) + " starts " + std::to_string(off) +
-                               " ticks from its nominal place: more than half a duration — use a timeline");
+                               " ticks from its nominal place: more than " +
+                               (c.nominal_max_offset ? std::to_string(c.nominal_max_offset) + " ticks" : std::string("half a duration")) +
+                               " — use a timeline");
     }
   }
 
@@ -147,7 +149,9 @@ bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, st
   std::string content_type = c.mime_type.substr(0, c.mime_type.find('/'));
   s += "  <AdaptationSet" + attribute("id", c.adaptation_set_id) + attribute("contentType", content_type) +
        attribute("mimeType", c.mime_type) + " segmentAlignment=\"true\" startWithSAP=\"1\">\n";
-  s += "   <Representation" + attribute("id", c.representation_id) + attribute("codecs", c.codecs) + attribute("bandwidth", c.bandwidth);
+  s += "   <Representation" + attribute("id", c.representation_id);
+  if (c.mime_type_on_representation) s += attribute("mimeType", c.mime_type);
+  s += attribute("codecs", c.codecs) + attribute("bandwidth", c.bandwidth);
   if (c.width && c.height) s += attribute("width", c.width) + attribute("height", c.height);
   if (c.frame_rate_milli)
     s += attribute("frameRate", c.frame_rate_milli % 1000 == 0 ? std::to_string(c.frame_rate_milli / 1000)

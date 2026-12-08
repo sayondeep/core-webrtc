@@ -172,6 +172,8 @@ std::string relative_path(const std::string& from, const std::string& path);
 
 // Replace $RepresentationID$ and $Number$ in a name template.
 std::string expand(const std::string& name_template, const std::string& representation_id, uint64_t number);
+// Replace only $RepresentationID$: "$RepresentationID$/segment_$Number$.m4s" -> "video/segment_$Number$.m4s".
+std::string expand_id(const std::string& name_template, const std::string& representation_id);
 
 // Where each file goes. Every name is relative to the publishing point and
 // starts with `prefix`.
@@ -213,6 +215,24 @@ struct IngestConfig {
   // Interface-1: post the MPD first, so the receiver learns the tracks and the
   // names (DASH-IF §6.2.2: SHOULD). It is not updated later.
   bool cmaf_mpd = true;
+  // C1.25c — the MPD's SegmentTemplate with the track's id written in
+  // (initialization="video/video.init", media="video/segment_$Number$.m4s") instead
+  // of $RepresentationID$. The files keep their names; for a player both are the
+  // same. Some receivers read the MPD to learn which files belong to a recording
+  // and compare names literally, and refuse a segment "with no definition in the
+  // MPD" otherwise. (A track id has no '$': add_track() allows letters,
+  // digits and - . _ only, so the written-in id never reads as a variable.)
+  bool mpd_names_expanded = false;
+  // C1.25c — the last (static) MPD with one nominal segment duration
+  // (SegmentTemplate@duration) instead of a SegmentTimeline, as FFmpeg writes it
+  // (use_timeline=0) — only if every segment starts within one frame of its
+  // nominal place (a player that seeks by it lands where the media is): else the
+  // MPD keeps its timeline. Keyframes on the grid make it exact
+  // (RecorderConfig::keyframe_every_ms).
+  bool mpd_final_nominal = false;
+  // C1.25c — mimeType also on the Representation (the AdaptationSet keeps it), as FFmpeg writes it,
+  // for receivers that read only the Representation's own attributes.
+  bool mpd_mime_on_representation = false;
   // Interface-2.
   ManifestUpdates manifest_updates = ManifestUpdates::every_segment;
   hls::PlaylistType playlist_type = hls::PlaylistType::event;        // while the recording grows

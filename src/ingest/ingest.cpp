@@ -177,6 +177,14 @@ std::string expand(const std::string& name_template, const std::string& represen
   return out;
 }
 
+std::string expand_id(const std::string& name_template, const std::string& representation_id) {
+  static const std::string kId = "$RepresentationID$";
+  std::string out = name_template;
+  for (size_t at = out.find(kId); at != std::string::npos; at = out.find(kId, at + representation_id.size()))
+    out.replace(at, kId.size(), representation_id);
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // The session
 // ---------------------------------------------------------------------------
@@ -442,7 +450,13 @@ bool IngestSession::send_playlist(Track& t, bool final) {
 //   final         static, a timeline of every segment
 bool IngestSession::send_mpd(bool live_nominal, bool final) {
   std::string text, why;
-  bool ok = final          ? mpd_->write(dash::MpdType::static_presentation, dash::SegmentTiming::timeline, now_utc_ms_, text, &why)
+  // C1.25c: a nominal duration if asked and the segments allow it; else the timeline.
+  const bool final_nominal = final && config_.mpd_final_nominal &&
+                             mpd_->write(dash::MpdType::static_presentation, dash::SegmentTiming::nominal_duration, now_utc_ms_, text, &why);
+  // A nominal duration was asked for but the segments do not lie on their grid: say so.
+  if (final && config_.mpd_final_nominal && !final_nominal) problem("the last MPD has a timeline, not one duration: " + why);
+  bool ok = final_nominal  ? true
+            : final        ? mpd_->write(dash::MpdType::static_presentation, dash::SegmentTiming::timeline, now_utc_ms_, text, &why)
             : live_nominal ? mpd_->write(dash::MpdType::dynamic_presentation, dash::SegmentTiming::nominal_duration, now_utc_ms_, text, &why)
                            : mpd_->write(dash::MpdType::dynamic_presentation, dash::SegmentTiming::timeline, now_utc_ms_, text, &why);
   if (!ok) return failed_ = true, error_ = "MPD: " + why, false;
@@ -529,10 +543,18 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
     mc.width = t.width;
     mc.height = t.height;
     mc.frame_rate_milli = t.config.frame_rate_milli;
-    // The templates as seen from the MPD; $RepresentationID$ and $Number$ stay for the player.
-    mc.initialization = relative_path(mpd_path, n.prefix + n.init);
-    mc.media = relative_path(mpd_path, n.prefix + n.media);
+    // The templates as seen from the MPD; $Number$ stays for the player, $RepresentationID$ too
+    // unless the receiver wants the track's id written in (C1.25c).
+    const std::string init = config_.mpd_names_expanded ? expand_id(n.init, t.config.id) : n.init;
+    const std::string media = config_.mpd_names_expanded ? expand_id(n.media, t.config.id) : n.media;
+    mc.initialization = relative_path(mpd_path, n.prefix + init);
+    mc.media = relative_path(mpd_path, n.prefix + media);
     mc.timescale = timescale;
+    mc.mime_type_on_representation = config_.mpd_mime_on_representation;
+    // A nominal last MPD only when it is exact to a frame (or 1/20 of a segment, frame rate unknown).
+    if (config_.mpd_final_nominal)
+      mc.nominal_max_offset = t.config.frame_rate_milli ? uint64_t(timescale) * 1000 / t.config.frame_rate_milli
+                                                        : uint64_t(config_.segments.segment_ms) * timescale / 20000;
     mc.start_number = first_number;
     mc.presentation_time_offset = first_decode_time;  // a static MPD starts at the first segment
     mc.epoch_timeline = epoch;                         // a live one at 1970, if the times count from there

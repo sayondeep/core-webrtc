@@ -15,6 +15,8 @@
 //     --reference-server       every adaptation to Matter's reference server (push_av_server, a
 //                              certification tool — never for production): HLS playlists as it
 //                              checks them (no type, then VOD) instead of the spec's EVENT (C1.15f)
+//     --upstream-style         segments and MPD as upstream's Linux camera uploads them (FFmpeg):
+//                              a sidx per segment, the last MPD with one nominal duration (C1.25c)
 //
 // The file plays as a camera: frame i is captured at start + i / fps, and the
 // wall clock moves with it — so sessions roll over after N seconds of video.
@@ -36,7 +38,7 @@ int usage() {
   std::fprintf(stderr,
                "usage: matter_push_av <in.h264> <out_dir> [--interface 1|dash|hls] [--segment-ms N] [--chunk-ms N]\n"
                "                      [--stream NAME] [--streams N] [--session-seconds N] [--first-session N] [--fps N]\n"
-               "                      [--reference-server]\n");
+               "                      [--reference-server] [--upstream-style]\n");
   return 2;
 }
 
@@ -75,6 +77,8 @@ int main(int argc, char** argv) {
       fps = std::atof(value().c_str());
     } else if (a == "--reference-server") {
       config.reference_server = true;
+    } else if (a == "--upstream-style") {
+      config.upstream_style = true;
     } else {
       return usage();
     }

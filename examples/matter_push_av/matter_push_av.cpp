@@ -30,6 +30,7 @@ IngestConfig ingest_config(const ContainerOptions& o, uint64_t session_number) {
   c.naming.init = "$RepresentationID$/$RepresentationID$.init";    // S:156, 174
   c.naming.media = "$RepresentationID$/segment_$Number$.m4s";      // S:89-107
   c.naming.mpd = "index.mpd";                                      // S:151
+  c.mpd_names_expanded = true;  // "video/video.init" in the MPD, as upstream's camera writes it: SmartThings matches names
   c.naming.multivariant = "index.m3u8";                            // S:169
   c.naming.media_playlist = "$RepresentationID$/index.m3u8";       // S:173
   c.segments.segment_ms = o.segment_duration_ms;
@@ -73,6 +74,11 @@ bool Transport::open_session(uint64_t first_decode_time, int64_t utc_ms, std::st
   ic.mark_chunks = config_.mark_chunks;
   ic.mark_last = config_.mark_last;
   ic.mark_filler = config_.mark_filler;
+  if (config_.upstream_style) {  // as upstream's Linux camera (FFmpeg) uploads them
+    ic.segments.index = true;
+    ic.mpd_mime_on_representation = true;
+    ic.mpd_final_nominal = config_.upstream_nominal;
+  }
   if (config_.reference_server) {  // the reference server's older HLS rule (C1.15f)
     ic.playlist_type = wr::hls::PlaylistType::none;
     ic.final_playlist_type = wr::hls::PlaylistType::vod;
