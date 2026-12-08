@@ -56,6 +56,10 @@ set(CMAF_RECORDER_SOURCES
   # C1.20a — the uploader: ordered, resending uploads over one TLS + HTTP/2 connection
   src/upload/uploader.cpp
   src/upload/socket_driver.cpp
+  # C1.20b — the recorder: frames in (any thread), uploads out; the producer interface
+  src/ingest/producer.cpp
+  src/recorder/recorder.cpp
+  src/recorder/cmaf_recorder_c.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -64,6 +68,7 @@ set(CMAF_RECORDER_SOURCES
 set(CMAF_MATTER_SOURCES
   examples/matter_push_av/matter_push_av.cpp
   examples/matter_push_av/client_certificates.cpp
+  examples/matter_push_av/matter_profile.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -90,9 +95,11 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_tls_keys.cpp
   tests/test_matter_client_certificates.cpp
   tests/test_uploader.cpp
+  tests/test_recorder.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
   examples/matter_push_av/client_certificates.cpp
+  examples/matter_push_av/matter_profile.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

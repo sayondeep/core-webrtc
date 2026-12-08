@@ -65,11 +65,17 @@ struct TransportConfig {
   uint32_t max_session_ms = 300000; // a session ends after five minutes (S:119-127); shorter for tests
   // The DASH-IF parts that are no Matter question: prft, lmsg, cmfl, slat, filler, avc3 (C1.15c).
   bool producer_times = true, mark_chunks = true, mark_last = true, mark_filler = true;
-  // C1.15f. ONLY for Matter's reference server (connectedhomeip push_av_server), whose
-  // HLS check is older than the spec: it refuses the initial media playlist with
-  // #EXT-X-PLAYLIST-TYPE:EVENT (S:173 requires it) and wants the final one to say
-  // VOD. Set: no type at first, VOD at the end. Off: the spec.
-  bool reference_server_playlists = false;
+  // ONLY for Matter's reference server (connectedhomeip push_av_server) — a certification
+  // and reference tool; production servers (e.g. SmartThings) may accept what it refuses.
+  // Off (default): the Matter spec and DASH-IF. Set: every known adaptation to that server:
+  //  - HLS playlists (C1.15f): its check is older than the spec — it refuses the initial
+  //    media playlist with #EXT-X-PLAYLIST-TYPE:EVENT (S:173 requires it) and wants the
+  //    final one to say VOD. Set: no type at first, VOD at the end.
+  //  - resending (C1.20b): it refuses an init segment once a track's segments started and a
+  //    segment number it has seen, so DASH-IF's "resend the CMAF header after any error" and
+  //    "resend objects that got 400/403" turn one refusal into two. Set: neither (UploadRules).
+  //    The spec's upload order (S:142) describes the normal flow; it says nothing about retries.
+  bool reference_server = false;
 };
 
 constexpr uint32_t kFirstSegment = 1001;  // S:95: every track of every session starts here

@@ -284,7 +284,7 @@ TEST(matter_reference_server_option_writes_its_older_hls_rule) {
   Recorder spec, server;
   TransportConfig c = config(CmafInterface::interface2_hls);
   Transport a(c, spec);
-  c.reference_server_playlists = true;
+  c.reference_server = true;
   Transport b(c, server);
   std::string error;
   CHECK(record(a, 1, 3, &error) && record(b, 1, 3, &error));

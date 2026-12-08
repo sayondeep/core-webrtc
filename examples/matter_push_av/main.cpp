@@ -12,8 +12,9 @@
 //     --session-seconds N      a session's length (default 300: five minutes)
 //     --first-session N        SessionNumber of the first session (default 1)
 //     --fps N                  frame rate, if the SPS does not state one
-//     --reference-server       HLS playlists as Matter's reference server checks them (no type,
-//                              then VOD) instead of the spec's EVENT (C1.15f)
+//     --reference-server       every adaptation to Matter's reference server (push_av_server, a
+//                              certification tool — never for production): HLS playlists as it
+//                              checks them (no type, then VOD) instead of the spec's EVENT (C1.15f)
 //
 // The file plays as a camera: frame i is captured at start + i / fps, and the
 // wall clock moves with it — so sessions roll over after N seconds of video.
@@ -73,7 +74,7 @@ int main(int argc, char** argv) {
     } else if (a == "--fps") {
       fps = std::atof(value().c_str());
     } else if (a == "--reference-server") {
-      config.reference_server_playlists = true;
+      config.reference_server = true;
     } else {
       return usage();
     }

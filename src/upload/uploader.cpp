@@ -414,7 +414,7 @@ void Uploader::answered(uint32_t stream, int status) {
     if (!item) return;
   }
   if (status == 400 || status == 403) {
-    if (item->resent_after_4xx) return fail(what);
+    if (item->resent_after_4xx || !config_.rules.resend_after_400_403) return fail(what);
     item->resent_after_4xx = true;
   } else if (status != 412 && status < 500) {
     return fail(what + " (an answer the uploader does not handle)");
@@ -441,6 +441,7 @@ void Uploader::again(Item& item, const std::string& why, bool counts) {
 }
 
 void Uploader::resend_header_before(const std::string& folder) {
+  if (!config_.rules.resend_header_after_error) return;
   auto h = headers_.find(folder);
   if (h == headers_.end()) return;
   // Already waiting to go? Nothing to add.

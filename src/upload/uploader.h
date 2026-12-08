@@ -73,6 +73,8 @@ struct UploaderConfig {
   size_t resend_budget = 3u << 20;  // bytes of unanswered uploads kept for resending
   int max_attempts = 4;             // sends of one upload, before it counts as lost
   size_t high_water = 256 * 1024;   // per HTTP/2 stream (http2::Client)
+  // What may be sent again (ingest::UploadRules): the profile decides (Producer::upload_rules()).
+  ingest::UploadRules rules;
 };
 
 enum class State { idle, connecting, connected, waiting, failed };
@@ -109,6 +111,7 @@ class Uploader : public ingest::StreamingUploadSink {
   void tick(int64_t now_ms);
 
   State state() const { return state_; }
+  void set_rules(const ingest::UploadRules& rules) { config_.rules = rules; }
   const Endpoint& endpoint() const { return config_.endpoint; }
   bool idle() const { return items_.empty(); }  // everything answered
   size_t pending() const { return items_.size(); }

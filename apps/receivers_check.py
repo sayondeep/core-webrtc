@@ -23,6 +23,10 @@ What must hold:
     stored track decoding to livesim2's frames.
   ours over TLS (C1.19a) — the same cases over TLS 1.3 with a client certificate (test set from
     apps/gen_test_certs.py): the same trees; without a client certificate every upload 403.
+  the recorder (C1.20b) — build-cmaf/pushav (plain C over cmaf_recorder.h, generic profile) plays the
+    clip as a camera into our receiver over TLS, every interface: the stored track decodes to exactly
+    the source's frames. (livesim2 and nagare speak HTTP/1.1 only; the recorder speaks HTTP/2 —
+    the same library bytes reached them through curl above.)
   invalid uploads — a segment before its header, a wrong content type, a truncated segment, a
     '..' path, an unreadable MPD, an unknown extension: ours must answer what DASH-IF §5.3 says
     (412, 415, 400, 403, 400, 415); what livesim2 and nagare answer is printed beside it — a
@@ -313,6 +317,18 @@ volumes:
                      "--prefix", "/up/nocert/", *client_tls])
             check(r.returncode != 0 and ": 403" in r.stdout and not (CHECK / "ours_tls" / "up" / "nocert").exists(),
                   "without a client certificate: 403, nothing stored")
+            print("== the recorder (pushav, generic profile) into ours over TLS")
+            for iface in ("cmaf", "dash", "hls"):
+                r = run([str(BUILD / "pushav"), str(CLIP), f"https://127.0.0.1:{port}/up/pushav_{iface}/", "--interface", iface,
+                         "--segment-ms", "2000", "--speed", "4", "--ca", str(certs / "ec_root.pem"),
+                         "--cert", str(certs / "client_chain.pem"), "--key", str(certs / "client.key")])
+                stored = CHECK / "ours_tls" / "up" / f"pushav_{iface}" / "video"
+                parts = sorted(glob.glob(str(stored / "segment-*.cmfv")), key=lambda p: int(Path(p).stem.split("-")[1]))
+                frames = []
+                if (stored / "init.cmfv").exists():
+                    frames, _ = frames_ffmpeg(joined([stored / "init.cmfv", *parts], CHECK / f"pushav_{iface}.mp4"))
+                check(r.returncode == 0 and frames == source,
+                      f"pushav {iface}: {len(parts)} segments, the stored track decodes to the source's {len(source)} frames ({len(frames)})")
         finally:
             tls_proc.terminate()
             tls_proc.wait()

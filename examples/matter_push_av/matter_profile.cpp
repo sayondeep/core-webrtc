@@ -1,0 +1,58 @@
+// matter_profile.cpp — Step C1.20b: Matter's Push AV as a recorder profile. See matter_profile.h.
+
+#include "matter_profile.h"
+
+namespace matter_push_av {
+
+namespace {
+
+class TransportProducer : public wr::ingest::Producer {
+ public:
+  TransportProducer(const TransportConfig& c, wr::ingest::UploadSink& sink) : transport_(c, sink), reference_(c.reference_server) {}
+  bool start(uint64_t t, int64_t utc, std::string* error) override { return transport_.start(t, utc, error); }
+  bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error) override {
+    return transport_.push(track, s, n, t, key, utc, error);
+  }
+  bool finish(uint64_t t, int64_t utc, std::string* error) override { return transport_.finish(t, utc, error); }
+  const std::vector<std::string>& problems() const override { return transport_.problems(); }
+  // Matter builds on DASH-IF ingest and says nothing about retries (its upload order, S:142, is
+  // the normal flow): DASH-IF's resend rules by default. The reference server refuses an init
+  // segment after the track's segments started and a segment number it has seen — for it alone
+  // (reference_server), neither resend. Resending what a lost connection or a 5xx cut short
+  // stays allowed either way.
+  wr::ingest::UploadRules upload_rules() const override {
+    return reference_? wr::ingest::UploadRules{false, false} : wr::ingest::UploadRules{};
+  }
+
+ private:
+  Transport transport_;
+  bool reference_;
+};
+
+}  // namespace
+
+wr::ingest::ProducerFactory producer_factory(const TransportConfig& base) {
+  return [base](const std::vector<wr::ingest::TrackConfig>& tracks, wr::ingest::UploadSink& sink,
+                std::string* error) -> std::unique_ptr<wr::ingest::Producer> {
+    TransportConfig c = base;
+    c.video.clear();
+    for (const auto& t : tracks) c.video.push_back(VideoStream{t.id, t});
+    if (!Transport::validate(c, error)) return nullptr;
+    return std::make_unique<TransportProducer>(c, sink);
+  };
+}
+
+}  // namespace matter_push_av
+
+extern "C" const void* cmr_matter_profile(int interface, uint32_t segment_ms, uint32_t chunk_ms, int reference_server) {
+  matter_push_av::TransportConfig c;
+  c.options.interface = interface == 1   ? matter_push_av::CmafInterface::interface2_dash
+                        : interface == 2 ? matter_push_av::CmafInterface::interface2_hls
+                                         : matter_push_av::CmafInterface::interface1;
+  c.options.segment_duration_ms = uint16_t(segment_ms ? segment_ms : 4000);
+  c.options.chunk_duration_ms = uint16_t(chunk_ms);
+  c.reference_server = reference_server != 0;
+  return new wr::ingest::ProducerFactory(matter_push_av::producer_factory(c));
+}
+
+extern "C" void cmr_matter_profile_free(const void* profile) { delete static_cast<const wr::ingest::ProducerFactory*>(profile); }

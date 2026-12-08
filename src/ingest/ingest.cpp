@@ -621,8 +621,17 @@ bool IngestSession::fill(size_t track, uint64_t until, int64_t utc_ms, std::stri
     // On the first frame at or after a grid point (or when nothing was recorded yet), filler
     // starts a segment: a grey IDR. Elsewhere the last picture again.
     const bool key = !t.have_last || next >= t.segmenter->next_boundary();
-    if (key) t.filler->grey(sample);
-    else if (!t.filler->repeat(sample, &why)) return fail(error, "track \"" + t.config.id + "\": " + why);
+    if (key) {
+      t.filler->grey(sample);
+    } else if (!t.filler->repeat(sample, &why)) {
+      // The stream's pictures cannot be repeated (a slice the filler cannot read: CABAC, or not
+      // H.264 it knows). A gap is a defect in the timeline; failing the recording is worse: the
+      // gap stays, it is reported, and this track gets no filler from now on (C1.20b).
+      problem("track \"" + t.config.id + "\": a gap left unfilled: " + why);
+      t.no_filler = why;
+      t.filler.reset();
+      return true;
+    }
     if (!push_frame(t, sample.data(), sample.size(), next, key, false)) return fail(error, error_);
     // A segment that filler starts stays filler (real frames always start their own): when
     // streaming, its slat must be known now — the styp leaves with the first chunk.

@@ -10,6 +10,10 @@
     python3 apps/pavs_check.py --patch 0001 only the patches whose names start like this
     python3 apps/pavs_check.py --client ours   push with OUR client (build-cmaf/h2_upload: our TLS 1.3,
                                             HTTP/2 and HPACK, C1.16-C1.19a) instead of curl
+    python3 apps/pavs_check.py --client pushav [--device-key]
+                                            the RECORDER (C1.20b): build-cmaf/pushav, plain C over
+                                            cmaf_recorder.h with Matter's profile, plays the clip as a
+                                            camera (x4) — one stream, so the two-stream case is skipped
     python3 apps/pavs_check.py --client ours --device-key
                                             Matter's certificate flow (C1.19b): a P-256 key made in
                                             PSA by build-cmaf/tls_device, its CSR signed by the
@@ -154,11 +158,12 @@ def main():
     ap.add_argument("--clip", default=str(BUILD / "base720.h264"), help="raw H.264 input")
     ap.add_argument("--patched", action="store_true", help="a throwaway copy with all of apps/pavs_patches/")
     ap.add_argument("--patch", action="append", default=[], help="only the patches whose names start with this")
-    ap.add_argument("--client", choices=["curl", "ours"], default="curl", help="who pushes: curl, or our h2_upload")
+    ap.add_argument("--client", choices=["curl", "ours", "pushav"], default="curl",
+                    help="who pushes: curl, our h2_upload, or the recorder (pushav)")
     ap.add_argument("--device-key", action="store_true", help="our own key and CSR, signed by the server (needs --client ours)")
     args = ap.parse_args()
-    if args.device_key and args.client != "ours":
-        sys.exit("--device-key needs --client ours")
+    if args.device_key and args.client == "curl":
+        sys.exit("--device-key needs --client ours or pushav")
 
     tool = BUILD / "matter_push_av"
     if not tool.exists():
@@ -196,7 +201,8 @@ def main():
         print("server: a throwaway copy with " + ", ".join(p.name for p in patches))
     else:
         print("server: unchanged")
-    print(f"client: {'ours (h2_upload: TLS 1.3, HTTP/2, HPACK)' if args.client == 'ours' else 'curl'}")
+    print("client: " + {"ours": "ours (h2_upload: TLS 1.3, HTTP/2, HPACK)", "curl": "curl",
+                        "pushav": "the recorder (pushav: C interface, Matter profile)"}[args.client])
 
     # The uploads, as the Matter example makes them.
     for name, opts, _ in CASES:
@@ -242,13 +248,26 @@ def main():
             subject = run(["openssl", "x509", "-in", str(cert_path), "-noout", "-subject", "-issuer", "-enddate"]).stdout.split("\n")
             print("device key: P-256 in PSA (tls_device); CSR signed by the server: " + "; ".join(x for x in subject if x))
             identity = ["--cert", str(cert_path), "--psa-key", "1", "--psa-dir", str(keys)]
+            if args.client == "pushav":
+                identity = ["--cert", str(cert_path), "--psa-key", "1", "--psa-dir", str(keys)]
 
         results = []
-        for name, _, interface in CASES:
+        for name, case_opts, interface in CASES:
+            if args.client == "pushav" and "--streams" in case_opts:
+                print(f"skip  {name:26} (pushav records one stream)")
+                continue
             want_ = expected(name, applied)
             out = run(["curl", "-sS", *tls, "-X", "POST", f"{base}/streams?interface={interface}"]).stdout
             stream = json.loads(out)["id"]
-            if args.client == "ours":
+            if args.client == "pushav":
+                iface = {"1": "cmaf", "dash": "dash", "hls": "hls"}[case_opts[1]]
+                extra = (["--chunk-ms", "500"] if "--chunk-ms" in case_opts else []) + \
+                        (["--reference-server"] if "--reference-server" in case_opts else [])
+                push = run([str(BUILD / "pushav"), args.clip, f"https://localhost:{port}/streams/{stream}/", "--matter",
+                            "--interface", iface, "--segment-ms", "2000", "--speed", "4", *extra, "--ca", str(ca), *identity])
+                if "FAILED" in push.stdout:
+                    print("      pushav: " + [l for l in push.stdout.splitlines() if "FAILED" in l][0].strip())
+            elif args.client == "ours":
                 push = run([str(BUILD / "h2_upload"), "replay", str(work / name), "127.0.0.1", str(port), "--prefix",
                             f"/streams/{stream}/", "--tls", "--ca", str(ca), *identity, "--name", "localhost"])
                 if "TLS FAILED" in push.stdout:
@@ -257,7 +276,8 @@ def main():
                 push = run([str(REPO / "apps" / "ingest_push.sh"), str(work / name), f"{base}/streams/{stream}/", *tls])
             state = json.load(open(work / "server" / "streams" / str(stream) / "stream.json"))
             errors = state.get("error_uploads", [])
-            requests = sum(1 for _ in open(work / name / "uploads.txt"))
+            requests = len(state.get("valid_uploads", [])) + len(errors) if args.client == "pushav" else \
+                sum(1 for _ in open(work / name / "uploads.txt"))
             if want_[0] == "pass":
                 ok = push.returncode == 0 and not errors
                 got = "all accepted" if ok else f"refused: {errors[0]['file_path'] if errors else '?'}: " \

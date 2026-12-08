@@ -59,6 +59,11 @@ add_executable(tls_device apps/tls_device.cpp)    # C1.19b
 target_link_libraries(tls_device cmaf_recorder)
 add_executable(upload_check apps/upload_check.cpp)  # C1.20a
 target_link_libraries(upload_check cmaf_recorder)
+# C1.20b — pushav: plain C over the recorder's C interface. Links the recorder and the Matter
+# adapter (Matter's rules, for --matter) — no Matter SDK, no WebRTC (apps/link_check.sh checks it).
+add_executable(pushav apps/pushav.c)
+target_link_libraries(pushav cmaf_matter)
+set_target_properties(pushav PROPERTIES LINKER_LANGUAGE CXX C_STANDARD 11)
 
 # Matter's Push AV as an example ON TOP of the library (C1.15e): Matter's names,
 # manifest rules and sessions as settings — nothing Matter is in cmaf_recorder.

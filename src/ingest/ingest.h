@@ -118,6 +118,16 @@ struct Upload {
 
 class StreamingUploadSink;
 
+// C1.20b. A protocol's rules for resending (what the uploader may send again). DASH-IF §5.3:
+// "resend the CMAF header after any error response" and "resend objects that got 400 or 403".
+// A protocol that fixes the upload order (Matter) says no to both: its receiver refuses an init
+// segment after segments started, and a segment number it has already judged. Resending what a
+// lost connection or a 5xx cut short is always allowed — the receiver never accepted it.
+struct UploadRules {
+  bool resend_header_after_error = true;
+  bool resend_after_400_403 = true;
+};
+
 // Where the requests go. False: the request failed (and why) — the session
 // stops, and push() / start() / finish() return that error. Retrying is the
 // sink's business (DASH-IF §5.3), before it gives up.
