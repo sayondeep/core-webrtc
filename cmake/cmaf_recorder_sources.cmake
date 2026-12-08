@@ -40,6 +40,13 @@ set(CMAF_RECORDER_SOURCES
   src/mp4/filler.cpp
 )
 
+# Matter's Push AV, an example on top of the library (C1.15e): its own target
+# (cmaf_matter). Its adapter is also compiled into the unit tests below, so
+# Matter's rules are tested on the Mac and the P4 like the rest.
+set(CMAF_MATTER_SOURCES
+  examples/matter_push_av/matter_push_av.cpp
+)
+
 # Unit tests (also compiled into ./build/tests and the P4 test app).
 set(CMAF_RECORDER_TEST_SOURCES
   tests/test_mp4.cpp
@@ -54,6 +61,9 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_dash_writer.cpp
   tests/test_ingest.cpp
   tests/test_mp4_filler.cpp
+  tests/test_matter_push_av.cpp
+  # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
+  examples/matter_push_av/matter_push_av.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).

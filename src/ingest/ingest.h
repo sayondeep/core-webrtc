@@ -275,6 +275,11 @@ class IngestSession {
   // duration): the last segments, then the closing manifests.
   bool finish(uint64_t end_time, int64_t utc_ms, std::string* error = nullptr);
 
+  // A keyframe of track `track` at `decode_time` would end that track's current
+  // segment (its grid point has come). For a protocol on top that may start
+  // something new only between segments (Matter: a new session, C1.15e).
+  bool segment_due(size_t track, uint64_t decode_time) const;
+
   size_t tracks() const;
   uint64_t uploads() const { return uploads_; }  // requests the sink accepted
 

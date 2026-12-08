@@ -47,3 +47,11 @@ add_executable(mp4_segment apps/mp4_segment.cpp)  # C1.10
 target_link_libraries(mp4_segment cmaf_recorder)
 add_executable(cmaf_ingest apps/cmaf_ingest.cpp)  # C1.15b
 target_link_libraries(cmaf_ingest cmaf_recorder)
+
+# Matter's Push AV as an example ON TOP of the library (C1.15e): Matter's names,
+# manifest rules and sessions as settings — nothing Matter is in cmaf_recorder.
+add_library(cmaf_matter STATIC ${CMAF_MATTER_SOURCES})
+target_link_libraries(cmaf_matter PUBLIC cmaf_recorder)
+add_executable(matter_push_av examples/matter_push_av/main.cpp)
+target_link_libraries(matter_push_av cmaf_matter)
+

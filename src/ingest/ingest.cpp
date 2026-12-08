@@ -230,6 +230,10 @@ IngestSession::~IngestSession() = default;
 
 size_t IngestSession::tracks() const { return tracks_.size(); }
 
+bool IngestSession::segment_due(size_t track, uint64_t decode_time) const {
+  return started_ && !finished_ && track < tracks_.size() && tracks_[track]->segmenter->due(decode_time);
+}
+
 bool IngestSession::fail(std::string* error, const std::string& text) {
   if (error) *error = text;
   return false;
