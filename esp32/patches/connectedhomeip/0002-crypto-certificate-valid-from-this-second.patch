@@ -1,0 +1,38 @@
+Certificates valid from this second: notBefore "earlier than or equal to" now (mbedTLS backend)
+
+For connectedhomeip as esp-matter uses it: 99a81bd32 (esp-matter 427fce1b7). Not fixed upstream as of
+master e53a1316f6b (2026-12-08). Apply with esp32/patches/apply.sh.
+
+IsCertificateValidAtCurrentTime() checks notBefore with mbedtls_x509_time_is_past(), which is
+STRICTLY earlier. X.509 times have one-second resolution. A controller that signs the device's CSR
+and provisions the certificate at once — SmartThings does, within 0.9 s, with notBefore = now —
+gets a certificate whose notBefore is the current second, and ProvisionClientCertificate fails with
+DYNAMIC_CONSTRAINT_ERROR (seen five times in a row on an ESP32-P4 camera). The same function checks
+root and intermediate certificates.
+
+The function's own comment says "earlier than or equal to current time", and the OpenSSL backend
+does exactly that: X509_cmp_current_time() returns -1 for earlier OR EQUAL — which is why the Linux
+camera app (OpenSSL) works with SmartThings and an ESP32 camera (mbedTLS) does not.
+
+The change: not in the future (mbedtls_x509_time_is_future() == 0) = earlier or equal. notAfter is
+unchanged (it must be later than now).
+
+diff --git a/src/crypto/CHIPCryptoPALmbedTLSCert.cpp b/src/crypto/CHIPCryptoPALmbedTLSCert.cpp
+index 9b1b60e12..6b68e2ed3 100644
+--- a/src/crypto/CHIPCryptoPALmbedTLSCert.cpp
++++ b/src/crypto/CHIPCryptoPALmbedTLSCert.cpp
+@@ -542,8 +542,12 @@ CHIP_ERROR IsCertificateValidAtCurrentTime(const ByteSpan & certificate)
+     VerifyOrExit(result == 0, error = CHIP_ERROR_INTERNAL);
+ 
+     // check if certificate's notBefore timestamp is earlier than or equal to current time.
+-    result = mbedtls_x509_time_is_past(&mbedCertificate.CHIP_CRYPTO_PAL_PRIVATE_X509(valid_from));
+-    VerifyOrExit(result == 1, error = CHIP_ERROR_CERT_EXPIRED);
++    // (mbedtls_x509_time_is_past() is strictly earlier: a certificate signed this very second, the
++    // usual case when a controller signs a CSR and provisions the result at once, was refused. Not
++    // in the future = earlier or equal, as the comment says and as the OpenSSL backend's
++    // X509_cmp_current_time() == -1 means.)
++    result = mbedtls_x509_time_is_future(&mbedCertificate.CHIP_CRYPTO_PAL_PRIVATE_X509(valid_from));
++    VerifyOrExit(result == 0, error = CHIP_ERROR_CERT_EXPIRED);
+ 
+     // check if certificate's notAfter timestamp is later than current time.
+     result = mbedtls_x509_time_is_future(&mbedCertificate.CHIP_CRYPTO_PAL_PRIVATE_X509(valid_to));

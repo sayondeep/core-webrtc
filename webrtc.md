@@ -1004,6 +1004,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - A loss message now says how far behind the uplink was (the backlog against the budget), and a connection says which TLS version, cipher and ALPN it agreed.
 - After a reboot, upstream's manager re-creates its transports Inactive and without their TLS certificates: a trigger was silently ignored, and once made Active the upload had no trust roots. Now the stored status comes back, and so do the certificates — but only after the TLS clusters exist, which start after Push AV: the restore waits for the Matter stack to finish starting (`ScheduleWork`). A dropped trigger is logged.
 - A grey second in a clip was our own filler: with live view on 2.4 GHz a segment did not get out within the library's 3 MB resend budget and was replaced. The camera has PSRAM to spare: 8 MB holds a whole 10 s clip, so a slow uplink now makes the clip arrive later instead of grey. Three live viewers and a recording at once: every segment on the first attempt, core 1 at 88% (core 0 does the upload).
+- "Earlier than or equal to" in a comment, "strictly earlier" in the code: the SDK's mbedTLS backend refused a certificate whose notBefore is the current second, while its OpenSSL backend (the Linux camera) accepts it. SmartThings signs with notBefore = now and provisions within a second, so on an ESP32 the certificate failed and on Linux it never did. SDK patch 0002, kept in `esp32/patches/` like 0001.
 ---
 
 ## Concept coverage — every WebRTC concept, and where you build it
