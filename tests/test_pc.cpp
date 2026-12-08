@@ -123,6 +123,64 @@ TEST(pc_offer_answer_and_ice_with_browser_style_calls) {
   CHECK_EQ(gathering_done, 2);
 }
 
+// SmartThings-style: the viewer gathers FIRST and puts its candidates inside
+// the offer (RFC 8839 §5.1); it never trickles. The camera must take them
+// from the description, or neither side has an address to check.
+TEST(pc_candidates_inside_the_remote_offer_are_used) {
+  EventLoop loop;
+  PeerConnection camera(loop, camera_config()), viewer(loop, viewer_config());
+  std::vector<pc::IceCandidate> viewers;  // collected, NOT trickled to the camera
+  viewer.on_ice_candidate = [&](const pc::IceCandidate& c) { viewers.push_back(c); };
+  // And the camera's candidates never reach the viewer either (the provider
+  // manager held them back, waiting for the controller's): only the camera,
+  // from the offer's candidates, can start the checks.
+  camera.on_ice_candidate = [](const pc::IceCandidate&) {};
+  std::vector<std::string> logs;
+  camera.on_log = [&](const std::string& l) { logs.push_back(l); };
+
+  std::string error;
+  auto offer = viewer.create_offer(&error);
+  CHECK(offer.has_value());
+  CHECK(viewer.set_local_description(*offer, &error));
+  loop.add_timer(100, [&] { loop.stop(); });  // let the viewer gather
+  loop.run();
+  CHECK(!viewers.empty());
+
+  // The candidates go into every media section of the offer (each m-section
+  // ends where the next "m=" begins, the last one at the end).
+  std::string lines;
+  for (const auto& c : viewers) lines += "a=" + c.candidate + "\r\n";
+  std::string sdp;
+  bool in_media = false;
+  size_t start = 0;
+  while (start < offer->sdp.size()) {
+    size_t end = offer->sdp.find("\r\n", start);
+    std::string line = offer->sdp.substr(start, end - start);
+    start = end == std::string::npos ? offer->sdp.size() : end + 2;
+    if (line.rfind("m=", 0) == 0) {
+      if (in_media) sdp += lines;  // close the section before
+      in_media = true;
+    }
+    sdp += line + "\r\n";
+  }
+  sdp += lines;  // the last section
+  pc::SessionDescription with_candidates{SdpType::Offer, sdp};
+
+  CHECK(camera.set_remote_description(with_candidates, &error));
+  auto answer = camera.create_answer(&error);
+  CHECK(answer.has_value());
+  CHECK(camera.set_local_description(*answer, &error));
+  CHECK(viewer.set_remote_description(*answer, &error));
+
+  loop.add_timer(800, [&] { loop.stop(); });
+  loop.run();
+  CHECK(camera.ice_connection_state() == ice::State::Connected);
+  CHECK(viewer.ice_connection_state() == ice::State::Connected);
+  int taken = 0;  // each viewer candidate once, however many sections repeat it
+  for (const auto& l : logs) taken += l.find("candidate in the remote description: ") != std::string::npos;
+  CHECK_EQ(taken, int(viewers.size()));
+}
+
 TEST(pc_calls_in_the_wrong_order_are_refused) {
   EventLoop loop;
   PeerConnection pc(loop, camera_config());

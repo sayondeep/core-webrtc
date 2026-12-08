@@ -224,13 +224,45 @@ void PeerConnection::apply_remote_ice(const sdp::Session& remote) {
   if (!agent_) return;
   // With BUNDLE the ICE parameters are the same in every media section; take
   // the first section that is in use.
+  bool have_credentials = false;
   for (const sdp::Media& m : remote.media) {
     if (m.rejected() || m.ice_ufrag.empty()) continue;
     agent_->set_remote_credentials(m.ice_ufrag, m.ice_pwd);
     log("ice: remote ufrag " + m.ice_ufrag + ", checks can be sent now");
+    have_credentials = true;
+    break;
+  }
+  if (!have_credentials) {
+    log("ice: the remote description has no usable ICE credentials");
     return;
   }
-  log("ice: the remote description has no usable ICE credentials");
+  // Candidates INSIDE the description (RFC 8839 §5.1: "a=candidate" in the
+  // media sections). A browser trickles them one by one later; a peer that
+  // gathers first and sends one complete offer — some Matter controllers
+  // (SmartThings: no ProvideICECandidates ever came) — puts them all here.
+  // Before, these lines were kept as plain attributes and never reached the
+  // agent: the camera had no address to check, the controller waited for
+  // ours, and the call ended after ~13 s. With BUNDLE every section names
+  // the same transport, so the same candidate may appear in each: added once.
+  std::vector<std::string> seen;
+  for (const sdp::Media& m : remote.media) {
+    if (m.rejected()) continue;
+    for (const sdp::Attribute& a : m.attributes) {
+      if (a.name != "candidate") continue;
+      if (std::find(seen.begin(), seen.end(), a.value) != seen.end()) continue;
+      seen.push_back(a.value);
+      std::string why;
+      auto cand = ice::parse_candidate("candidate:" + a.value, &why);
+      if (!cand) {
+        log("ice: candidate in the remote description unreadable: " + why);
+        continue;
+      }
+      if (agent_->add_remote_candidate(*cand, &why))
+        log("ice: candidate in the remote description: " + cand->to_string());
+      else
+        log("ice: candidate in the remote description not usable: " + cand->to_string() + ": " + why);
+    }
+  }
 }
 
 void PeerConnection::on_transport_data(ice::PacketKind kind, const uint8_t* data, size_t len) {
