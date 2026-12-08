@@ -19,13 +19,27 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 #include "webrtc-abstract.h"
 
 // Start the camera and the streamer (once; later calls do nothing).
 void corertc_init();
+
+// A tap on the camera's frame bus for a recorder (Push AV, track C1): every
+// encoded frame the viewers get, as Annex B with its capture time, keyframe
+// flag and frame counter. The tap is one more sink of the bus: while it is
+// wanted the camera runs, with or without viewers. Any thread, before or
+// after corertc_init(); the tap itself is called on our loop's thread and
+// must not block.
+using CoreRtcFrameTap =
+    std::function<void(const uint8_t *annex_b, size_t size, int64_t capture_us, bool keyframe, int64_t index)>;
+void corertc_set_frame_tap(CoreRtcFrameTap tap);  // once, before it is wanted
+void corertc_frames_wanted(bool wanted);
+void corertc_request_keyframe();  // the one encoder: every sink sees the keyframe
 
 class CoreRtcPeerConnection : public WebRTCPeerConnection {
 public:

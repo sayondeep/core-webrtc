@@ -33,6 +33,9 @@
 
 #include "webrtc-corertc.h"
 
+// CoreRTC, track C1: Matter's Push AV Stream Transport (esp32/components/matter_push_av).
+#include "push_av_camera.h"
+
 
 #if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
 /* On P4 the BLE controller lives on the C6 co-processor and is driven over the
@@ -69,6 +72,7 @@ static void app_event_cb(const ChipDeviceEvent *event, intptr_t arg)
         if (!is_wifi_connected) {
             is_wifi_connected = true;
             corertc_init();
+            matter_push_av_camera::start_clock();  // Push AV: certificates and uploads need UTC
         }
         break;
 
@@ -248,6 +252,23 @@ extern "C" void app_main()
     ESP_LOGI(TAG, "Camera created with endpoint_id %d", camera_endpoint_id);
 
     CameraAppInit(&gCameraDevice, avsm_config);
+
+    // Push AV Stream Transport on the camera's endpoint (its cluster, upstream's
+    // delegate, the CMAF recorder) and the two TLS clusters on the root endpoint
+    // (the upload's certificates). Frames come from the WebRTC side's frame
+    // bus (one encoder for viewers and recordings): 1080p25, 4 Mbit/s, a keyframe
+    // every 2 s (wr_camera::Config's defaults, as corertc_init() opens it).
+    {
+        matter_push_av_camera::Options pushav;
+        pushav.encoder.fps_milli = 25000;
+        pushav.encoder.bitrate = 4000000;
+        pushav.encoder.keyframe_interval_ms = 2000;
+        pushav.request_keyframe = [] { corertc_request_keyframe(); };
+        pushav.frames_wanted = [](bool wanted) { corertc_frames_wanted(wanted); };
+        corertc_set_frame_tap(matter_push_av_camera::video_frame);
+        ABORT_APP_ON_FAILURE(matter_push_av_camera::add(endpoint, &gCameraDevice, pushav),
+                             ESP_LOGE(TAG, "Failed to add Push AV Stream Transport"));
+    }
 
     CameraAvStreamManagement::SetConfig(camera_endpoint_id, avsm_config);
     CameraAvStreamManagement::SetDelegate(camera_endpoint_id, &gCameraDevice.GetCameraAVStreamMgmtDelegate());

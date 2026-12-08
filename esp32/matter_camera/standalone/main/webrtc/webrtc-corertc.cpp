@@ -4,6 +4,7 @@
 
 #include "webrtc-corertc.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -76,6 +77,29 @@ struct Device {
 };
 
 Device *g_device = nullptr;
+
+// The recorder's tap (webrtc-corertc.h): a sink of the bus while it is wanted.
+struct FrameTap : media::FrameSink {
+    CoreRtcFrameTap fn;
+    bool attached = false;  // the loop's own
+    void on_frame(const media::FramePtr &f) override
+    {
+        if (fn) fn(f->data.data(), f->data.size(), f->capture_us, f->keyframe, int64_t(f->index));
+    }
+};
+FrameTap g_tap;
+std::atomic<bool> g_tap_wanted{false};
+
+// On our loop: make the bus agree with what was asked last.
+void apply_tap()
+{
+    Device &d = *g_device;
+    if (!d.bus) return;
+    const bool wanted = g_tap_wanted;
+    if (wanted && !g_tap.attached) d.bus->attach(&g_tap);
+    if (!wanted && g_tap.attached) d.bus->detach(&g_tap);
+    g_tap.attached = wanted;
+}
 
 // Our loop -> Matter: what the streamer says about a session.
 void from_streamer(const pc::Message &m)
@@ -170,6 +194,7 @@ void device_task(void *)
     };
     ESP_LOGI(TAG, "ready: camera %dx%d at %d fps, %.1f Mbit/s, profile-level-id %s", cc.width, cc.height, cc.fps,
              cc.bitrate / 1e6, d.camera->profile_level_id().c_str());
+    apply_tap();  // a recorder may have asked for frames before the camera was there
     d.loop.run();
     vTaskDelete(nullptr);
 }
@@ -292,6 +317,27 @@ void corertc_init()
     // core 1) needs ~10 % of it.
     xTaskCreatePinnedToCore(device_task, "corertc", 16384, nullptr, 5, nullptr, 1);
     xTaskCreatePinnedToCore(report_task, "corertc_report", 4096, nullptr, 1, nullptr, 1);
+}
+
+// ---------------------------------------------------------------- the recorder's tap
+
+void corertc_set_frame_tap(CoreRtcFrameTap tap)
+{
+    g_tap.fn = std::move(tap);
+}
+
+void corertc_frames_wanted(bool wanted)
+{
+    g_tap_wanted = wanted;
+    if (g_device) g_device->loop.post([] { apply_tap(); });  // before corertc_init(): device_task applies it
+}
+
+void corertc_request_keyframe()
+{
+    if (!g_device) return;
+    g_device->loop.post([] {
+        if (g_device->bus) g_device->bus->request_keyframe();
+    });
 }
 
 // ---------------------------------------------------------------- one session

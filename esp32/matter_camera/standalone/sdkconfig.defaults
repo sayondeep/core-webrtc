@@ -309,3 +309,8 @@ CONFIG_ENABLE_TCP_TRANSPORT=y
 CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE=y
 CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
 CONFIG_ISP_PIPELINE_CONTROLLER_TASK_STACK_USE_PSRAM=y
+
+# CoreRTC, track C1 (Push AV): Matter's task runs the TLS Certificate Management
+# delegates, which need ~2.5 KB of stack per certificate lookup; the default
+# 8 KB overflowed on a wildcard read (seen in esp-matter's own camera work).
+CONFIG_CHIP_TASK_STACK_SIZE=16384

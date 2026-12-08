@@ -30,3 +30,8 @@ dependencies:
     path: ../../../components/wr_media
   wr_camera:
     path: ../../../components/wr_camera
+  # Track C1: the CMAF recorder and Matter's Push AV Stream Transport on it.
+  cmaf_recorder:
+    path: ../../../components/cmaf_recorder
+  matter_push_av:
+    path: ../../../components/matter_push_av
