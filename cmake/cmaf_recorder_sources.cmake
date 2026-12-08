@@ -43,6 +43,8 @@ set(CMAF_RECORDER_SOURCES
   src/http2/connection.cpp
   # C1.17 — HPACK (tables generated from RFC 7541 by apps/gen_hpack_tables.py)
   src/http2/hpack.cpp
+  # C1.18a — well-formed HTTP/2 messages (pseudo-headers, connection fields)
+  src/http2/message.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -69,6 +71,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_matter_push_av.cpp
   tests/test_http2.cpp
   tests/test_hpack.cpp
+  tests/test_http2_streams.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
 )
