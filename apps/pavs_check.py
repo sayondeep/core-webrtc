@@ -72,6 +72,8 @@ CASES = [
     ("hls_spec_two_streams", ["--interface", "hls", "--streams", "2"], "hls"),
     ("hls_reference_playlists", ["--interface", "hls", "--reference-server"], "hls"),  # the server's older rule
 ]
+# The recorder only (C1.22): two triggered clips = two sessions (Matter: a trigger activation starts one).
+PUSHAV_CLIPS = [("dash_two_clips", ["--interface", "dash", "--triggered", "--clip", "1.5:2", "--clip", "6.2:2.5"], "dash")]
 COMMON = ["--segment-ms", "2000", "--session-seconds", "4"]  # a 10 s clip: three sessions
 
 PLAYLIST_RULE = "Initial media playlist must NOT contain #EXT-X-PLAYLIST-TYPE"     # unchanged server
@@ -291,6 +293,19 @@ def main():
             print(f"{'ok  ' if ok else 'FAIL'}  {name:26} {interface:12} {requests:3} requests  expected {want}")
             if not ok or want_[0] != "pass":
                 print(f"      server: {got}")
+        if args.client == "pushav":
+            for name, opts, interface in PUSHAV_CLIPS:
+                out = run(["curl", "-sS", *tls, "-X", "POST", f"{base}/streams?interface={interface}"]).stdout
+                stream = json.loads(out)["id"]
+                push = run([str(BUILD / "pushav"), args.clip, f"https://localhost:{port}/streams/{stream}/", "--matter",
+                            *opts, "--segment-ms", "2000", "--speed", "4", "--ca", str(ca), *identity])
+                state = json.load(open(work / "server" / "streams" / str(stream) / "stream.json"))
+                errors = state.get("error_uploads", [])
+                sessions = sorted({u["file_path"].split("/")[0] for u in state.get("valid_uploads", [])})
+                ok = push.returncode == 0 and not errors and sessions == ["session_1", "session_2"]
+                results.append(ok)
+                print(f"{'ok  ' if ok else 'FAIL'}  {name:26} {interface:12} two clips → {', '.join(sessions) or 'nothing'}"
+                      f"{'' if not errors else ' — refused: ' + errors[0]['file_path']}")
         if all(results):
             print(f"\nall {len(results)} cases as expected")
             return 0

@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 #include "ingest/producer.h"
 #include "matter_push_av.h"
@@ -14,7 +15,11 @@
 namespace matter_push_av {
 
 // `base`: the container options and session settings; its video streams come from the tracks.
-wr::ingest::ProducerFactory producer_factory(const TransportConfig& base);
+// Every clip (a trigger activation) is a new session; the numbers continue across clips from
+// base.session_number. `on_next_session`: the number the next session will get, after every clip
+// — the app persists it (the spec keeps SessionNumber across reboots).
+wr::ingest::ProducerFactory producer_factory(const TransportConfig& base,
+                                             std::function<void(uint64_t next_session)> on_next_session = {});
 
 }  // namespace matter_push_av
 

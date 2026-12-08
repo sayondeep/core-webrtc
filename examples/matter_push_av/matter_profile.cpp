@@ -2,18 +2,31 @@
 
 #include "matter_profile.h"
 
+#include <memory>
+
 namespace matter_push_av {
 
 namespace {
 
 class TransportProducer : public wr::ingest::Producer {
  public:
-  TransportProducer(const TransportConfig& c, wr::ingest::UploadSink& sink) : transport_(c, sink), reference_(c.reference_server) {}
+  struct Numbers {
+    uint64_t next = 1;
+    std::function<void(uint64_t)> on_next;
+  };
+  TransportProducer(const TransportConfig& c, wr::ingest::UploadSink& sink, std::shared_ptr<Numbers> numbers)
+      : transport_(c, sink), reference_(c.reference_server), numbers_(std::move(numbers)) {}
   bool start(uint64_t t, int64_t utc, std::string* error) override { return transport_.start(t, utc, error); }
   bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error) override {
     return transport_.push(track, s, n, t, key, utc, error);
   }
-  bool finish(uint64_t t, int64_t utc, std::string* error) override { return transport_.finish(t, utc, error); }
+  bool finish(uint64_t t, int64_t utc, std::string* error) override {
+    const bool ok = transport_.finish(t, utc, error);
+    // The next clip continues the numbering (a clip may have split into several sessions).
+    numbers_->next = transport_.session_number() + 1;
+    if (numbers_->on_next) numbers_->on_next(numbers_->next);
+    return ok;
+  }
   const std::vector<std::string>& problems() const override { return transport_.problems(); }
   // Matter builds on DASH-IF ingest and says nothing about retries (its upload order, S:142, is
   // the normal flow): DASH-IF's resend rules by default. The reference server refuses an init
@@ -27,18 +40,23 @@ class TransportProducer : public wr::ingest::Producer {
  private:
   Transport transport_;
   bool reference_;
+  std::shared_ptr<Numbers> numbers_;
 };
 
 }  // namespace
 
-wr::ingest::ProducerFactory producer_factory(const TransportConfig& base) {
-  return [base](const std::vector<wr::ingest::TrackConfig>& tracks, wr::ingest::UploadSink& sink,
-                std::string* error) -> std::unique_ptr<wr::ingest::Producer> {
+wr::ingest::ProducerFactory producer_factory(const TransportConfig& base, std::function<void(uint64_t)> on_next_session) {
+  auto numbers = std::make_shared<TransportProducer::Numbers>();
+  numbers->next = base.session_number;
+  numbers->on_next = std::move(on_next_session);
+  return [base, numbers](const std::vector<wr::ingest::TrackConfig>& tracks, wr::ingest::UploadSink& sink, uint64_t,
+                         std::string* error) -> std::unique_ptr<wr::ingest::Producer> {
     TransportConfig c = base;
+    c.session_number = numbers->next;
     c.video.clear();
     for (const auto& t : tracks) c.video.push_back(VideoStream{t.id, t});
     if (!Transport::validate(c, error)) return nullptr;
-    return std::make_unique<TransportProducer>(c, sink);
+    return std::make_unique<TransportProducer>(c, sink, numbers);
   };
 }
 

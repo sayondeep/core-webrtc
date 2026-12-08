@@ -4,6 +4,7 @@
  *   ./build-cmaf/pushav <in.h264> <url> [--interface cmaf|dash|hls] [--segment-ms N] [--chunk-ms N]
  *                       [--fps F] [--seconds S] [--speed X] [--ca root.pem] [--cert chain.pem]
  *                       [--key key.pem | --psa-key ID --psa-dir DIR] [--matter] [--reference-server]
+ *                       [--triggered --clip START:LENGTH ... [--clip-folders]]
  *
  * The file is played as a camera: frame i is "captured" at i/fps s and pushed at
  * that time (--speed 4: four times as fast; capture times stay those of the clip).
@@ -11,6 +12,11 @@
  * names) instead of the generic DASH-IF one; --reference-server: every adaptation to
  * the connectedhomeip push_av_server — a certification tool, not a production server —
  * (its older HLS playlist rule, no resending after errors); never for production.
+ *
+ * --triggered (C1.22): nothing is recorded until a clip; --clip 2:3 begins one at 2 s of the
+ * clip's time, 3 s long (repeatable; LENGTH -1: until the end). The recorder asks for a
+ * keyframe — a file cannot make one, so each clip begins at the file's next keyframe.
+ * --clip-folders: generic profile, each clip in clip_N/.
  *
  * Linked: the recorder library and, for --matter, the Matter adapter (Matter's
  * rules only) — no Matter SDK, no WebRTC. Tooling over the product's interface. */
@@ -115,7 +121,8 @@ static uint64_t lost = 0, dropped = 0;
 static void on_event(void* ctx, const cmr_event* e) {
   (void)ctx;
   switch (e->type) {
-    case CMR_EVENT_STARTED: printf("%7.3f s  started\n", since()); break;
+    case CMR_EVENT_CLIP_STARTED: printf("%7.3f s  clip %llu started (%s)\n", since(), (unsigned long long)e->count, e->text); break;
+    case CMR_EVENT_CLIP_ENDED: printf("%7.3f s  clip %llu ended: %s\n", since(), (unsigned long long)e->count, e->text); break;
     case CMR_EVENT_CONNECTION: printf("%7.3f s  %s\n", since(), e->text); break;
     case CMR_EVENT_UPLOADED:
       if (e->status < 200 || e->status > 299 || e->attempt > 1)
@@ -131,11 +138,17 @@ static void on_event(void* ctx, const cmr_event* e) {
   }
 }
 
+static void on_keyframe_needed(void* ctx) {
+  (void)ctx;
+  printf("%7.3f s  keyframe requested (a file cannot make one: the clip begins at its next keyframe)\n", since());
+}
+
 static int usage(void) {
   fprintf(stderr,
           "usage: pushav <in.h264> <url> [--interface cmaf|dash|hls] [--segment-ms N] [--chunk-ms N] [--fps F]\n"
           "              [--seconds S] [--speed X] [--ca root.pem] [--cert chain.pem] [--key key.pem | --psa-key ID\n"
-          "              --psa-dir DIR] [--matter] [--reference-server]\n");
+          "              --psa-dir DIR] [--matter] [--reference-server] [--triggered --clip START:LENGTH ...\n"
+          "              [--clip-folders]]\n");
   return 2;
 }
 
@@ -150,6 +163,8 @@ int main(int argc, char** argv) {
   int interface = CMR_CMAF, matter = 0, reference = 0;
   double fps = 25, seconds = 0, speed = 1;
   const char *ca = NULL, *cert = NULL, *key = NULL, *psa_dir = NULL;
+  double clip_at[16], clip_len[16];
+  int clips = 0, clip_done[16] = {0};
   for (int i = 3; i < argc; i++) {
     const char* a = argv[i];
     const char* v = i + 1 < argc ? argv[i + 1] : "";
@@ -166,6 +181,9 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--psa-dir")) psa_dir = v, i++;
     else if (!strcmp(a, "--matter")) matter = 1;
     else if (!strcmp(a, "--reference-server")) reference = 1;
+    else if (!strcmp(a, "--triggered")) c.triggered = 1;
+    else if (!strcmp(a, "--clip-folders")) c.clip_folders = 1;
+    else if (!strcmp(a, "--clip") && clips < 16 && sscanf(v, "%lf:%lf", &clip_at[clips], &clip_len[clips]) == 2) clips++, i++;
     else return usage();
   }
   if (fps <= 0 || speed <= 0) return usage();
@@ -183,6 +201,7 @@ int main(int argc, char** argv) {
   if (psa_dir && chdir(psa_dir) != 0) return fprintf(stderr, "cannot enter %s\n", psa_dir), 1;
   c.interface = interface;
   c.on_event = on_event;
+  c.on_keyframe_needed = on_keyframe_needed;
   if (matter) c.profile = cmr_matter_profile(interface, c.segment_ms ? c.segment_ms : 4000, c.chunk_ms, reference);
 
   char why[300];
@@ -200,6 +219,13 @@ int main(int argc, char** argv) {
     const int64_t due = start + (int64_t)((double)capture / speed);
     const int64_t wait = due - now_us();
     if (wait > 0) usleep((useconds_t)wait);
+    for (int k = 0; k < clips; k++)
+      if (!clip_done[k] && (double)capture / 1e6 >= clip_at[k]) {
+        clip_done[k] = 1;
+        if (clip_len[k] < 0) printf("%7.3f s  trigger: a clip with no end\n", since());
+        else printf("%7.3f s  trigger: a clip of %.1f s\n", since(), clip_len[k]);
+        cmr_begin_clip(r, clip_len[k] < 0 ? -1 : (int64_t)(clip_len[k] * 1000));
+      }
     cmr_push_frame(r, video, clip + f->start, f->size, 1000000 + capture, f->keyframe);
   }
   const int ok = cmr_stop(r, 30000) == 0;

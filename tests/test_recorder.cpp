@@ -1,4 +1,4 @@
-// Step C1.20b — the recorder (src/recorder/recorder.h) over a real socket on
+// Steps C1.20b, C1.22 — the recorder (src/recorder/recorder.h) over a real socket on
 // 127.0.0.1 to a receiving entity in memory (upload_test_server.h): frames in
 // as an encoder makes them (Annex B), uploads out; a second thread pushing; the
 // queue limit; Matter's profile; a settings error.
@@ -146,7 +146,7 @@ TEST(recorder_records_frames_from_an_encoder_through_a_socket) {
   }
   CHECK(rec.stop(5000));  // on the app's loop: begins; `stopped` follows
   CHECK(run_until(loop, [&] { return log.has(EventType::stopped); }, 5000));
-  CHECK_EQ(log.types(), "started stopped ");
+  CHECK_EQ(log.types(), "clip_started clip_ended stopped ");
   const auto st = rec.stats();
   CHECK_EQ(st.frames, uint64_t(90));
   CHECK_EQ(st.dropped_waiting, uint64_t(2));
@@ -198,7 +198,7 @@ TEST(recorder_takes_frames_from_another_thread_on_its_own_thread) {
   server_loop.post([&] { server_loop.stop(); });
   server_thread.join();
   std::lock_guard<std::mutex> lock(log_mutex);
-  CHECK_EQ(log.types(), "started stopped ");
+  CHECK_EQ(log.types(), "clip_started clip_ended stopped ");
   CHECK(uploaded >= 3);  // the MPD, the header, two segments
   CHECK(s.server.store.count("video/segment-2.cmfv") == 1);
 }
@@ -355,4 +355,198 @@ TEST(recorder_refuses_what_cannot_work) {
   CHECK_EQ(why, "https://ingest.test/up: a publishing point ends with '/'");
   const Bytes f = frame(true);
   CHECK(!rec.push_frame(0, f.data(), f.size(), 0, true));  // not started
+}
+
+// ---------------------------------------------------------------------------
+// C1.22: clips
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A camera for the clip tests: 30 fps, a keyframe of its own every `gop` frames — and one
+// at once when the recorder asks (unless it is told to ignore requests).
+struct Camera {
+  Recorder* rec = nullptr;
+  int gop = 60;
+  bool obey = true;
+  bool asked = false;
+  int requests = 0;
+  int64_t frame_no = 0;
+  // Push `n` frames; returns how many the recorder took.
+  int push(int n) {
+    int taken = 0;
+    for (int i = 0; i < n; i++, frame_no++) {
+      const bool key = frame_no % gop == 0 || (obey && asked);
+      if (key) asked = false;
+      const Bytes f = frame(key);
+      if (rec->push_frame(0, f.data(), f.size(), frame_no * 1000000 / 30, key)) taken++;  // exactly 30 fps
+    }
+    return taken;
+  }
+};
+
+struct ClipRig {
+  EventLoop loop;
+  SocketServer server{loop};
+  Log log;
+  Camera camera;
+  std::unique_ptr<Recorder> rec;
+  explicit ClipRig(std::function<void(RecorderConfig&)> setup = {}) {
+    RecorderConfig c;
+    c.url = server.url();
+    c.loop = &loop;
+    c.continuous = false;
+    c.ingest.segments.segment_ms = 1000;
+    c.clip_folders = true;
+    c.on_keyframe_needed = [this] {
+      camera.requests++;
+      camera.asked = true;
+    };
+    if (setup) setup(c);
+    rec = std::make_unique<Recorder>(c, [this](const Event& e) { log.events.push_back(e); });
+    camera.rec = rec.get();
+    VideoTrack t;
+    t.fps_milli = 30000;
+    t.bitrate = 2000000;
+    rec->add_video_track(t);
+    rec->start();
+  }
+  void run(int64_t ms = 5) { run_until(loop, [] { return false; }, ms); }
+  std::string ended(size_t n = 0) const {  // the n-th clip_ended's reason
+    for (const Event& e : log.events)
+      if (e.type == EventType::clip_ended && n-- == 0) return e.text;
+    return "";
+  }
+};
+
+}  // namespace
+
+TEST(recorder_clip_begins_at_the_keyframe_it_asked_for_and_ends_at_its_length) {
+  ClipRig r;
+  // Armed, no clip: frames are not even taken.
+  CHECK_EQ(r.camera.push(15), 0);
+  CHECK(r.rec->begin_clip(1000));
+  r.run();  // the recorder asks for a keyframe ...
+  CHECK_EQ(r.camera.requests, 1);
+  // ... the camera's next frame is one: the clip begins there and lasts 1 s = 30 frames.
+  CHECK(r.camera.push(60) > 0);
+  r.run(20);
+  const auto st = r.rec->stats();
+  CHECK_EQ(st.clips, uint64_t(1));
+  CHECK_EQ(st.frames, uint64_t(30));
+  CHECK_EQ(st.dropped_waiting, uint64_t(0));  // the asked-for keyframe came first: nothing waited
+  CHECK_EQ(r.log.types(), "clip_started clip_ended ");
+  CHECK_EQ(r.ended(), "its length");
+  // After it, nothing is taken again.
+  CHECK_EQ(r.camera.push(10), 0);
+  r.rec->stop(3000);
+  run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
+  CHECK(r.server.server.store.count("clip_1/video/init.cmfv") == 1);
+  CHECK(r.server.server.store.count("clip_1/video/segment-1.cmfv") == 1);
+}
+
+TEST(recorder_clip_is_extended_while_it_runs) {
+  // extend_clip: a new length from the clip's first keyframe.
+  {
+    ClipRig r;
+    r.rec->begin_clip(1000);
+    r.run();
+    r.camera.push(15);  // 0.5 s in
+    r.run();
+    r.rec->extend_clip(2500);
+    r.run();
+    r.camera.push(120);
+    r.run(20);
+    CHECK_EQ(r.rec->stats().frames, uint64_t(75));  // 2.5 s
+    CHECK_EQ(r.ended(), "its length");
+  }
+  // begin_clip during a clip (another trigger): it goes on until at least that long from now.
+  {
+    ClipRig r;
+    r.rec->begin_clip(1000);
+    r.run();
+    r.camera.push(24);  // 0.8 s in
+    r.run();
+    r.rec->begin_clip(1000);
+    r.run();
+    r.camera.push(120);
+    r.run(20);
+    CHECK_EQ(r.rec->stats().clips, uint64_t(1));     // the same clip, longer
+    const uint64_t frames = r.rec->stats().frames;    // ≈ 0.77 s + 1 s
+    CHECK(frames >= 53 && frames <= 55);
+  }
+}
+
+TEST(recorder_matter_clips_number_their_sessions_on) {
+  std::vector<uint64_t> next;
+  ClipRig r([&](RecorderConfig& c) {
+    matter_push_av::TransportConfig m;
+    m.options.interface = matter_push_av::CmafInterface::interface1;
+    m.options.segment_duration_ms = 1000;
+    m.max_session_ms = 1000;  // short sessions, to see a clip split
+    c.producer = matter_push_av::producer_factory(m, [&](uint64_t n) { next.push_back(n); });
+  });
+  r.camera.gop = 30;  // a keyframe every second: sessions can split there
+  // Clip 1: 2.5 s → sessions 1, 2, 3. Clip 2: session 4.
+  r.rec->begin_clip(2500);
+  r.run();
+  r.camera.push(90);
+  r.run(20);
+  r.rec->begin_clip(500);
+  r.run();
+  r.camera.push(30);
+  r.run(20);
+  r.rec->stop(3000);
+  run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
+  CHECK(!r.log.has(EventType::failed));
+  CHECK_EQ(r.rec->stats().clips, uint64_t(2));
+  for (int s = 1; s <= 4; s++)
+    CHECK(r.server.server.store.count("session_" + std::to_string(s) + "/video/segment_1001.m4s") == 1);
+  CHECK(next == std::vector<uint64_t>({4, 5}));  // what the app persists after each clip
+}
+
+TEST(recorder_clip_waits_for_a_keyframe_that_was_not_made_on_request) {
+  ClipRig r;
+  r.camera.obey = false;  // an encoder that ignores the request
+  r.camera.gop = 30;
+  r.camera.push(5);
+  r.rec->begin_clip(500);
+  r.run();
+  r.camera.push(60);
+  r.run(20);
+  // Frames 5..29 waited; the clip began at the encoder's own keyframe (frame 30).
+  CHECK_EQ(r.rec->stats().dropped_waiting, uint64_t(25));
+  CHECK_EQ(r.rec->stats().frames, uint64_t(15));
+}
+
+TEST(recorder_clip_ends_on_request_is_cancelled_or_ended_by_the_clock) {
+  // end_clip() before the keyframe came: cancelled. After: ended.
+  {
+    ClipRig r;
+    r.camera.obey = false;
+    r.camera.frame_no = 1;  // no keyframe soon
+    r.rec->begin_clip(Recorder::kNoEnd);
+    r.run();
+    r.rec->end_clip();
+    r.run();
+    CHECK_EQ(r.ended(), "cancelled before its keyframe came");
+    r.camera.obey = true;
+    r.rec->begin_clip(Recorder::kNoEnd);
+    r.run();
+    r.camera.push(20);
+    r.run();
+    r.rec->end_clip();
+    r.run(20);
+    CHECK_EQ(r.ended(1), "ended");
+    CHECK_EQ(r.rec->stats().frames, uint64_t(20));
+  }
+  // The camera stops sending mid-clip: the clock ends it (its length + the grace).
+  {
+    ClipRig r([](RecorderConfig& c) { c.clip_grace_ms = 50; });
+    r.rec->begin_clip(300);
+    r.run();
+    r.camera.push(3);
+    r.run(500);
+    CHECK_EQ(r.ended(), "no frames came: ended by the clock");
+  }
 }

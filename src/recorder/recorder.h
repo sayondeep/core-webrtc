@@ -1,4 +1,4 @@
-// recorder.h — Step C1.20b: the recorder's public C++ interface. Frames in,
+// recorder.h — Steps C1.20b, C1.22: the recorder's public C++ interface. Frames in,
 // CMAF uploads out, from one object; the C interface (cmaf_recorder.h) wraps it.
 //
 //   camera / encoder thread(s)                the recorder's thread (its EventLoop)
@@ -8,18 +8,30 @@
 //                                               every event is called from here
 //
 // THREADS. The recorder runs on ONE thread with its own EventLoop (or on the
-// app's loop, RecorderConfig::loop). push_frame() is the only call meant for
-// other threads: it copies the frame, queues it under a short lock and wakes the
-// loop — the camera is never held up by TLS or the network. Events come on the
-// recorder's thread: return quickly.
+// app's loop, RecorderConfig::loop). push_frame(), begin_clip(), extend_clip()
+// and end_clip() may be called from any thread. Events — and on_keyframe_needed —
+// come on the recorder's thread: return quickly.
+//
+// CLIPS (C1.22). After start() the recorder is ARMED: frames may flow, nothing is
+// kept. A clip is what gets recorded. begin_clip() asks the app for a keyframe
+// (on_keyframe_needed: the encoder makes one now) and the clip begins AT that
+// keyframe — a new segment at the trigger point, so no trigger lands in the middle
+// of a segment and no pre-roll buffer is needed (Matter: "a transmission caused by
+// a trigger activation always begins on the segment (or key-frame) boundary").
+// The clip ends at its length (capture time since its first keyframe), at
+// end_clip(), or at stop(): the last segment (lmsg), the closing manifests.
+// extend_clip() changes the length while it runs (Matter's augmentation). Between
+// clips push_frame() takes nothing — no copy, no work. Each clip gets its own
+// producer: Matter's sessions continue their numbering; the generic profile can
+// put each clip in its own folder. WHEN to record (motion, commands, blind
+// periods) is the caller's — upstream's PushAVTransport in the Matter app.
+// RecorderConfig::continuous (the default): one clip from start() to stop().
 //
 // FRAMES. Annex B as encoders make it (start codes, SPS/PPS with keyframes) and
 // a capture time from any monotonic clock, in microseconds — the fields of
 // Track A's media::Frame. Parameter sets: given in add_video_track(), or taken
-// from the first keyframe. Frames before a track's first keyframe are dropped.
-// Decode time = capture time since the first keyframe, at 90 kHz; UTC = the
-// clock at that first keyframe plus the same offset (one timeline, even if the
-// wall clock jumps).
+// from the clip's first keyframe. Decode time = capture time since the clip's
+// first keyframe, at 90 kHz; UTC = the clock at that keyframe plus the same offset.
 //
 // THE QUEUE. Bounded in bytes. Full: the frame is dropped, and so is every frame
 // of that track until its next keyframe — a P-frame without its predecessors
@@ -57,7 +69,7 @@ struct VideoTrack {
   Bytes sps, pps;                     // empty: from the first keyframe
 };
 
-enum class EventType { started, connection, uploaded, lost, dropped, problem, failed, stopped };
+enum class EventType { clip_started, clip_ended, connection, uploaded, lost, dropped, problem, failed, stopped };
 const char* event_name(EventType t);
 
 struct Event {
@@ -65,54 +77,73 @@ struct Event {
   std::string path;   // uploaded, lost
   int status = 0;     // uploaded: the HTTP status
   int attempt = 0;    // uploaded
-  uint64_t count = 0; // dropped: frames since the last report
-  std::string text;   // connection: state and why; lost, dropped, problem, failed: why
+  uint64_t count = 0; // dropped: frames since the last report; clip_started, clip_ended: the clip's number
+  std::string text;   // clip_started: how long its keyframe took; clip_ended: why; connection: the state and
+                      // why; lost, dropped, problem, failed: why
 };
 
 struct RecorderConfig {
   std::string url;                  // https://host[:port]/publishing/point/
   upload::UploaderConfig upload;    // TLS (roots, identity), resend budget, timeouts; its endpoint comes from `url`
   ingest::IngestConfig ingest;      // the generic profile: interface, segment and chunk durations ...
+  bool clip_folders = false;        // the generic profile: each clip in "clip_N/" (else they share names)
   ingest::ProducerFactory producer; // a profile's own (Matter's); empty: an IngestSession with `ingest`
+  bool continuous = true;           // one clip from start() to stop(); false: clips by begin_clip()
+  // On the recorder's thread when a clip needs a keyframe now (e.g. FrameBus::request_keyframe()).
+  // Without it, a clip begins at the next keyframe the encoder makes on its own.
+  std::function<void()> on_keyframe_needed;
   size_t frame_queue_bytes = 4u << 20;
   std::function<int64_t()> utc_now_ms;  // empty: the system clock
   EventLoop* loop = nullptr;        // run on this loop (its thread); null: the recorder's own thread
   int core = -1;                    // own thread: pinned to this core (-1: any)
   int priority = 5;
   size_t stack_bytes = 16384;
+  int64_t clip_grace_ms = 2000;     // a clip with a length ends this long after it even if frames stop coming
 };
 
 class Recorder {
  public:
+  static constexpr int64_t kNoEnd = -1;
+
   Recorder(RecorderConfig config, std::function<void(const Event&)> on_event);
   ~Recorder();  // stops at once: no last segment, no waiting (call stop() first for that)
   Recorder(const Recorder&) = delete;
   Recorder& operator=(const Recorder&) = delete;
 
-  // Before start(). Returns the track's index for push_frame().
+  // Before start(). Returns the track's index for push_frame(), or -1.
   int add_video_track(const VideoTrack& track, std::string* error = nullptr);
-  // Ready for frames; the recording begins with the first keyframe of track 0.
+  // Armed. With `continuous`, the one clip begins at the first keyframe of track 0.
   bool start(std::string* error = nullptr);
-  // From any thread. False: not taken (not started, stopped, or dropped — see the events).
+  // Any thread. False: not taken (not armed, no clip, or dropped — see the events).
   bool push_frame(size_t track, const uint8_t* annex_b, size_t size, int64_t capture_us, bool keyframe);
-  // The last segment and the closing manifests, then wait for the uploads — at most wait_ms.
+
+  // Any thread. A clip of `length_ms` (kNoEnd: until end_clip()), from the next keyframe of
+  // track 0. During a clip: the clip goes on until at least length_ms from now. False if not armed.
+  bool begin_clip(int64_t length_ms);
+  // Any thread. The running (or pending) clip's length, from its first keyframe (kNoEnd: none).
+  void extend_clip(int64_t length_ms);
+  // Any thread. The clip ends now (a pending one is cancelled).
+  void end_clip();
+  // The clip (if any) ends, then the uploads — at most wait_ms.
   // Own thread: blocks until `stopped`. On the app's loop: begins it, `stopped` follows.
   bool stop(int64_t wait_ms);
 
   struct Stats {
-    uint64_t frames = 0;            // pushed and recorded
+    uint64_t frames = 0;            // recorded (in a clip)
+    uint64_t clips = 0;             // begun
     uint64_t dropped_queue = 0;     // dropped because the queue was full (and until the next keyframe)
-    uint64_t dropped_waiting = 0;   // dropped before a track's first keyframe
+    uint64_t dropped_waiting = 0;   // dropped while a clip waited for its keyframe
     uint64_t lost = 0;              // segments the uploader gave up
   };
   Stats stats() const;
   bool failed() const { return run_ == Run::failed; }
 
  private:
-  enum class Run { idle, armed, recording, stopping, stopped, failed };
+  enum class Run { idle, armed, stopping, stopped, failed };
+  enum class Clip { none, pending, active };
   struct Track {
     VideoTrack config;
-    bool keyed = false;
+    bool keyed = false;  // in this clip
     uint64_t last_decode = 0;
     bool any = false;
   };
@@ -125,7 +156,12 @@ class Recorder {
 
   void drain();
   void process(Frame& f);
-  bool open(size_t track, int64_t capture_us, std::string* error);
+  bool open_clip(int64_t capture_us, std::string* error);
+  void finish_clip(uint64_t end_decode, const std::string& reason);
+  uint64_t end_of_last_frame() const;
+  void on_begin(int64_t length_ms);
+  void on_extend(int64_t length_ms);
+  void on_end();
   void begin_stop(int64_t wait_ms);
   void finish_stop();
   void fail(const std::string& why);
@@ -143,6 +179,7 @@ class Recorder {
   std::unique_ptr<ingest::Producer> producer_;
   std::vector<Track> tracks_;
   std::atomic<Run> run_{Run::idle};
+  std::atomic<bool> wanted_{false};  // a clip is pending or running: push_frame() takes frames
 
   // Shared with push_frame()'s threads.
   mutable std::mutex mutex_;
@@ -153,11 +190,16 @@ class Recorder {
   uint64_t dropped_queue_ = 0;
 
   // The loop's own.
+  Clip clip_ = Clip::none;
+  int64_t clip_length_us_ = kNoEnd;  // from the clip's first keyframe (capture time)
+  int64_t clip_requested_ms_ = 0;    // when begin_clip() came (steady clock): the keyframe's delay
+  EventLoop::TimerId clip_timer_ = 0;
   int64_t first_capture_us_ = 0;
+  int64_t last_capture_us_ = 0;
   int64_t utc0_ = 0;
   size_t problems_seen_ = 0;
   uint64_t reported_drops_ = 0;
-  std::atomic<uint64_t> frames_{0}, dropped_waiting_{0}, lost_{0};
+  std::atomic<uint64_t> frames_{0}, clips_{0}, dropped_waiting_{0}, lost_{0};
   int64_t stop_deadline_ = 0;
   std::function<void()> stop_check_;
   std::condition_variable stopped_cv_;

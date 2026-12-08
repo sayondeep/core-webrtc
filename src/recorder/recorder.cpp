@@ -1,4 +1,4 @@
-// recorder.cpp — Step C1.20b: the recorder. See recorder.h.
+// recorder.cpp — Steps C1.20b, C1.22: the recorder and its clips. See recorder.h.
 
 #include "recorder/recorder.h"
 
@@ -12,7 +12,8 @@ namespace wr::recorder {
 
 const char* event_name(EventType t) {
   switch (t) {
-    case EventType::started: return "started";
+    case EventType::clip_started: return "clip_started";
+    case EventType::clip_ended: return "clip_ended";
     case EventType::connection: return "connection";
     case EventType::uploaded: return "uploaded";
     case EventType::lost: return "lost";
@@ -39,6 +40,7 @@ Recorder::~Recorder() {
     loop_->post([this] { loop_->stop(); });
     thread_.join();
   }
+  if (clip_timer_) loop_->cancel_timer(clip_timer_);
   driver_.reset();  // before the uploader it drives
   producer_.reset();
   uploader_.reset();
@@ -79,7 +81,7 @@ bool Recorder::start(std::string* error) {
   if (!config_.producer) {
     std::string verdict;
     if (!ingest::IngestSession::validate(config_.ingest, &verdict)) return bad(verdict);
-    config_.producer = ingest::session_producer(config_.ingest);
+    config_.producer = ingest::session_producer(config_.ingest, config_.clip_folders);
   }
   upload::UploaderEvents ev;
   ev.on_state = [this](upload::State s, const std::string& w) {
@@ -98,16 +100,17 @@ bool Recorder::start(std::string* error) {
     EventLoop* loop = loop_;
     thread_ = platform::start_thread("recorder", config_.stack_bytes, config_.priority, [loop] { loop->run(); }, config_.core);
   }
+  if (config_.continuous) begin_clip(kNoEnd);
   return true;
 }
 
 // ---------------------------------------------------------------------------
-// push_frame: any thread
+// Any thread
 // ---------------------------------------------------------------------------
 
 bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_t capture_us, bool keyframe) {
-  const Run r = run_;
-  if ((r != Run::armed && r != Run::recording) || track >= tracks_.size()) return false;
+  // No clip pending or running: not taken — no copy, no work.
+  if (run_ != Run::armed || !wanted_ || track >= tracks_.size()) return false;
   std::lock_guard<std::mutex> lock(mutex_);
   if (dropping_[track]) {
     if (!keyframe) {
@@ -130,24 +133,69 @@ bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// The recorder's thread
-// ---------------------------------------------------------------------------
-
-void Recorder::drain() {
-  std::deque<Frame> frames;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    frames.swap(queue_);
-    queued_bytes_ = 0;
-    wake_posted_ = false;
-  }
-  for (Frame& f : frames) process(f);
-  report();
-  if (driver_) driver_->poke();
+bool Recorder::begin_clip(int64_t length_ms) {
+  if (run_ != Run::armed) return false;
+  wanted_ = true;  // at once: the keyframe the app makes for this clip must not be refused
+  loop_->post([this, length_ms] { on_begin(length_ms); });
+  return true;
 }
 
-bool Recorder::open(size_t track, int64_t capture_us, std::string* error) {
+void Recorder::extend_clip(int64_t length_ms) {
+  loop_->post([this, length_ms] { on_extend(length_ms); });
+}
+
+void Recorder::end_clip() {
+  loop_->post([this] { on_end(); });
+}
+
+// ---------------------------------------------------------------------------
+// The recorder's thread: clips
+// ---------------------------------------------------------------------------
+
+void Recorder::on_begin(int64_t length_ms) {
+  if (run_ != Run::armed) return;
+  const int64_t length_us = length_ms == kNoEnd ? kNoEnd : length_ms * 1000;
+  if (clip_ == Clip::active) {
+    // A trigger during a clip: it goes on until at least length_ms from now (the latest frame).
+    if (clip_length_us_ != kNoEnd)
+      clip_length_us_ = length_us == kNoEnd ? kNoEnd : std::max(clip_length_us_, last_capture_us_ - first_capture_us_ + length_us);
+    return on_extend(clip_length_us_ == kNoEnd ? kNoEnd : clip_length_us_ / 1000);
+  }
+  wanted_ = true;
+  clip_length_us_ = length_us;
+  if (clip_ == Clip::pending) return;  // still waiting for its keyframe: only the length changed
+  clip_ = Clip::pending;
+  clip_requested_ms_ = EventLoop::now_ms();
+  if (config_.on_keyframe_needed) config_.on_keyframe_needed();
+}
+
+void Recorder::on_extend(int64_t length_ms) {
+  if (clip_ == Clip::none) return;
+  clip_length_us_ = length_ms == kNoEnd ? kNoEnd : length_ms * 1000;
+  if (clip_ != Clip::active) return;
+  // The clock's backstop: a clip with a length ends a little after it even if frames stop coming.
+  if (clip_timer_) loop_->cancel_timer(clip_timer_);
+  clip_timer_ = 0;
+  if (clip_length_us_ == kNoEnd) return;
+  const int64_t left_ms = (clip_length_us_ - (last_capture_us_ - first_capture_us_)) / 1000 + config_.clip_grace_ms;
+  const uint64_t clip = clips_;
+  clip_timer_ = loop_->add_timer(std::max<int64_t>(0, left_ms), [this, clip] {
+    clip_timer_ = 0;
+    if (clip_ == Clip::active && clips_ == clip) finish_clip(end_of_last_frame(), "no frames came: ended by the clock");
+  });
+}
+
+void Recorder::on_end() {
+  if (clip_ == Clip::pending) {
+    clip_ = Clip::none;
+    wanted_ = false;
+    emit(Event{EventType::clip_ended, "", 0, 0, 0, "cancelled before its keyframe came"});
+  } else if (clip_ == Clip::active) {
+    finish_clip(end_of_last_frame(), "ended");
+  }
+}
+
+bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   std::vector<ingest::TrackConfig> configs;
   for (const Track& t : tracks_) {
     if (t.config.sps.empty() || t.config.pps.empty()) {
@@ -163,20 +211,65 @@ bool Recorder::open(size_t track, int64_t capture_us, std::string* error) {
     c.keyframe_interval_ms = t.config.keyframe_interval_ms;
     configs.push_back(c);
   }
-  (void)track;
-  producer_ = config_.producer(configs, *uploader_, error);
+  producer_ = config_.producer(configs, *uploader_, clips_ + 1, error);
   if (!producer_) return false;
   uploader_->set_rules(producer_->upload_rules());  // the protocol's rules for resending
   first_capture_us_ = capture_us;
+  last_capture_us_ = capture_us;
   utc0_ = utc_now();
+  problems_seen_ = 0;
+  for (Track& t : tracks_) t.keyed = false, t.any = false, t.last_decode = 0;
   if (!producer_->start(0, utc0_, error)) return false;
-  run_ = Run::recording;
-  emit(Event{EventType::started, "", 0, 0, 0, ""});
+  clips_++;
+  clip_ = Clip::active;
+  const int64_t waited = EventLoop::now_ms() - clip_requested_ms_;
+  emit(Event{EventType::clip_started, "", 0, 0, clips_, "its keyframe came " + std::to_string(waited) + " ms after the request"});
+  on_extend(clip_length_us_ == kNoEnd ? kNoEnd : clip_length_us_ / 1000);  // the clock's backstop
   return true;
 }
 
+uint64_t Recorder::end_of_last_frame() const {
+  uint64_t end = 0;
+  for (const Track& t : tracks_) {
+    const uint64_t frame = t.config.fps_milli ? uint64_t(90000) * 1000 / t.config.fps_milli : 3000;
+    if (t.any) end = std::max(end, t.last_decode + frame);
+  }
+  return end;
+}
+
+void Recorder::finish_clip(uint64_t end_decode, const std::string& reason) {
+  if (clip_timer_) loop_->cancel_timer(clip_timer_);
+  clip_timer_ = 0;
+  std::string error;
+  const bool ok = producer_->finish(end_decode, utc0_ + int64_t(end_decode / 90), &error);
+  report();
+  producer_.reset();
+  clip_ = Clip::none;
+  wanted_ = false;
+  emit(Event{EventType::clip_ended, "", 0, 0, clips_, reason});
+  if (!ok) fail(error);
+  if (driver_) driver_->poke();
+}
+
+// ---------------------------------------------------------------------------
+// The recorder's thread: frames
+// ---------------------------------------------------------------------------
+
+void Recorder::drain() {
+  std::deque<Frame> frames;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    frames.swap(queue_);
+    queued_bytes_ = 0;
+    wake_posted_ = false;
+  }
+  for (Frame& f : frames) process(f);
+  report();
+  if (driver_) driver_->poke();
+}
+
 void Recorder::process(Frame& f) {
-  if (run_ != Run::armed && run_ != Run::recording) return;
+  if (run_ != Run::armed || clip_ == Clip::none) return;
   Track& t = tracks_[f.track];
   Bytes sample;
   mp4::FrameNals found;
@@ -185,18 +278,15 @@ void Recorder::process(Frame& f) {
   if (!found.pps.empty()) t.config.pps = found.pps;
   if (!found.picture) return;  // parameter sets alone: kept above
   const bool key = f.keyframe || found.keyframe;
-  if (!t.keyed && !key) {
-    dropped_waiting_++;
-    return;
-  }
-  if (run_ == Run::armed) {
-    // The recording begins with track 0's first keyframe, once every track's parameter sets are known.
-    std::string error;
-    if (f.track != 0) {
+  if (clip_ == Clip::pending) {
+    // The clip begins at the next keyframe of track 0 (the one asked for, or the encoder's own).
+    if (f.track != 0 || !key) {
       dropped_waiting_++;
       return;
     }
-    if (!open(f.track, f.capture_us, &error)) {
+    std::string error;
+    if (!open_clip(f.capture_us, &error)) {
+      producer_.reset();
       if (error.rfind("no SPS/PPS", 0) == 0) {
         dropped_waiting_++;
         return;
@@ -204,12 +294,20 @@ void Recorder::process(Frame& f) {
       return fail(error);
     }
   }
+  if (!t.keyed && !key) {
+    dropped_waiting_++;  // another track, before its first keyframe in this clip
+    return;
+  }
   t.keyed = true;
   if (f.capture_us < first_capture_us_) {
     dropped_waiting_++;
     return;
   }
   const int64_t since = f.capture_us - first_capture_us_;
+  if (clip_length_us_ != kNoEnd && since >= clip_length_us_) {
+    // Its length is reached: this frame is the first one past it.
+    return finish_clip(uint64_t(clip_length_us_) * 9 / 100, "its length");
+  }
   const uint64_t decode = uint64_t(since) * 9 / 100;  // µs → 90 kHz
   if (t.any && decode <= t.last_decode) {
     dropped_waiting_++;  // a capture time that does not move forward cannot be a new frame
@@ -219,6 +317,7 @@ void Recorder::process(Frame& f) {
   if (!producer_->push(f.track, sample.data(), sample.size(), decode, key, utc0_ + since / 1000, &error)) return fail(error);
   t.last_decode = decode;
   t.any = true;
+  last_capture_us_ = std::max(last_capture_us_, f.capture_us);
   frames_++;
 }
 
@@ -238,11 +337,15 @@ void Recorder::report() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Stopping and failing
+// ---------------------------------------------------------------------------
+
 bool Recorder::stop(int64_t wait_ms) {
-  const Run r = run_;
-  if (r == Run::idle) return false;
+  if (run_ == Run::idle) return false;
   if (!own_loop_) {
-    begin_stop(wait_ms);
+    // Queued like everything else: a begin_clip() or frames posted before stop() come first.
+    loop_->post([this, wait_ms] { begin_stop(wait_ms); });
     return true;
   }
   {
@@ -255,20 +358,14 @@ bool Recorder::stop(int64_t wait_ms) {
 }
 
 void Recorder::begin_stop(int64_t wait_ms) {
-  drain();  // what is queued still counts
-  if (run_ == Run::recording && producer_) {
-    // The end of the last frame: one frame duration after it (from the stated rate, else 1/30 s).
-    uint64_t end = 0;
-    for (const Track& t : tracks_) {
-      const uint64_t frame = t.config.fps_milli ? uint64_t(90000) * 1000 / t.config.fps_milli : 3000;
-      if (t.any) end = std::max(end, t.last_decode + frame);
-    }
-    std::string error;
-    if (!producer_->finish(end, utc0_ + int64_t(end / 90), &error)) fail(error);
+  if (run_ == Run::armed) {
+    drain();  // what is queued still counts
+    on_end();
     report();
   }
-  if (run_ == Run::failed || run_ == Run::armed || run_ == Run::idle) return finish_stop();
+  if (run_ == Run::failed || !uploader_) return finish_stop();
   run_ = Run::stopping;
+  wanted_ = false;
   driver_->poke();
   stop_deadline_ = EventLoop::now_ms() + wait_ms;
   // Wait for the uploads: every 20 ms, until the uploader is idle (or failed), or the time is up.
@@ -282,6 +379,7 @@ void Recorder::begin_stop(int64_t wait_ms) {
 
 void Recorder::finish_stop() {
   if (run_ != Run::failed) run_ = Run::stopped;
+  wanted_ = false;
   std::string left = uploader_ && !uploader_->idle() ? std::to_string(uploader_->pending()) + " uploads unfinished" : "";
   emit(Event{EventType::stopped, "", 0, 0, 0, left});
   std::lock_guard<std::mutex> lock(stopped_mutex_);
@@ -293,6 +391,9 @@ void Recorder::fail(const std::string& why) {
   if (run_ == Run::failed) return;
   const bool stopping = run_ == Run::stopping;
   run_ = Run::failed;
+  wanted_ = false;
+  if (clip_timer_) loop_->cancel_timer(clip_timer_);
+  clip_timer_ = 0;
   emit(Event{EventType::failed, "", 0, 0, 0, why});
   if (stopping) finish_stop();
 }
@@ -300,6 +401,7 @@ void Recorder::fail(const std::string& why) {
 Recorder::Stats Recorder::stats() const {
   Stats s;
   s.frames = frames_;
+  s.clips = clips_;
   s.dropped_waiting = dropped_waiting_;
   s.lost = lost_;
   std::lock_guard<std::mutex> lock(mutex_);

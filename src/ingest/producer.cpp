@@ -23,10 +23,13 @@ class SessionProducer : public Producer {
 
 }  // namespace
 
-ProducerFactory session_producer(const IngestConfig& config) {
-  return [config](const std::vector<TrackConfig>& tracks, UploadSink& sink, std::string* error) -> std::unique_ptr<Producer> {
-    if (!IngestSession::validate(config, error)) return nullptr;
-    auto p = std::make_unique<SessionProducer>(config, sink);
+ProducerFactory session_producer(const IngestConfig& config, bool clip_folders) {
+  return [config, clip_folders](const std::vector<TrackConfig>& tracks, UploadSink& sink, uint64_t clip,
+                                std::string* error) -> std::unique_ptr<Producer> {
+    IngestConfig c = config;
+    if (clip_folders) c.naming.prefix = config.naming.prefix + "clip_" + std::to_string(clip) + "/";
+    if (!IngestSession::validate(c, error)) return nullptr;
+    auto p = std::make_unique<SessionProducer>(c, sink);
     for (const TrackConfig& t : tracks)
       if (!p->add(t, error)) return nullptr;
     return p;

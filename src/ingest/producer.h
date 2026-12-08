@@ -31,11 +31,14 @@ class Producer {
   virtual UploadRules upload_rules() const { return {}; }
 };
 
-// Made when the recorder knows every track (its parameter sets come with the first keyframe).
-using ProducerFactory =
-    std::function<std::unique_ptr<Producer>(const std::vector<TrackConfig>& tracks, UploadSink& sink, std::string* error)>;
+// Made when a clip begins (C1.22): the recorder knows every track then (parameter sets come with
+// the first keyframe). `clip` counts the recorder's clips from 1.
+using ProducerFactory = std::function<std::unique_ptr<Producer>(const std::vector<TrackConfig>& tracks, UploadSink& sink,
+                                                                uint64_t clip, std::string* error)>;
 
-// The generic profile: one IngestSession with these settings.
-ProducerFactory session_producer(const IngestConfig& config);
+// The generic profile: one IngestSession per clip with these settings. `clip_folders`: each clip
+// in its own folder below the publishing point ("clip_1/", "clip_2/" ...); without it every clip
+// uses the same names, and a later clip replaces the files of an earlier one.
+ProducerFactory session_producer(const IngestConfig& config, bool clip_folders = false);
 
 }  // namespace wr::ingest
