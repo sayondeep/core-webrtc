@@ -326,7 +326,13 @@ void Uploader::on_secure() {
   last_rx_ms_ = now_ms_;
   deadline_ = -1;
   backoff_ms_ = 0;
-  set_state(State::connected);
+  // Which TLS was agreed (C1.25c: a production server's choices are not a test server's).
+  std::string how;
+  if (tls_) {
+    const tls::Peer& p = tls_->peer();
+    how = p.version + ", " + p.cipher_suite + (p.alpn.empty() ? "" : ", " + p.alpn);
+  }
+  set_state(State::connected, how);
   pump();
 }
 
@@ -645,6 +651,13 @@ void Uploader::resend_header_before(const std::string& folder) {
 void Uploader::lose(uint64_t id, const std::string& why) {
   auto it = std::find_if(items_.begin(), items_.end(), [id](const Item& i) { return i.id == id; });
   if (it == items_.end()) return;
+  // C1.25c: how far behind the uplink was — the backlog against the budget, before this one goes.
+  std::string text = why;
+  const std::string kBudget = "(resend budget)";
+  const size_t at = text.rfind(kBudget);
+  if (at != std::string::npos)
+    text.replace(at, kBudget.size(), "(resend budget: " + std::to_string(kept_bytes_ / 1024) + " KB kept of " +
+                                         std::to_string(config_.resend_budget / 1024) + " KB)");
   kept_bytes_ -= it->copy.size();
   const std::string path = it->head.path;
   if (it->kind == Kind::segment && !it->head.keep) {  // its substitute (if one comes) goes here
@@ -654,7 +667,7 @@ void Uploader::lose(uint64_t id, const std::string& why) {
   }
   items_.erase(it);
   lost_++;
-  if (ev_.on_lost) ev_.on_lost(path, why);
+  if (ev_.on_lost) ev_.on_lost(path, text);
 }
 
 void Uploader::bury() {

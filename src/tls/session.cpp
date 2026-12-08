@@ -293,6 +293,13 @@ int Session::on_recv(uint8_t* buf, size_t size) {
   if (left == 0) return MBEDTLS_ERR_SSL_WANT_READ;
   const size_t n = std::min(size, left);
   std::copy(in_.begin() + long(in_at_), in_.begin() + long(in_at_ + n), buf);
+  for (size_t i = 0; i < n; i++) {  // keep the last bytes (see from_error)
+    if (last_in_n_ == last_in_.size()) {
+      std::copy(last_in_.begin() + 1, last_in_.end(), last_in_.begin());
+      last_in_n_--;
+    }
+    last_in_[last_in_n_++] = buf[i];
+  }
   in_at_ += n;
   if (in_at_ == in_.size()) {
     in_.clear();
@@ -382,6 +389,42 @@ Failure Session::from_error(int rc, std::string* why) {
         a == MBEDTLS_SSL_ALERT_MSG_CERT_UNKNOWN || a == MBEDTLS_SSL_ALERT_MSG_ACCESS_DENIED)
       return Failure::certificate;
     return Failure::alert;
+  }
+  if (rc == MBEDTLS_ERR_SSL_UNEXPECTED_MESSAGE) {
+    // C1.25c (found mid-upload to a production server): say WHAT came. The record that was refused is still the
+    // current one: its type, and for a handshake message its type byte (4 ticket, 13 certificate
+    // request, 24 key update) and the reassembly state (a message split over records).
+    const int type = ssl->MBEDTLS_PRIVATE(in_msgtype);
+    const size_t len = ssl->MBEDTLS_PRIVATE(in_msglen);
+    char detail[160];
+    if (type == MBEDTLS_SSL_MSG_HANDSHAKE && len > 0 && ssl->MBEDTLS_PRIVATE(in_msg) != nullptr) {
+      std::snprintf(detail, sizeof detail, "a handshake message of type %u (record %zu bytes, message %zu, %zu gathered so far)",
+                    unsigned(ssl->MBEDTLS_PRIVATE(in_msg)[0]), len, size_t(ssl->MBEDTLS_PRIVATE(in_hslen)),
+                    size_t(ssl->MBEDTLS_PRIVATE(in_hsfraglen)));
+    } else {
+      std::snprintf(detail, sizeof detail, "a record of type %d (%zu bytes; %zu bytes of a split handshake message pending)", type,
+                    len, size_t(ssl->MBEDTLS_PRIVATE(in_hsfraglen)));
+    }
+    *why = std::string("unexpected message from the peer: ") + detail;
+    // The decrypted record, its type byte and padding, and what lies behind it in the buffer
+    // (records are read to a fixed place at the start of a 16 KB buffer: these bytes are inside it).
+    const unsigned char* m = ssl->MBEDTLS_PRIVATE(in_msg);
+    if (m != nullptr && len < 64) {
+      *why += "; bytes:";
+      for (size_t i = 0; i < len + 1 + 24; i++) {
+        char hex[4];
+        std::snprintf(hex, sizeof hex, i == len ? "|%02x" : " %02x", unsigned(m[i]));
+        *why += hex;
+      }
+    }
+    *why += "; the last bytes from the network:";
+    for (size_t i = 0; i < last_in_n_; i++) {
+      char hex[4];
+      std::snprintf(hex, sizeof hex, " %02x", unsigned(last_in_[i]));
+      *why += hex;
+    }
+    *why += " (" + hex_error(rc) + ")";
+    return Failure::protocol;
   }
   *why = "TLS error " + hex_error(rc);
   return Failure::protocol;

@@ -191,6 +191,10 @@ class Session {
   bool connected_once_ = false;
   bool data_received_ = false;
   Peer peer_;
+  // The last bytes handed to the library, as they came from the network (C1.25c: a refused
+  // record is printed next to them).
+  std::array<uint8_t, 48> last_in_{};
+  size_t last_in_n_ = 0;
 };
 
 // Why a certificate did not check out, in words, from mbedTLS's verify flags.

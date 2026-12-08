@@ -448,6 +448,8 @@ TEST(upload_a_slow_link_finishes_the_segment_being_sent) {
   }
   CHECK(!lost.empty());
   for (const auto& w : why) CHECK(w.find("cut while sending") == std::string::npos);  // never the one being sent
+  // C1.25c: the reason says how far behind the uplink was.
+  for (const auto& w : why) CHECK(w.find(" KB kept of 48 KB)") != std::string::npos);
   size_t whole = 0;
   for (int n = 1; n <= 20; n++) {
     const std::string p = "video/segment-" + std::to_string(n) + ".cmfv";
