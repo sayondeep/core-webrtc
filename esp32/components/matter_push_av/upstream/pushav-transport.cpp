@@ -387,6 +387,13 @@ bool PushAVTransport::HandleTriggerDetected()
                 StartRecordingAndStreaming();
             }
         }
+        else
+        {
+            // CoreRTC: say so — upstream dropped the trigger silently. No recorder means the transport
+            // is Inactive here (e.g. restored after a reboot without its status: fixed in the manager).
+            ChipLogError(Camera, "PushAVTransport[%u]: trigger ignored, the transport is not Active here (no recorder)",
+                         mConnectionID);
+        }
         return true;
     }
 }

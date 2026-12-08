@@ -45,6 +45,21 @@ struct Options {
   // Every adaptation to connectedhomeip's push_av_server (a certification tool): see
   // matter_push_av::TransportConfig::reference_server. Never for a production server.
   bool reference_server = false;
+  // Segments and MPD as upstream's Linux camera uploads them, for receivers built against it
+  // (SmartThings): see matter_push_av::TransportConfig::upstream_style.
+  bool upstream_style = true;
+  // With upstream_style: the last MPD with one nominal duration (true) or the spec's timeline.
+  bool upstream_nominal = true;
+  // Ask the encoder for a keyframe at every segment boundary of a clip (RecorderConfig::
+  // keyframe_every_ms), `keyframe_lead_ms` ahead: segments start on their grid, so a nominal MPD
+  // is exact. The encoder is shared with live view: its viewers get these keyframes too.
+  bool keyframes_at_segments = true;
+  int64_t keyframe_lead_ms = 80;
+  // Bytes of unsent and unanswered segments kept while the uplink is slow (PSRAM, used only while
+  // a backlog exists). Past it the oldest segment is let go and replaced by a grey filler. 8 MB
+  // holds a whole 10 s clip at 4 Mbit/s with nothing sent (C1.25c: with live view on 2.4 GHz,
+  // the library's 3 MB cut a segment of a SmartThings clip).
+  size_t resend_budget = 8u << 20;
   int core = 0;  // the recorders' thread (uploads): with Wi-Fi, away from the camera
 };
 

@@ -135,6 +135,47 @@ private:
 class CameraPushAvManager : public chip::app::Clusters::PushAvStreamTransport::PushAvStreamTransportManager
 {
 public:
+    CameraPushAvManager()
+    {
+        // At boot, a stored transport's certificates: what the cluster does in AllocatePushTransport.
+        mLoadTLSCertsForRestore = [this](chip::FabricIndex fabric, uint16_t tlsEndpointID) {
+            using namespace chip::app::Clusters;
+            bool found = false;
+            CHIP_ERROR err = TlsClientManagementCommandDelegate::GetInstance().FindProvisionedEndpointByID(
+                chip::kRootEndpointId, fabric, tlsEndpointID, [&](auto & endpoint) -> CHIP_ERROR {
+                    auto rootBuffer   = std::make_unique<chip::PersistenceBuffer<CHIP_CONFIG_TLS_PERSISTED_ROOT_CERT_BYTES>>();
+                    auto clientBuffer = std::make_unique<chip::PersistenceBuffer<CHIP_CONFIG_TLS_PERSISTED_CLIENT_CERT_BYTES>>();
+                    VerifyOrReturnError(rootBuffer && clientBuffer, CHIP_ERROR_NO_MEMORY);
+                    Tls::CertificateTable::BufferedRootCert root(*rootBuffer);
+                    Tls::CertificateTable::BufferedClientCert client(*clientBuffer);
+                    VerifyOrReturnError(!endpoint.ccdid.IsNull(), CHIP_ERROR_NOT_FOUND);  // no client certificate
+                    ReturnErrorOnFailure(PushAvCertificateTable().GetRootCertificateEntry(fabric, endpoint.caid, root));
+                    ReturnErrorOnFailure(PushAvCertificateTable().GetClientCertificateEntry(fabric, endpoint.ccdid.Value(), client));
+                    SetTLSCerts(client, root);
+                    found = true;
+                    return CHIP_NO_ERROR;
+                });
+            return err == CHIP_NO_ERROR && found;
+        };
+    }
+
+    // The cluster restores its stored connections while the server starts — BEFORE the TLS clusters
+    // open their stores (seen on the P4: "the certificates of TLS endpoint 37 not found"). Restore on
+    // the Matter task's next turn: every cluster is up then, and no controller has connected yet.
+    CHIP_ERROR PersistentAttributesLoadedCallback() override
+    {
+        CHIP_ERROR err = chip::DeviceLayer::PlatformMgr().ScheduleWork(
+            [](intptr_t self) {
+                (void) reinterpret_cast<CameraPushAvManager *>(self)->PushAvStreamTransportManager::PersistentAttributesLoadedCallback();
+            },
+            reinterpret_cast<intptr_t>(this));
+        if (err != CHIP_NO_ERROR)
+        {
+            return PushAvStreamTransportManager::PersistentAttributesLoadedCallback();  // at once, as upstream
+        }
+        return CHIP_NO_ERROR;
+    }
+
     void SetPushAvStreamTransportServer(chip::app::Clusters::PushAvStreamTransportServer * server) override
     {
         PushAvStreamTransportManager::SetPushAvStreamTransportServer(server);

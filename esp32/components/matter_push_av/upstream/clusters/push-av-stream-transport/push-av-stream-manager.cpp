@@ -644,12 +644,31 @@ PushAvStreamTransportManager::PersistentAttributesLoadedCallback()
             const auto transportOptionsPtr = transportConfig.GetTransportOptionsPtr();
             if (transportOptionsPtr)
             {
+                // CoreRTC: this connection's TLS certificates. Upstream re-allocated with whatever the
+                // buffers held (after a reboot: nothing), so a restored transport could not connect.
+                mBufferRootCert.clear();
+                mBufferClientCert.clear();
+                mBufferClientCertKey.clear();
+                mBufferIntermediateCerts.clear();
+                if (!mLoadTLSCertsForRestore ||
+                    !mLoadTLSCertsForRestore(transportConfig.GetFabricIndex(), transportOptionsPtr->TLSEndpointID))
+                {
+                    ChipLogError(Zcl, "Connection %u: the certificates of TLS endpoint %u not found", connectionID,
+                                 transportOptionsPtr->TLSEndpointID);
+                }
                 Protocols::InteractionModel::Status status =
                     this->AllocatePushTransport(*transportOptionsPtr, connectionID, transportConfig.GetFabricIndex());
                 if (status != Protocols::InteractionModel::Status::Success)
                 {
                     ChipLogError(Zcl, "Failed to re-allocate transport for connection ID: %u, status: %u", connectionID,
                                  to_underlying(status));
+                }
+                // CoreRTC: and its stored status. A new transport starts Inactive (no recorder): a
+                // transport stored Active then took the controller's triggers and recorded nothing.
+                else if (transportConfig.transportStatus == TransportStatusEnum::kActive)
+                {
+                    mTransportMap[connectionID]->SetTransportStatus(TransportStatusEnum::kActive);
+                    ChipLogProgress(Zcl, "Connection %u restored Active", connectionID);
                 }
             }
             else

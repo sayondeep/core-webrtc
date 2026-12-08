@@ -49,6 +49,12 @@ void PushAVUploader::Open(const ClipSettings & s)
     Context * ctx = context();
     RecorderControl::Recording r;
     r.config.url = s.url;
+    r.config.upload.resend_budget = ctx->options.resend_budget;
+    if (ctx->options.keyframes_at_segments)
+    {
+        r.config.keyframe_every_ms = s.segmentMs;
+        r.config.keyframe_lead_ms  = ctx->options.keyframe_lead_ms;
+    }
 
     // TLS: what the transport's TLS endpoint names in the TLS clusters — PushAVTransport got it from
     // the manager (SetTLSCert) and gave it to us. Nothing else: without it the recording fails with
@@ -80,6 +86,8 @@ void PushAVUploader::Open(const ClipSettings & s)
     m.options.chunk_duration_ms   = s.chunkMs;
     m.split_by_time               = false;
     m.reference_server            = ctx->options.reference_server;
+    m.upstream_style              = ctx->options.upstream_style;
+    m.upstream_nominal            = ctx->options.upstream_nominal;
     auto session                  = mSession;
     r.config.producer             = matter_push_av::producer_factory(m, {}, [session] { return session->load(); });
 
@@ -217,7 +225,8 @@ void PushAVUploader::OnEvent(const Event & e)
     case EventType::uploaded:
         if (e.status / 100 == 2)
         {
-            ChipLogDetail(Camera, "PushAV[%u] uploaded %s", mConnectionID, e.path.c_str());
+            ChipLogProgress(Camera, "PushAV[%u] uploaded %s: %d (attempt %d)", mConnectionID, e.path.c_str(), e.status,
+                            e.attempt);
         }
         else
         {

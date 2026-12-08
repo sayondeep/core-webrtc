@@ -124,6 +124,11 @@ public:
     // Method to reset transport sink state - called by transports when starting transmission
     void ResetTransportSinkStateForTransport(PushAVTransport * transport);
 
+    // CoreRTC: at boot, loads the TLS certificates of a stored transport's TLS endpoint and hands them
+    // over with SetTLSCerts() — the cluster does that only in AllocatePushTransport's command handler,
+    // and the TLS clusters are the app's. False: not found (the transport then has no TLS settings).
+    std::function<bool(FabricIndex fabric, uint16_t tlsEndpointID)> mLoadTLSCertsForRestore;
+
 private:
     MediaController * mMediaController                         = nullptr;
     CameraDeviceInterface * mCameraDevice                      = nullptr;
