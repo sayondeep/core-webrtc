@@ -5,6 +5,9 @@
     python3 apps/pavs_check.py --master     the server from connectedhomeip master (a shallow
                                             clone in build-cmaf/receivers/, never your checkout)
     python3 apps/pavs_check.py --server-src DIR
+    python3 apps/pavs_check.py --patched    a THROWAWAY copy of the server with our patches
+                                            (apps/pavs_patches/, see its README.md)
+    python3 apps/pavs_check.py --patch 0001 only the patches whose names start like this
 
 What it does, all in the git-ignored build-cmaf/receivers/:
   1. a Python 3.12 venv with the server's requirements and its Hypercorn patch (the server
@@ -15,11 +18,17 @@ What it does, all in the git-ignored build-cmaf/receivers/:
      client certificate, one server stream per case;
   4. the server's own verdict (its stream.json) compared with what we EXPECT.
 
-The expectations are the point. Interface-1 and DASH must pass. HLS must fail, and in a
-known way, because of two server issues found in C1.15f (written up for upstream):
+The expectations are the point. Interface-1 and DASH must pass. HLS on the unchanged server
+must fail, and in a known way, because of two server issues found in C1.15f:
   - it refuses the spec's #EXT-X-PLAYLIST-TYPE:EVENT (its rule predates a spec fix);
   - it refuses every segment: X-EXTINF-duration is looked up case-sensitively.
-If HLS ever fails differently, or passes, the server changed: look, then update CASES.
+With --patched (C1.15h) the copy carries one patch per issue, and our spec-conformant HLS
+must pass completely. If anything comes out differently, the server (or our output)
+changed: look, then update expected().
+
+The patches never touch your checkout or this repo's tree: the server is copied into
+build-cmaf/receivers/pavs_check/server-src and patched there. A patch that no longer
+applies most likely means upstream changed that code — perhaps fixed it: check, and drop it.
 
 Exit status 0: every case as expected. Tooling, not product.
 """
@@ -40,21 +49,35 @@ BUILD = REPO / "build-cmaf"
 RECEIVERS = BUILD / "receivers"
 DEFAULT_SRC = Path.home() / "chip" / "connectedhomeip" / "src" / "tools" / "push_av_server"
 
-# name, matter_push_av options, server interface, expectation:
-#   ("pass",)                         every upload accepted, no error in stream.json
-#   ("refused", path_end, message)    the first refusal is this upload, for this reason
+PATCHES = Path(__file__).resolve().parent / "pavs_patches"
+HEADER_FIX, SPEC_RULE = "0001", "0002"  # the patch for each server issue (see pavs_patches/README.md)
+
+# name, matter_push_av options, server interface
 CASES = [
-    ("interface1_sessions", ["--interface", "1"], "cmaf-ingest", ("pass",)),
-    ("interface1_chunks", ["--interface", "1", "--chunk-ms", "500"], "cmaf-ingest", ("pass",)),
-    ("dash_sessions", ["--interface", "dash"], "dash", ("pass",)),
-    ("hls_spec", ["--interface", "hls"], "hls",
-     ("refused", "session_1/video/index.m3u8", "Initial media playlist must NOT contain #EXT-X-PLAYLIST-TYPE")),
-    ("hls_reference_playlists", ["--interface", "hls", "--reference-server"], "hls",
-     ("refused", "session_1/video/segment_1001.m4s", "HLS media segments must include X-EXTINF-duration header")),
-    ("hls_two_streams", ["--interface", "hls", "--reference-server", "--streams", "2"], "hls",
-     ("refused", "session_1/video1/segment_1001.m4s", "HLS media segments must include X-EXTINF-duration header")),
+    ("interface1_sessions", ["--interface", "1"], "cmaf-ingest"),
+    ("interface1_chunks", ["--interface", "1", "--chunk-ms", "500"], "cmaf-ingest"),
+    ("dash_sessions", ["--interface", "dash"], "dash"),
+    ("hls_spec", ["--interface", "hls"], "hls"),                                    # our default: the spec
+    ("hls_spec_two_streams", ["--interface", "hls", "--streams", "2"], "hls"),
+    ("hls_reference_playlists", ["--interface", "hls", "--reference-server"], "hls"),  # the server's older rule
 ]
 COMMON = ["--segment-ms", "2000", "--session-seconds", "4"]  # a 10 s clip: three sessions
+
+PLAYLIST_RULE = "Initial media playlist must NOT contain #EXT-X-PLAYLIST-TYPE"     # unchanged server
+SPEC_PLAYLIST = "Initial media playlist must contain #EXT-X-PLAYLIST-TYPE:EVENT"   # patched (0002)
+HEADER_BUG = "HLS media segments must include X-EXTINF-duration header"
+
+
+def expected(name, applied):
+    """("pass",) — every upload accepted; ("refused", path_end, message) — the first refusal."""
+    if not name.startswith("hls"):
+        return ("pass",)
+    first = "session_1/video1/" if "two_streams" in name else "session_1/video/"
+    header_fixed, spec_rule = HEADER_FIX in applied, SPEC_RULE in applied
+    spec_style = name != "hls_reference_playlists"
+    if spec_style != spec_rule:  # the playlists and the server's rule disagree: the first media playlist fails
+        return ("refused", first + "index.m3u8", SPEC_PLAYLIST if spec_rule else PLAYLIST_RULE)
+    return ("pass",) if header_fixed else ("refused", first + "segment_1001.m4s", HEADER_BUG)
 
 
 def run(cmd, **kw):
@@ -122,6 +145,8 @@ def main():
     ap.add_argument("--master", action="store_true", help="test connectedhomeip master")
     ap.add_argument("--server-src", help="a push_av_server folder to use")
     ap.add_argument("--clip", default=str(BUILD / "base720.h264"), help="raw H.264 input")
+    ap.add_argument("--patched", action="store_true", help="a throwaway copy with all of apps/pavs_patches/")
+    ap.add_argument("--patch", action="append", default=[], help="only the patches whose names start with this")
     args = ap.parse_args()
 
     tool = BUILD / "matter_push_av"
@@ -140,8 +165,29 @@ def main():
         shutil.rmtree(work)
     (work / "server").mkdir(parents=True)
 
+    # Our patches, on a throwaway copy only (C1.15h).
+    patches = sorted(PATCHES.glob("*.patch"))
+    if args.patch:
+        patches = [p for p in patches if any(p.name.startswith(x) for x in args.patch)]
+    elif not args.patched:
+        patches = []
+    applied = [p.name[:4] for p in patches]
+    if patches:
+        copy = work / "server-src"
+        shutil.copytree(src, copy, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        for p in patches:
+            with open(p) as f:
+                r = subprocess.run(["patch", "-d", str(copy), "-p1", "-s"], stdin=f, capture_output=True, text=True)
+            if r.returncode:
+                sys.exit(f"{p.name} does not apply to {src}: upstream changed that code — perhaps fixed it. "
+                         f"Check, then drop or refresh the patch.\n{r.stdout}{r.stderr}")
+        src = copy
+        print("server: a throwaway copy with " + ", ".join(p.name for p in patches))
+    else:
+        print("server: unchanged")
+
     # The uploads, as the Matter example makes them.
-    for name, opts, _, _ in CASES:
+    for name, opts, _ in CASES:
         r = run([str(tool), args.clip, str(work / name), *opts, *COMMON])
         if r.returncode:
             sys.exit(f"matter_push_av {name}: {r.stderr or r.stdout}")
@@ -165,7 +211,8 @@ def main():
         tls = ["--http2", "--cacert", str(ca), "--cert", str(dev / "dev.pem"), "--key", str(dev / "dev.key")]
 
         results = []
-        for name, _, interface, want_ in CASES:
+        for name, _, interface in CASES:
+            want_ = expected(name, applied)
             out = run(["curl", "-sS", *tls, "-X", "POST", f"{base}/streams?interface={interface}"]).stdout
             stream = json.loads(out)["id"]
             push = run([str(REPO / "apps" / "ingest_push.sh"), str(work / name), f"{base}/streams/{stream}/", *tls])
