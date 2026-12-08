@@ -688,3 +688,130 @@ TEST(ingest_push_after_a_gap_fills_it_first) {
   CHECK(s2.push(0, frame.data(), frame.size(), 90000, true, kNow, &error));
   CHECK(s2.problems().size() == 1 && s2.problems()[0].find("no filler") != std::string::npos);
 }
+
+// ---------------------------------------------------------------------------
+// Step C1.18b — segments sent while they are being made.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A streaming sink: whole uploads as before, and streamed ones as begin / body / end. Notes how
+// many frames had been pushed when each streamed upload got its first body bytes.
+struct StreamRecorder : StreamingUploadSink {
+  struct Streamed {
+    std::string path;
+    Bytes body;
+    size_t frames_at_first_body = 0;
+    bool ended = false;
+  };
+  std::vector<Upload> whole;
+  std::vector<Streamed> streamed;
+  std::string events;  // "W path" whole, "B path" begin, "E path" end
+  size_t frames = 0;    // set by the test as it pushes
+  uint64_t fail_body_at = 0;
+  bool upload(Upload&& u, std::string*) override {
+    events += "W " + u.path + " | ";
+    whole.push_back(std::move(u));
+    return true;
+  }
+  uint64_t begin(Upload&& head, std::string*) override {
+    events += "B " + head.path + " | ";
+    streamed.push_back({head.path, {}, 0, false});
+    return streamed.size();
+  }
+  bool body(uint64_t id, const uint8_t* d, size_t n, std::string* error) override {
+    if (fail_body_at && id == fail_body_at) return *error = "connection lost", false;
+    Streamed& s = streamed[id - 1];
+    if (s.body.empty()) s.frames_at_first_body = frames;
+    s.body.insert(s.body.end(), d, d + n);
+    return true;
+  }
+  bool end(uint64_t id, std::string*) override {
+    events += "E " + streamed[id - 1].path + " | ";
+    streamed[id - 1].ended = true;
+    return true;
+  }
+};
+
+}  // namespace
+
+TEST(ingest_streams_segments_while_they_are_made) {
+  // Interface-1, 1 s segments of 250 ms chunks, 3 s of video — streamed, and the same whole.
+  IngestConfig c = config(Interface::cmaf);
+  c.cmaf_mpd = false;
+  c.segments.chunk_ms = 250;
+  StreamRecorder s;
+  Recorder whole;
+  IngestSession streamed(c, s), plain(c, whole);
+  CHECK(streamed.streaming() && !plain.streaming());
+  std::string error;
+  CHECK(streamed.add_track(track("video"), &error) && plain.add_track(track("video"), &error));
+  CHECK(streamed.start(0, kNow, &error) && plain.start(0, kNow, &error));
+  Bytes frame = from_hex("00000002 6588");
+  for (uint64_t i = 0; i < 90; i++) {
+    s.frames = i;
+    CHECK(streamed.push(0, frame.data(), frame.size(), i * 3000, i % 30 == 0, kNow, &error));
+    CHECK(plain.push(0, frame.data(), frame.size(), i * 3000, i % 30 == 0, kNow, &error));
+  }
+  CHECK(streamed.finish(90 * 3000, kNow, &error) && plain.finish(90 * 3000, kNow, &error));
+  CHECK_EQ(error, "");
+
+  // The header whole; every segment begins with its segment, ends with it.
+  CHECK_EQ(s.events, "W video/init.cmfv | B video/segment-1.cmfv | E video/segment-1.cmfv | B video/segment-2.cmfv | "
+                     "E video/segment-2.cmfv | B video/segment-3.cmfv | E video/segment-3.cmfv | ");
+  CHECK_EQ(streamed.uploads(), uint64_t(4));
+  if (s.streamed.size() != 3 || whole.list.size() != 4) return;
+  // Bytes left one chunk in: segment 1 (frames 0-29) had body bytes when frame 8 was pushed —
+  // the first 250 ms chunk (frames 0-7) closes when frame 8 comes. Not at frame 30, its end.
+  CHECK_EQ(s.streamed[0].frames_at_first_body, size_t(8));
+  CHECK_EQ(s.streamed[1].frames_at_first_body, size_t(38));
+  // The same bytes as whole segments — but for where the last one says lmsg.
+  CHECK(s.streamed[0].body == whole.list[1].body);
+  CHECK(s.streamed[1].body == whole.list[2].body);
+  const Bytes& last = s.streamed[2].body;
+  CHECK_EQ(last.size(), whole.list[3].body.size());  // 4 bytes moved, not added
+  CHECK(!has_brand(last, "lmsg"));                   // not in the first styp: it left before finish()
+  bool in_last_chunk = false;
+  mp4::walk(last.data(), last.size(), [&](const mp4::Box& b) {
+    if (b.depth == 0 && b.type == mp4::fourcc("styp") && b.payload[0] == 'c')  // a cmfl styp
+      in_last_chunk = to_hex(b.payload, b.payload_size).find("6c6d7367") != std::string::npos;
+  });
+  CHECK(in_last_chunk);
+  CHECK(has_brand(whole.list[3].body, "lmsg"));  // whole: in the first styp, as before
+}
+
+TEST(ingest_streams_only_what_can_stream) {
+  // A protocol header that needs the segment's duration (Matter's HLS X-EXTINF-duration): the
+  // segments go whole, though the sink could stream.
+  IngestConfig c = config(Interface::hls);
+  c.on_segment = [](const SegmentUpload& su, Upload& u) { u.headers.push_back({"x-duration", std::to_string(su.segment.duration)}); };
+  StreamRecorder s;
+  IngestSession hls(c, s);
+  CHECK(!hls.streaming());
+  std::string error;
+  CHECK(hls.add_track(track("video"), &error) && record(hls, 1, &error));
+  CHECK(s.streamed.empty() && s.whole.size() == 8);  // init, 3 segments, 3 playlists, the multivariant
+  // Filler while streaming: its segments still say slat — known when they start.
+  IngestConfig f = config(Interface::cmaf);
+  f.cmaf_mpd = false;
+  StreamRecorder fs;
+  IngestSession gap(f, fs);
+  Camera camera;
+  CHECK(gap.add_track(track("video"), &error) && gap.start(0, kNow, &error));
+  for (uint64_t i = 0; i < 45; i++) CHECK(gap.push(0, camera.at(i).data(), camera.at(i).size(), i * 3000, i % 30 == 0, kNow, &error));
+  CHECK(gap.fill(0, 90 * 3000, kNow, &error));
+  for (uint64_t i = 90; i < 120; i++) CHECK(gap.push(0, camera.at(i).data(), camera.at(i).size(), i * 3000, i % 30 == 0, kNow, &error));
+  CHECK(gap.finish(120 * 3000, kNow, &error));
+  std::string slat;
+  for (const auto& st : fs.streamed) slat += has_brand(st.body, "slat") ? "S" : ".";
+  CHECK_EQ(slat, "..S.");  // 0-1 s real, 1-2 s real + frozen, 2-3 s filler, 3-4 s real
+  // A failing streamed upload stops the session, as a failing whole one does.
+  StreamRecorder bad;
+  bad.fail_body_at = 1;
+  IngestSession broken(f, bad);
+  CHECK(broken.add_track(track("video"), &error) && broken.start(0, kNow, &error));
+  Bytes frame = from_hex("00000002 6588");
+  bool ok = true;
+  for (uint64_t i = 0; ok && i < 60; i++) ok = broken.push(0, frame.data(), frame.size(), i * 3000, i % 30 == 0, kNow, &error);
+  CHECK(!ok && error.find("connection lost") != std::string::npos);
+}

@@ -184,16 +184,22 @@ std::string expand(const std::string& name_template, const std::string& represen
 // Collects one segment's bytes as the segmenter makes them, and hands the
 // whole segment on when it is complete. (Sending the chunks of a segment while
 // it is still being recorded is HTTP's part: chunked transfer, C1.18.)
+// Takes one segment's bytes as the segmenter makes them: collected and handed on
+// whole when the segment is complete — or, streaming (C1.18b), passed on at once.
 class IngestSession::Collector : public mp4::SegmentSink {
  public:
-  Collector(IngestSession& session, Track& track) : session_(session), track_(track) {}
-  void on_segment_start(uint64_t, uint64_t) override;
-  void on_bytes(const uint8_t* data, size_t size) override { bytes_.insert(bytes_.end(), data, data + size); }
-  void on_segment_end(const mp4::SegmentInfo& info) override { session_.segment_complete(track_, info, std::move(bytes_)); }
+  Collector(IngestSession& session, Track& track, bool streaming) : session_(session), track_(track), streaming_(streaming) {}
+  void on_segment_start(uint64_t number, uint64_t) override;
+  void on_bytes(const uint8_t* data, size_t size) override {
+    if (streaming_) session_.segment_bytes(track_, data, size);
+    else bytes_.insert(bytes_.end(), data, data + size);
+  }
+  void on_segment_end(const mp4::SegmentInfo& info) override { session_.segment_complete(track_, info, std::move(bytes_), streaming_); }
 
  private:
   IngestSession& session_;
   Track& track_;
+  bool streaming_;
   Bytes bytes_;
 };
 
@@ -206,6 +212,7 @@ struct IngestSession::Track {
   bool have_last = false;
   uint64_t last_time = 0;                   // decode time of the last frame (real or filler)
   bool segment_real = false;                // the current segment holds a real frame
+  uint64_t upload_id = 0;                   // streaming: the segment being sent (0 = none)
   bool awaiting_keyframe = false;           // after filler: real frames wait for a keyframe
   Bytes init;
   std::string codecs;  // "avc1.42C01E"
@@ -220,15 +227,44 @@ struct IngestSession::Track {
   bool target_reported = false;  // HLS: a segment longer than the target was reported
 };
 
-void IngestSession::Collector::on_segment_start(uint64_t, uint64_t) {
+void IngestSession::Collector::on_segment_start(uint64_t number, uint64_t) {
   bytes_.clear();
   track_.segment_real = false;  // until a real frame goes in
+  if (streaming_) session_.segment_start(track_, number);
 }
 
 IngestSession::IngestSession(const IngestConfig& config, UploadSink& sink) : config_(config), sink_(sink) {}
 IngestSession::~IngestSession() = default;
 
 size_t IngestSession::tracks() const { return tracks_.size(); }
+
+bool IngestSession::streaming() const {
+  return config_.stream_segments && !config_.on_segment && sink_.streaming() != nullptr;
+}
+
+// Streaming (C1.18b): the segment's request starts with the segment.
+void IngestSession::segment_start(Track& t, uint64_t number) {
+  if (failed_) return;
+  Upload head;
+  head.method = config_.method;
+  head.path = config_.naming.prefix + expand(config_.naming.media, t.config.id, number);
+  head.content_type = content_type_for(head.path);
+  std::string why;
+  t.upload_id = sink_.streaming()->begin(std::move(head), &why);
+  if (!t.upload_id) {
+    failed_ = true;
+    error_ = "upload failed: " + why;
+  }
+}
+
+void IngestSession::segment_bytes(Track& t, const uint8_t* data, size_t size) {
+  if (failed_ || !t.upload_id) return;
+  std::string why;
+  if (!sink_.streaming()->body(t.upload_id, data, size, &why)) {
+    failed_ = true;
+    error_ = "upload failed: " + why;
+  }
+}
 
 bool IngestSession::segment_due(size_t track, uint64_t decode_time) const {
   return started_ && !finished_ && track < tracks_.size() && tracks_[track]->segmenter->due(decode_time);
@@ -447,6 +483,8 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
     sc.prft = epoch ? mp4::SegmenterConfig::WallClock{0, 0} : mp4::SegmenterConfig::WallClock{first_decode_time, utc_ms * 1000};
   }
   sc.chunk_styp = config_.mark_chunks && sc.styp;
+  // Streaming: the first styp has left when finish() comes, so lmsg goes in-band (C1.18b).
+  sc.last_brand_in_band = streaming() && config_.mark_last;
   if (!mp4::Segmenter::validate(sc, error)) return false;
   if (!check_names(error)) return false;
   // The number of the first segment, for the manifests (on an epoch timeline: its slot).
@@ -468,7 +506,7 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
       t->playlist.emplace(pc);
     }
     sc.track_id = t->config.video.track_id;
-    t->collector = std::make_unique<Collector>(*this, *t);
+    t->collector = std::make_unique<Collector>(*this, *t, streaming());
     t->segmenter = std::make_unique<mp4::Segmenter>(sc, *t->collector);
   }
   if (mpd) {
@@ -586,16 +624,38 @@ bool IngestSession::fill(size_t track, uint64_t until, int64_t utc_ms, std::stri
     if (key) t.filler->grey(sample);
     else if (!t.filler->repeat(sample, &why)) return fail(error, "track \"" + t.config.id + "\": " + why);
     if (!push_frame(t, sample.data(), sample.size(), next, key, false)) return fail(error, error_);
+    // A segment that filler starts stays filler (real frames always start their own): when
+    // streaming, its slat must be known now — the styp leaves with the first chunk.
+    if (key && streaming() && config_.mark_filler && config_.segments.styp) t.segmenter->add_brand("slat");
     t.awaiting_keyframe = true;
   }
   return true;
 }
 
 // A segment is complete (called by the segmenter, inside push() or finish()).
-void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Bytes&& bytes) {
+void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Bytes&& bytes, bool streamed) {
   if (failed_) return;
   const Naming& n = config_.naming;
   const uint32_t timescale = t.config.video.timescale;
+  std::string path = n.prefix + expand(n.media, t.config.id, info.number);
+  if (streamed) {  // its body has gone already: end the request
+    std::string why;
+    const uint64_t id = t.upload_id;
+    t.upload_id = 0;
+    if (!id || !sink_.streaming()->end(id, &why)) {
+      failed_ = true;
+      if (error_.empty()) error_ = "upload failed: " + why;
+      return;
+    }
+    uploads_++;
+  } else if (!send_segment(t, info, std::move(bytes), timescale)) {
+    return;
+  }
+  manifests_after_segment(t, info, path, timescale);
+}
+
+bool IngestSession::send_segment(Track& t, const mp4::SegmentInfo& info, Bytes&& bytes, uint32_t timescale) {
+  const Naming& n = config_.naming;
   Upload u;
   u.method = config_.method;
   u.path = n.prefix + expand(n.media, t.config.id, info.number);
@@ -617,11 +677,13 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
     sent.bytes = u.body.size();
     return true;
   };
-  if (!brand(info.last && config_.mark_last, "lmsg") || !brand(!t.segment_real && config_.mark_filler, "slat")) return;
+  if (!brand(info.last && config_.mark_last, "lmsg") || !brand(!t.segment_real && config_.mark_filler, "slat")) return false;
   if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, timescale, sent}, u);
-  std::string path = u.path;
-  if (!send(std::move(u))) return;
+  return send(std::move(u));
+}
 
+// After a segment has gone: the manifests that name it, where the interface asks for them.
+void IngestSession::manifests_after_segment(Track& t, const mp4::SegmentInfo& info, const std::string& path, uint32_t timescale) {
   const bool every = config_.manifest_updates == ManifestUpdates::every_segment;
   if (mpd_) {
     mpd_->add_segment(info.start, info.duration);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <vector>
 
 #include "mp4/box_writer.h"
 
@@ -20,7 +21,7 @@ bool fail(std::string* error, const std::string& text) {
 constexpr uint64_t kNtpUnixOffset = 2208988800;
 
 // A styp box: brands, in the order given (the first one is the major brand).
-void write_styp(Bytes& out, std::initializer_list<const char*> brands) {
+void write_styp(Bytes& out, const std::vector<const char*>& brands) {
   BoxWriter w(out);
   auto styp = w.box("styp");
   bool major = true;
@@ -104,10 +105,23 @@ void Segmenter::write_prft(Bytes& out, uint64_t t) const {
   w.u64(t);                                                   // media_time (version 1: 64 bits)
 }
 
-bool Segmenter::close_chunk(uint64_t end_time, std::string* error) {
+bool Segmenter::close_chunk(uint64_t end_time, bool last, std::string* error) {
   header_.clear();
-  // In front of the moof: a later chunk's styp (cmfl), then the prft about this moof.
-  if (config_.chunk_styp && segment_.chunks > 0) write_styp(header_, {"cmfl", "cmfl"});
+  // In front of the moof: the segment's styp (with its first moof — C1.18b), or a later
+  // chunk's styp (cmfl); then the prft about this moof. With last_brand_in_band, the
+  // recording's last chunk says lmsg in whichever styp it has.
+  const bool lmsg = last && config_.last_brand_in_band;
+  if (styp_pending_) {
+    std::vector<const char*> brands = {"msdh", "msdh", "cmfs"};
+    for (const std::string& b : brands_) brands.push_back(b.c_str());
+    if (lmsg) brands.push_back("lmsg");
+    write_styp(header_, brands);
+    styp_pending_ = false;
+  } else if (config_.chunk_styp && segment_.chunks > 0) {
+    std::vector<const char*> brands = {"cmfl", "cmfl"};
+    if (lmsg) brands.push_back("lmsg");
+    write_styp(header_, brands);
+  }
   if (config_.prft) write_prft(header_, chunk_.first_time());
   uint32_t frames = uint32_t(chunk_.frames());
   if (!chunk_.finish_header(sequence_ + 1, end_time, header_, error)) return false;
@@ -138,7 +152,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
       return fail(error, "decode time " + std::to_string(time) + " does not come after " + std::to_string(last_time_));
     if (keyframe && due(time)) {
       // The segment's grid point has come (or nearly) and here is a keyframe: this frame starts the next one.
-      if (!close_chunk(time, error)) return false;
+      if (!close_chunk(time, false, error)) return false;
       end_segment(time);
       number = segment_.number + 1;
       new_segment = true;
@@ -147,7 +161,7 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
       // those frames stay in the last chunk rather than forming a tiny one.
       bool segment_due_soon = time + chunk_ticks_ / 2 >= boundary_ && time <= boundary_ + tolerance_;
       if (!segment_due_soon) {
-        if (!close_chunk(time, error)) return false;
+        if (!close_chunk(time, false, error)) return false;
         while (next_chunk_at_ <= time) next_chunk_at_ += chunk_ticks_;
       }
     }
@@ -180,13 +194,12 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
     segment_.start = time;
     next_chunk_at_ = time + chunk_ticks_;
     sink_.on_segment_start(number, time);
-    if (config_.styp) {
-      // styp: "segment type" — ftyp's counterpart at the start of a media segment.
-      // msdh = a DASH media segment; cmfs = a CMAF segment.
-      header_.clear();
-      write_styp(header_, {"msdh", "msdh", "cmfs"});
-      emit(header_.data(), header_.size());
-    }
+    // styp: "segment type" — ftyp's counterpart at the start of a media segment (msdh = a
+    // DASH media segment; cmfs = a CMAF segment). Written with the segment's first moof
+    // (C1.18b): no byte of a segment leaves before that anyway, and until then brands can
+    // still be added (add_brand(): slat for filler).
+    styp_pending_ = config_.styp;
+    brands_.clear();
   }
 
   if (!chunk_.add(sample, size, time, keyframe, error)) return false;
@@ -195,9 +208,17 @@ bool Segmenter::push(const uint8_t* sample, size_t size, uint64_t time, bool key
   return true;
 }
 
+bool Segmenter::add_brand(const char (&brand)[5]) {
+  if (!styp_pending_) return false;
+  for (const std::string& b : brands_)
+    if (b == brand) return true;
+  brands_.push_back(brand);
+  return true;
+}
+
 bool Segmenter::finish(uint64_t end_time, std::string* error) {
   if (!started_) return fail(error, "nothing was recorded");
-  if (!close_chunk(end_time, error)) return false;
+  if (!close_chunk(end_time, true, error)) return false;
   segment_.last = true;
   end_segment(end_time);
   started_ = false;

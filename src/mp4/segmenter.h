@@ -69,9 +69,10 @@
 //
 // The segment layout then:  styp | prft moof mdat | styp(cmfl) prft moof mdat | ...
 //
-// Marking the LAST segment (brand lmsg) is not the segmenter's: its styp is
-// written before anyone knows. SegmentInfo::last says which one it was, and
-// whoever still holds the bytes adds the brand: add_segment_brand().
+// Marking the LAST segment (brand lmsg): SegmentInfo::last says which one it
+// was, and whoever still holds the whole segment adds the brand to its first
+// styp (add_segment_brand()). For a segment that is sent while being made, the
+// segmenter writes it in-band instead (last_brand_in_band, C1.18b).
 
 #pragma once
 
@@ -79,6 +80,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "core/bytes.h"
 #include "mp4/fragment_writer.h"
@@ -108,6 +110,13 @@ struct SegmenterConfig {
 
   // A styp with brand cmfl before every chunk but a segment's first (needs `styp`).
   bool chunk_styp = false;
+
+  // C1.18b. The recording's last chunk carries brand lmsg in its styp: the segment's own
+  // when that is still to be written (a one-chunk last segment), else the last chunk's
+  // cmfl styp (needs chunk_styp). For segments that are sent while being made: their
+  // first styp has left when finish() comes. (Whole segments get lmsg in their FIRST
+  // styp from whoever holds them: add_segment_brand().)
+  bool last_brand_in_band = false;
 
   // Unset: the grid starts at the first frame. Set: at this media time (0 on an
   // epoch timeline) — the first segment then starts somewhere inside a slot and
@@ -191,8 +200,12 @@ class Segmenter {
   // The number the first segment gets if the recording starts at `first_time`.
   static uint64_t first_number(const SegmenterConfig& config, uint64_t first_time);
 
+  // C1.18b. Add a brand to the current segment's styp (e.g. "slat"), as long as that is
+  // not written yet — it goes out with the segment's first moof. False when it is too late.
+  bool add_brand(const char (&brand)[5]);
+
  private:
-  bool close_chunk(uint64_t end_time, std::string* error);
+  bool close_chunk(uint64_t end_time, bool last, std::string* error);
   void end_segment(uint64_t end_time);
   void emit(const uint8_t* data, size_t size);
   void write_prft(Bytes& out, uint64_t media_time) const;
@@ -213,6 +226,8 @@ class Segmenter {
   int64_t drift_ = 0;                         // slots passed minus numbers used
   uint64_t first_slot_ = 0, first_number_ = 0;  // where the recording started
   bool cut_ = false;
+  bool styp_pending_ = false;        // the segment's styp is still to be written
+  std::vector<std::string> brands_;  // ... with these extra brands
 };
 
 }  // namespace wr::mp4

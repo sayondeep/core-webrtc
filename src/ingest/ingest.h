@@ -116,6 +116,8 @@ struct Upload {
   Bytes body;
 };
 
+class StreamingUploadSink;
+
 // Where the requests go. False: the request failed (and why) — the session
 // stops, and push() / start() / finish() return that error. Retrying is the
 // sink's business (DASH-IF §5.3), before it gives up.
@@ -123,6 +125,24 @@ class UploadSink {
  public:
   virtual ~UploadSink() = default;
   virtual bool upload(Upload&& upload, std::string* error) = 0;
+  // A sink that can also send an upload while its body is still being made (C1.18b).
+  virtual StreamingUploadSink* streaming() { return nullptr; }
+};
+
+// C1.18b. A segment's chunks can leave as the segmenter makes them: the request
+// starts when the segment starts, the body follows chunk by chunk, and it ends
+// with the segment. The recorder then holds one chunk, not a whole segment, and
+// the upload starts one chunk after the frames — not one segment. Manifests and
+// CMAF headers still go through upload(): they are small and made whole.
+// Several streamed uploads can be open at once (one per track).
+class StreamingUploadSink : public UploadSink {
+ public:
+  StreamingUploadSink* streaming() override { return this; }
+  // The request (method, path, content type, headers; the body empty). Returns an id for
+  // body() and end(); 0 = failed (and why).
+  virtual uint64_t begin(Upload&& head, std::string* error) = 0;
+  virtual bool body(uint64_t id, const uint8_t* data, size_t size, std::string* error) = 0;
+  virtual bool end(uint64_t id, std::string* error) = 0;
 };
 
 // The MIME type DASH-IF Table 6 gives a file extension ("" for one it does not list):
@@ -201,6 +221,12 @@ struct IngestConfig {
   // C1.15c2 — input loss (see fill()).
   bool fill_gaps = true;    // push() after a jump in time fills the gap first
   bool mark_filler = true;  // brand slat in the styp of a segment made only of filler
+  // C1.18b — send segments while they are being made, when the sink can
+  // (StreamingUploadSink) and nothing needs the whole segment first: not with an
+  // `on_segment` hook (Matter's HLS header carries the duration, known only at the
+  // end — those segments go whole). lmsg then goes in-band, in the last chunk's styp
+  // (the first one has left when finish() comes); slat is known at the start.
+  bool stream_segments = true;
 };
 
 struct TrackConfig {
@@ -282,6 +308,9 @@ class IngestSession {
 
   size_t tracks() const;
   uint64_t uploads() const { return uploads_; }  // requests the sink accepted
+  // Segments are sent while being made (C1.18b): stream_segments, a streaming sink,
+  // and no on_segment hook.
+  bool streaming() const;
 
   // What went wrong without stopping the session: a manifest already uploaded
   // that no longer matches the segments (a segment longer than the HLS target
@@ -294,7 +323,11 @@ class IngestSession {
   bool fail(std::string* error, const std::string& text);
   bool send(std::string path, Bytes body);
   bool send(Upload&& upload);
-  void segment_complete(Track& track, const mp4::SegmentInfo& info, Bytes&& bytes);
+  void segment_complete(Track& track, const mp4::SegmentInfo& info, Bytes&& bytes, bool streamed);
+  void segment_start(Track& track, uint64_t number);
+  bool send_segment(Track& track, const mp4::SegmentInfo& info, Bytes&& bytes, uint32_t timescale);
+  void manifests_after_segment(Track& track, const mp4::SegmentInfo& info, const std::string& path, uint32_t timescale);
+  void segment_bytes(Track& track, const uint8_t* data, size_t size);
   bool send_playlist(Track& track, bool final);
   bool send_multivariant();
   bool send_mpd(bool live_nominal, bool final);

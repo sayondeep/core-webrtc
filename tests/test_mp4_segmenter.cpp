@@ -143,7 +143,7 @@ TEST(segmenter_chunks_let_bytes_out_before_the_segment_ends) {
 
   // 1.5 s into the recording: without chunks nothing has left; with 1 s chunks the first second has.
   CHECK(plain_camera.run(plain, 45) && chunked_camera.run(chunked, 45));
-  CHECK_EQ(plain_sink.bytes_so_far, size_t(24));  // only the styp
+  CHECK_EQ(plain_sink.bytes_so_far, size_t(0));  // nothing: since C1.18b even the styp waits for the first moof
   CHECK(chunked_sink.bytes_so_far > 24 + 200 + 29 * 20);  // styp + a moof + the first 30 frames
 
   CHECK(plain_camera.run(plain, 255) && chunked_camera.run(chunked, 255));
@@ -281,7 +281,7 @@ TEST(segmenter_rejects_settings_and_frames_it_cannot_use) {
   CHECK(s.push(frame.data(), frame.size(), 0, true));
   CHECK(!s.push(frame.data(), frame.size(), 0, false, &error));  // the same time again
   CHECK(error.find("does not come after 0") != std::string::npos);
-  CHECK(sink.segments.size() == 1 && sink.segments[0].bytes.size() == 24);  // only the styp so far
+  CHECK(sink.segments.size() == 1 && sink.segments[0].bytes.empty());  // nothing yet: the styp goes out with the first moof
 
   Collector other;
   Segmenter bad(c, other);  // the forbidden chunk setting
@@ -570,4 +570,40 @@ TEST(segmenter_last_segment_gets_its_brand_afterwards) {
   Bytes no_styp = {0, 0, 0, 8, 'm', 'o', 'o', 'f'};
   CHECK(!add_segment_brand(no_styp, "lmsg", &error));
   CHECK(error.find("does not start with a styp") != std::string::npos);
+}
+
+TEST(segmenter_styp_waits_for_the_first_moof_so_brands_can_still_be_added) {
+  // Step C1.18b. A segment that is sent while it is being made: the styp leaves with the first
+  // chunk, so a brand found after the segment started (slat, for filler) still fits; once the
+  // first chunk has gone it is too late. And the recording's last chunk can say lmsg in-band.
+  Collector sink;
+  SegmenterConfig c;
+  c.segment_ms = 2000;
+  c.chunk_ms = 500;
+  c.chunk_styp = true;
+  c.last_brand_in_band = true;
+  Segmenter s(c, sink);
+  Camera camera;
+  camera.gop = 60;
+  CHECK(camera.run(s, 1));
+  CHECK(s.add_brand("slat"));                 // the styp is not written yet
+  CHECK(camera.run(s, 20));                   // the first 500 ms chunk has closed
+  CHECK(!s.add_brand("abcd"));                // too late now
+  CHECK(camera.run(s, 69) && s.finish(camera.time));  // 3 s: segment 2 has two chunks
+  CHECK_EQ(sink.segments.size(), size_t(2));
+  if (sink.segments.size() != 2) return;
+  CHECK_EQ(box_hex(sink.segments[0].bytes, "styp"), unspaced("0000001c 73747970 6d736468 00000000 6d736468 636d6673 736c6174"));
+  // The last segment: its first styp plain (it left before finish()), lmsg in the last chunk's cmfl styp.
+  CHECK_EQ(box_hex(sink.segments[1].bytes, "styp", 0), unspaced("00000018 73747970 6d736468 00000000 6d736468 636d6673"));
+  CHECK_EQ(box_hex(sink.segments[1].bytes, "styp", 1), unspaced("00000018 73747970 636d666c 00000000 636d666c 6c6d7367"));
+  CHECK_EQ(cmaf_failures(sink), "");
+
+  // A one-chunk last segment: lmsg in its own (first) styp, which finish() writes.
+  Collector one;
+  SegmenterConfig d = c;
+  d.chunk_ms = 0;
+  Segmenter t(d, one);
+  Camera cam2;
+  CHECK(cam2.run(t, 30) && t.finish(cam2.time));
+  CHECK_EQ(box_hex(one.segments[0].bytes, "styp"), unspaced("0000001c 73747970 6d736468 00000000 6d736468 636d6673 6c6d7367"));
 }
