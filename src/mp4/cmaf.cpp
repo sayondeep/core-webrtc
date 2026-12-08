@@ -2,6 +2,8 @@
 
 #include "mp4/cmaf.h"
 
+#include <cstdint>
+
 #include <cstdio>
 #include <cstring>
 
@@ -204,13 +206,108 @@ std::optional<CmafReport> check_cmaf(const uint8_t* data, size_t size, std::stri
          std::to_string(report.fragments) + " fragment(s), " + std::to_string(report.chunks) + " further chunk(s)");
   }
 
+  // ------------------------------------------------------------- segment indexes (C1.25c)
+  // A sidx promises: from (its end + first_offset), `referenced_size` bytes of whole boxes, lasting
+  // `subsegment_duration`, starting with a keyframe if starts_with_SAP. Players and servers trust
+  // it instead of reading the fragments (some servers take a segment's duration from it), so a
+  // wrong one is worse than none: checked against the fragments it points at.
+  {
+    size_t indexes = 0, wrong = 0;  // wrong: indexes with at least one problem
+    std::string first_wrong;
+    auto box_starts_at = [&](uint64_t at) {
+      for (const Top& b : top)
+        if (b.offset == at) return true;
+      return false;
+    };
+    auto box_ends_at = [&](uint64_t at) {
+      for (const Top& b : top)
+        if (b.end == at) return true;
+      return false;
+    };
+    for (const Top& b : top) {
+      if (b.type != fourcc("sidx")) continue;
+      indexes++;
+      bool this_wrong = false;
+      auto bad = [&](const std::string& why) {
+        if (!this_wrong) wrong++;
+        this_wrong = true;
+        if (first_wrong.empty()) first_wrong = "sidx at " + std::to_string(b.offset) + ": " + why;
+      };
+      // The walk's payload of a full box starts AFTER version + flags (box.h): step back to them.
+      const uint8_t* p = data + b.payload - 4;
+      const uint64_t n = b.end - (b.payload - 4);
+      auto u32 = [&](uint64_t at) { return uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3]; };
+      if (n < 4) {
+        bad("too short");
+        continue;
+      }
+      const bool v1 = p[0] == 1;
+      const uint64_t fixed = 4 + 8 + (v1 ? 16 : 8) + 4;  // version/flags, ID + timescale, times, reserved + count
+      if (n < fixed) {
+        bad("too short");
+        continue;
+      }
+      const uint32_t timescale = u32(8);
+      const uint64_t first_offset = v1 ? uint64_t(u32(20)) << 32 | u32(24) : u32(16);
+      const uint32_t count = u32(fixed - 4) & 0xffff;
+      if (n < fixed + 12ull * count) {
+        bad("its references run past the box");
+        continue;
+      }
+      if (timescale == 0) bad("timescale 0");
+      // Offsets from an upload are untrusted: an index points forward, inside the input.
+      if (first_offset > size - b.end) {
+        bad("first_offset " + std::to_string(first_offset) + " points past the input");
+        continue;
+      }
+      uint64_t at = b.end + first_offset;
+      for (uint32_t r = 0; r < count; r++) {
+        const uint32_t word = u32(fixed + 12ull * r);
+        const uint32_t duration = u32(fixed + 12ull * r + 4);
+        const bool sap = u32(fixed + 12ull * r + 8) >> 31;
+        const uint64_t end = at + (word & 0x7fffffffu);  // references lie back to back (no wrap: 31-bit sizes)
+        if (word >> 31) {  // reference_type 1: another sidx, not media — it still takes its bytes
+          at = end;
+          continue;
+        }
+        if (!box_starts_at(at) || !box_ends_at(end)) {
+          bad("bytes " + std::to_string(at) + "-" + std::to_string(end) + " are not whole boxes");
+        } else {
+          uint64_t sum = 0;
+          const Fragment* first = nullptr;
+          for (const Fragment& f : t.fragments) {
+            if (f.moof_offset < at || f.moof_offset >= end) continue;
+            if (!first) first = &f;
+            for (size_t i = f.first_sample; i < f.first_sample + f.sample_count; i++) sum += t.samples[i].duration;
+          }
+          // The index may count in its own timescale (a packager's 30 for a 15360 track): compare
+          // the two durations in the index's units, to within one of them (rounding).
+          const bool too_long = timescale && sum > (UINT64_MAX - t.timescale) / timescale;  // crafted durations
+          const uint64_t in_index = timescale && !too_long ? (sum * timescale + t.timescale / 2) / t.timescale : 0;
+          const uint64_t diff = in_index > duration ? in_index - duration : duration - in_index;
+          if (!first) bad("no fragment in bytes " + std::to_string(at) + "-" + std::to_string(end));
+          else if (too_long) bad("its frames last longer than can be compared");
+          else if (diff > 1)
+            bad("subsegment_duration " + std::to_string(duration) + "/" + std::to_string(timescale) + " s, its frames last " +
+                std::to_string(sum) + "/" + std::to_string(t.timescale) + " s");
+          else if (sap && !(first->sample_count > 0 && t.samples[first->first_sample].keyframe))
+            bad("says it starts with a keyframe; its first frame is not one");
+        }
+        at = end;
+      }
+    }
+    if (indexes > 0)
+      add("sidx", wrong == 0, "every sidx matches the fragments it indexes (whole boxes, duration, keyframe start)",
+          wrong == 0 ? std::to_string(indexes) + " index(es)" : std::to_string(wrong) + " of " + std::to_string(indexes) + " wrong; first: " + first_wrong);
+  }
+
   // ------------------------------------------------------------- other boxes
   if (styps > 0) note("styp", "segments start with styp", std::to_string(styps) + " styp box(es); first: " + (styp ? brands_text(*styp) : "unreadable"));
   else if (!t.fragments.empty()) note("styp", "segments start with styp", "none (optional)");
   std::string others;
   for (const Top& b : top) {
     bool known = b.type == fourcc("ftyp") || b.type == fourcc("moov") || b.type == fourcc("moof") || b.type == fourcc("mdat") ||
-                 b.type == fourcc("styp");
+                 b.type == fourcc("styp") || b.type == fourcc("sidx");  // sidx: checked above
     std::string name = fourcc_text(b.type);
     if (!known && others.find(name) == std::string::npos) others += (others.empty() ? "" : " ") + name;
   }

@@ -102,7 +102,8 @@ Verdict Receiver::media(const std::string& path, const std::string& track_key, c
     t.have_next = false;  // a new header (a restart): the timeline starts again
     return answer(200, "a CMAF header");
   }
-  if (first != mp4::fourcc("styp") && first != mp4::fourcc("moof") && first != mp4::fourcc("prft"))
+  if (first != mp4::fourcc("styp") && first != mp4::fourcc("moof") && first != mp4::fourcc("prft") &&
+      first != mp4::fourcc("sidx"))  // C1.25c: an indexed segment without a styp starts with its index
     return answer(400, "neither a CMAF header nor a segment");
   auto it = tracks_.find(track_key);
   if (it == tracks_.end()) return answer(412, "a segment before its track's CMAF header");

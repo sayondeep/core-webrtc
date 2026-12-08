@@ -129,12 +129,17 @@ TEST(cmaf_public_dash_stream_follows_the_structure_without_the_brand) {
   Bytes bytes(file.begin(), file.end());
   CHECK_EQ(bytes.size(), size_t(705 + 92461));
   CmafReport report;
-  CHECK_EQ(broken(bytes, &report), "brand");  // 'iso5 dash msix avc1': made for DASH before CMAF brands were common
+  // 'iso5 dash msix avc1': made for DASH before CMAF brands were common. And (C1.25c) its sidx is
+  // wrong: referenced_size 90869 is its mdat ALONE — ISO 14496-12 counts the subsegment's moof too
+  // (1524 bytes here). Players get away with it (they take segment bounds from the manifest); a
+  // server that reads a segment's size or duration from its index would not.
+  CHECK_EQ(broken(bytes, &report), "brand sidx");
   CHECK_EQ(report.fragments, size_t(1));
   const CmafFinding* styp = report.find("styp");
   CHECK(styp && styp->detail.find("msdh") != std::string::npos);
-  const CmafFinding* other = report.find("other-boxes");
-  CHECK(other && other->detail == "sidx");
+  const CmafFinding* index = report.find("sidx");
+  CHECK(index && index->detail.find("bytes 773-91642 are not whole boxes") != std::string::npos);  // 773 + 90869
+  CHECK(report.find("other-boxes") == nullptr);  // sidx is a known box now
 
   // High profile, yet no B-frames in this encode: its trun (flags 0x701) has
   // duration, size and flags per frame, but no display-offset column.

@@ -111,6 +111,19 @@ struct SegmenterConfig {
   // A styp with brand cmfl before every chunk but a segment's first (needs `styp`).
   bool chunk_styp = false;
 
+  // C1.25c. An unchunked segment (chunk_ms 0) starts with a sidx — the segment index: the
+  // segment's duration, its size and that it starts with a keyframe — and says so with the styp
+  // brand msix. ISO 14496-12 §8.16.3; optional in CMAF, written by FFmpeg's DASH muxer (+dash).
+  // Off by default; for receivers that read a segment's duration from its index instead of its
+  // fragments (some refuse a segment without one). The segment is whole before its first byte
+  // leaves (one moof holds every frame), so its size and duration are known. A chunked segment
+  // leaves while it is being made: no index (its total is not known when the first chunk goes).
+  // The prft goes BEFORE the index, so the moof follows the index directly (first_offset 0, as
+  // FFmpeg writes it): a reader that assumes so still reads it right. DASH-IF only asks prft
+  // before its moof.
+  //   styp | prft | sidx | moof | mdat
+  bool index = false;
+
   // C1.18b. The recording's last chunk carries brand lmsg in its styp: the segment's own
   // when that is still to be written (a one-chunk last segment), else the last chunk's
   // cmfl styp (needs chunk_styp). For segments that are sent while being made: their

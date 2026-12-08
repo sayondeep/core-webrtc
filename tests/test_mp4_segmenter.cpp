@@ -607,3 +607,112 @@ TEST(segmenter_styp_waits_for_the_first_moof_so_brands_can_still_be_added) {
   CHECK(cam2.run(t, 30) && t.finish(cam2.time));
   CHECK_EQ(box_hex(one.segments[0].bytes, "styp"), unspaced("0000001c 73747970 6d736468 00000000 6d736468 636d6673 6c6d7367"));
 }
+
+// ---------------------------------------------------------------------------
+// C1.25c: the segment index (sidx) of an unchunked segment
+// ---------------------------------------------------------------------------
+
+namespace {
+// The first box of `type` in `bytes`: its offset, or bytes.size().
+size_t find_box(const Bytes& bytes, const char* type) {
+  for (size_t at = 0; at + 8 <= bytes.size();) {
+    const uint32_t size = uint32_t(bytes[at]) << 24 | uint32_t(bytes[at + 1]) << 16 | uint32_t(bytes[at + 2]) << 8 | bytes[at + 3];
+    if (std::equal(type, type + 4, bytes.begin() + std::ptrdiff_t(at + 4))) return at;
+    if (size < 8) break;
+    at += size;
+  }
+  return bytes.size();
+}
+uint32_t be32(const Bytes& b, size_t at) {
+  return uint32_t(b[at]) << 24 | uint32_t(b[at + 1]) << 16 | uint32_t(b[at + 2]) << 8 | b[at + 3];
+}
+}  // namespace
+
+TEST(segmenter_an_unchunked_segment_is_indexed_and_a_chunked_one_is_not) {
+  Collector whole, chunked;
+  SegmenterConfig c;
+  c.segment_ms = 1000;
+  c.index = true;  // off by default
+  Segmenter s(c, whole);
+  Camera cam;
+  CHECK(cam.run(s, 75) && s.finish(cam.time));
+  CHECK_EQ(whole.segments.size(), size_t(3));
+  CmafReport report;
+  CHECK_EQ(cmaf_failures(whole, &report), "");
+  const CmafFinding* index = report.find("sidx");
+  CHECK(index && index->verdict == Verdict::pass && index->detail == "3 index(es)");
+  // The first segment: styp (with msix), sidx, moof; the index names exactly 30 frames of 3000 ticks
+  // and the moof + mdat right behind it.
+  const Bytes& seg = whole.segments[0].bytes;
+  const size_t sidx = find_box(seg, "sidx"), moof = find_box(seg, "moof");
+  CHECK(sidx < seg.size() && moof == sidx + 52);
+  if (sidx + 52 > seg.size()) return;
+  CHECK_EQ(be32(seg, sidx + 8 + 4 + 8 + 8), uint32_t(0));                 // first_offset (low word): 0
+  CHECK_EQ(be32(seg, sidx + 8 + 32) & 0x7fffffffu, uint32_t(seg.size() - moof));  // referenced_size
+  CHECK_EQ(be32(seg, sidx + 8 + 36), uint32_t(30 * 3000));                // subsegment_duration
+  CHECK_EQ(be32(seg, sidx + 8 + 40), uint32_t(0x90000000u));              // starts with SAP type 1
+  CHECK(box_hex(seg, "styp").find("6d736978") != std::string::npos);      // msix
+
+  SegmenterConfig d = c;
+  d.chunk_ms = 250;
+  Segmenter t(d, chunked);
+  Camera cam2;
+  CHECK(cam2.run(t, 75) && t.finish(cam2.time));
+  for (const auto& sg : chunked.segments) CHECK(find_box(sg.bytes, "sidx") == sg.bytes.size());
+  CHECK_EQ(cmaf_failures(chunked), "");
+
+  // The default: no index, and no msix.
+  Collector plain;
+  SegmenterConfig e;
+  e.segment_ms = 1000;
+  Segmenter u(e, plain);
+  Camera cam3;
+  CHECK(cam3.run(u, 30) && u.finish(cam3.time));
+  for (const auto& sg : plain.segments) {
+    CHECK(find_box(sg.bytes, "sidx") == sg.bytes.size());
+    CHECK(box_hex(sg.bytes, "styp").find("6d736978") == std::string::npos);
+  }
+}
+
+TEST(cmaf_check_follows_a_two_level_index_and_refuses_one_that_points_outside) {
+  // One indexed segment (no prft): styp | sidx | moof | mdat.
+  Collector sink;
+  SegmenterConfig c;
+  c.segment_ms = 1000;
+  c.index = true;
+  Segmenter s(c, sink);
+  Camera cam;
+  CHECK(cam.run(s, 30) && s.finish(cam.time));
+  CHECK_EQ(sink.segments.size(), size_t(1));
+  if (sink.segments.empty()) return;
+  const Bytes seg = sink.segments[0].bytes;
+  const size_t inner = find_box(seg, "sidx");
+  CHECK(inner + 52 <= seg.size());
+  if (inner + 52 > seg.size()) return;
+  const uint32_t media = uint32_t(seg.size() - inner - 52);  // moof + mdat
+  // An outer index in front of it, as in a hierarchical index: reference 1 (type 1) is the inner
+  // sidx (52 bytes), reference 2 (type 0) the media — they lie back to back.
+  Bytes outer = {0, 0, 0, 64, 's', 'i', 'd', 'x', 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0x5f, 0x90};
+  outer.insert(outer.end(), 16, 0);  // earliest_presentation_time, first_offset: 0
+  for (uint8_t v : {0, 0, 0, 2}) outer.push_back(v);  // reserved, reference_count 2
+  auto ref = [&](uint32_t word, uint32_t duration, uint32_t sap) {
+    for (uint32_t v : {word, duration, sap})
+      for (int i = 3; i >= 0; i--) outer.push_back(uint8_t(v >> (8 * i)));
+  };
+  ref(0x80000000u | 52, 30 * 3000, 0x90000000u);
+  ref(media, 30 * 3000, 0x90000000u);
+  Collector two = sink;
+  two.segments[0].bytes.insert(two.segments[0].bytes.begin() + std::ptrdiff_t(inner), outer.begin(), outer.end());
+  CmafReport report;
+  CHECK_EQ(cmaf_failures(two, &report), "");
+  const CmafFinding* index = report.find("sidx");
+  CHECK(index && index->detail == "2 index(es)");
+
+  // first_offset pointing past the end of the input (an untrusted upload): refused, not followed.
+  Collector far = sink;
+  Bytes& b = far.segments[0].bytes;
+  for (int i = 0; i < 8; i++) b[inner + 8 + 16 + size_t(i)] = 0xff;  // first_offset = 2^64 - 1
+  CHECK_EQ(cmaf_failures(far, &report), "sidx");
+  index = report.find("sidx");
+  CHECK(index && index->detail.find("points past the input") != std::string::npos);
+}

@@ -32,6 +32,27 @@ void write_styp(Bytes& out, const std::vector<const char*>& brands) {
   }
 }
 
+// A sidx box (version 1) for ONE subsegment: the fragment after it.
+//   earliest presentation time   the first frame's time (no reordering here: = its decode time)
+//   first_offset                 bytes between the sidx's end and the subsegment (0: the moof follows)
+//   referenced_size              the subsegment's bytes: moof + mdat
+//   subsegment_duration          its duration, in the track's timescale
+//   starts_with_SAP, SAP_type 1  it starts with a keyframe (an IDR picture: SAP type 1)
+void write_sidx(Bytes& out, uint32_t track_id, uint32_t timescale, uint64_t earliest, uint64_t first_offset,
+                uint32_t referenced_size, uint32_t duration) {
+  BoxWriter w(out);
+  auto sidx = w.full_box("sidx", 1, 0);
+  w.u32(track_id);      // reference_ID: the track the times are about
+  w.u32(timescale);
+  w.u64(earliest);      // earliest_presentation_time
+  w.u64(first_offset);
+  w.u16(0);             // reserved
+  w.u16(1);             // reference_count
+  w.u32(referenced_size & 0x7fffffffu);  // reference_type 0 (media), referenced_size (31 bits)
+  w.u32(duration);      // subsegment_duration
+  w.u32(0x90000000u);   // starts_with_SAP 1, SAP_type 1, SAP_delta_time 0
+}
+
 }  // namespace
 
 uint64_t ntp_timestamp(int64_t unix_us) {
@@ -111,8 +132,12 @@ bool Segmenter::close_chunk(uint64_t end_time, bool last, std::string* error) {
   // chunk's styp (cmfl); then the prft about this moof. With last_brand_in_band, the
   // recording's last chunk says lmsg in whichever styp it has.
   const bool lmsg = last && config_.last_brand_in_band;
+  // C1.25c: an unchunked segment is this one chunk, whole: it gets its index (see index).
+  const bool index = config_.index && chunk_ticks_ == 0 && segment_.chunks == 0;
+  size_t index_at = 0;
   if (styp_pending_) {
     std::vector<const char*> brands = {"msdh", "msdh", "cmfs"};
+    if (index) brands.push_back("msix");  // a DASH media segment WITH an index
     for (const std::string& b : brands_) brands.push_back(b.c_str());
     if (lmsg) brands.push_back("lmsg");
     write_styp(header_, brands);
@@ -123,9 +148,20 @@ bool Segmenter::close_chunk(uint64_t end_time, bool last, std::string* error) {
     write_styp(header_, brands);
   }
   if (config_.prft) write_prft(header_, chunk_.first_time());
+  const size_t moof_at = header_.size();
+  index_at = moof_at;  // the index goes right before the moof (after styp and prft)
   uint32_t frames = uint32_t(chunk_.frames());
+  const uint64_t first_time = chunk_.first_time();
   if (!chunk_.finish_header(sequence_ + 1, end_time, header_, error)) return false;
   sequence_++;
+  if (index) {
+    const uint64_t referenced = (header_.size() - moof_at) + chunk_.media().size();  // moof + mdat
+    if (referenced > 0x7fffffffu) return fail(error, "a segment too large for its index (2 GB)");
+    Bytes sidx;
+    write_sidx(sidx, config_.track_id, config_.timescale, first_time, 0, uint32_t(referenced),
+               uint32_t(end_time - first_time));
+    header_.insert(header_.begin() + std::ptrdiff_t(index_at), sidx.begin(), sidx.end());
+  }
   emit(header_.data(), header_.size());                    // moof + the mdat header
   emit(chunk_.media().data(), chunk_.media().size());      // the frames, straight from the chunk's buffer
   chunk_.clear();
