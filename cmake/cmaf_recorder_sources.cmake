@@ -47,6 +47,8 @@ set(CMAF_RECORDER_SOURCES
   src/http2/message.cpp
   # C1.18b — the HTTP/2 upload client (requests, body writes, backpressure, cancel)
   src/http2/client.cpp
+  # C1.18c — a DASH-IF receiving entity's checks (sans I/O)
+  src/ingest/receiver.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -75,6 +77,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_hpack.cpp
   tests/test_http2_streams.cpp
   tests/test_http2_client.cpp
+  tests/test_receiver.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
 )

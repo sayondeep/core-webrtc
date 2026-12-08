@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""receivers_check.py — Step C1.15g: our uploads against the standard receivers, repeatably.
+"""receivers_check.py — Steps C1.15g, C1.18c: our uploads against the standard receivers, repeatably.
 
     python3 apps/receivers_check.py
 
 The receivers (built from source in C1.15d, rebuilt here if missing):
   livesim2 cmaf-ingest-receiver   DASH-IF Interface-1 (the DASH-IF reference)
   nagare-media ingest             DASH-IF Interface-2 (HLS, DASH)
+  ours: build-cmaf/h2_receiver     both interfaces, over HTTP/2 (C1.18c), on the host's 127.0.0.1
 
 Both listen on every interface, so they run in Docker (Colima) on a private network, and
 the pushes run from a container on that network; nothing is opened on the host. Storage is
@@ -17,6 +18,13 @@ What must hold:
   nagare — generic HLS and DASH (manifests every segment / start and end) and MATTER HLS
     (the spec's EVENT playlists, three sessions; two streams): every upload accepted, the
     stored tree byte-identical to ours, every Matter session decoding to the source's frames.
+  ours — every case, sent by h2_upload replay over HTTP/2: every upload accepted, no problem
+    reported, the stored tree byte-identical to ours (so to nagare's), and for Interface-1 the
+    stored track decoding to livesim2's frames.
+  invalid uploads — a segment before its header, a wrong content type, a truncated segment, a
+    '..' path, an unreadable MPD, an unknown extension: ours must answer what DASH-IF §5.3 says
+    (412, 415, 400, 403, 400, 415); what livesim2 and nagare answer is printed beside it — a
+    record of how they differ, not a check.
 
 Matter's own HLS rules (sessions, numbering, playlist contents, X-EXTINF-duration) are not a
 generic receiver's business: our unit tests check them against the spec (C1.15e).
@@ -29,6 +37,7 @@ import glob
 import hashlib
 import json
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -118,8 +127,44 @@ def joined(files, out):
     return out
 
 
+# The invalid-upload matrix: (what, method, path below the publishing point, content type, file, ours).
+# In this order, on a fresh publishing point: the header comes second, so the first segment has none.
+INVALID = [
+    ("segment before its header", "video/segment-1.cmfv", "video/mp4", "segment", 412),
+    ("the header (valid)", "video/init.cmfv", "video/mp4", "header", 201),
+    ("wrong content type", "video/segment-1.cmfv", "application/octet-stream", "segment", 415),
+    ("truncated segment", "video/segment-1.cmfv", "video/mp4", "half", 400),
+    ("'..' in the path", "../other/video/init.cmfv", "video/mp4", "header", 403),
+    ("unreadable MPD", "manifest.mpd", "application/dash+xml", "bad.mpd", 400),
+    ("unknown extension", "video/x.bin", "application/octet-stream", "segment", 415),
+]
+
+
+def invalid_files():
+    d = CHECK / "in" / "invalid"
+    d.mkdir()
+    tree = CHECK / "in" / "i1_plain" / "tree" / "video"
+    (d / "header").write_bytes((tree / "init.cmfv").read_bytes())
+    seg = (tree / "segment-1.cmfv").read_bytes()
+    (d / "segment").write_bytes(seg)
+    (d / "half").write_bytes(seg[:len(seg) // 2])
+    (d / "bad.mpd").write_text("not xml")
+
+
+def curl_lines(base, files, extra=""):
+    """One curl per invalid upload, printing its status — as a bash script."""
+    return "; ".join(f"curl -s -o /dev/null -w '%{{http_code}}\\n' --path-as-is {extra} -X PUT -H 'Content-Type: {t}' "
+                     f"--data-binary @{files}/{f} '{base}{p}'" for _, p, t, f, _ in INVALID)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def main():
-    for tool in ("cmaf_ingest", "matter_push_av"):
+    for tool in ("cmaf_ingest", "matter_push_av", "h2_receiver", "h2_upload"):
         if not (BUILD / tool).exists():
             sys.exit(f"build-cmaf/{tool} missing: build the recorder first")
     if not CLIP.exists():
@@ -131,6 +176,7 @@ def main():
         shutil.rmtree(CHECK)
     (CHECK / "in").mkdir(parents=True)
     outputs()
+    invalid_files()
     source, _ = frames_ffmpeg(CLIP)
 
     # Receiver settings: livesim2 numbers from mfhd 1 (ours), nagare stores every app on disk.
@@ -214,6 +260,47 @@ volumes:
                     got += [hashlib.md5(data[k:k + FRAME]).hexdigest() for k in range(0, len(data), FRAME)]
                     errs += [l for l in r.stderr.splitlines() if "error" in l.lower()]
                 check(got == source and not errs, f"{case}: the multivariant playlists decode to the source's frames (GPAC)")
+
+        print("== ours (h2_receiver, HTTP/2)")
+        port = free_port()
+        log = open(CHECK / "ours.log", "w")
+        ours_proc = subprocess.Popen([str(BUILD / "h2_receiver"), str(port), "--out", str(CHECK / "ours"), "--point", "/up/"],
+                                     stdout=log, stderr=subprocess.STDOUT)
+        try:
+            time.sleep(0.5)
+            for case in ("i1_plain", "i1_gap", "i1_chunks", "hls_every", "hls_ends", "dash_every", "dash_ends",
+                         "matter_hls", "matter_hls_two"):
+                r = run([str(BUILD / "h2_upload"), "replay", str(CHECK / "in" / case), "127.0.0.1", str(port), "--prefix", f"/up/{case}/"])
+                check(r.returncode == 0, f"{case}: every upload accepted")
+                stored = CHECK / "ours" / "up" / case
+                check(run(["diff", "-r", str(CHECK / "in" / case / "tree"), str(stored)]).returncode == 0,
+                      f"{case}: our stored tree byte-identical to ours")
+                if case.startswith("i1_"):
+                    mine, _ = frames_ffmpeg(joined([stored / "video" / "init.cmfv", *sorted(glob.glob(str(stored / "video" / "segment-*.cmfv")),
+                                                    key=lambda p: int(Path(p).stem.split("-")[1]))], CHECK / f"{case}_h2.mp4"))
+                    theirs, _ = frames_ffmpeg(CHECK / f"{case}_livesim2.mp4")
+                    check(mine == theirs and mine, f"{case}: our stored track decodes to livesim2's {len(theirs)} frames")
+            mine = [int(x) for x in run(["bash", "-c", curl_lines(f"http://127.0.0.1:{port}/up/invalid/", CHECK / "in" / "invalid",
+                                                                  "--http2-prior-knowledge")]).stdout.split()]
+        finally:
+            ours_proc.terminate()
+            ours_proc.wait()
+            log.close()
+        problems = [l for l in (CHECK / "ours.log").read_text().splitlines() if l.startswith("problem:")]
+        check(not problems, f"no problem reported ({len(problems)})")
+
+        print("== invalid uploads (DASH-IF §5.3)")
+        def theirs(base):
+            r = run(["docker", "run", "--rm", "--network", NETWORK, "-v", f"{CHECK / 'in'}:/data:ro", "--entrypoint", "bash", IMAGE,
+                     "-c", curl_lines(base, "/data/invalid")])
+            return [int(x) for x in r.stdout.split()]
+        livesim2 = theirs("http://c15g-livesim2:8080/upload/invalid/")
+        nagare = theirs("http://c15g-nagare:8080/dash/invalid.str/")
+        print(f"      {'upload':<28} {'ours':>4} {'livesim2':>9} {'nagare':>7}")
+        for i, (what, _, _, _, expected) in enumerate(INVALID):
+            got = mine[i] if i < len(mine) else 0
+            row = f"{what:<28} {got:>4} {livesim2[i] if i < len(livesim2) else '-':>9} {nagare[i] if i < len(nagare) else '-':>7}"
+            check(got == expected, row)
     finally:
         run(["docker", "rm", "-f", "c15g-livesim2", "c15g-nagare"])
         run(["docker", "network", "rm", NETWORK])
