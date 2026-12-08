@@ -115,7 +115,13 @@ class Recorder {
   // Armed. With `continuous`, the one clip begins at the first keyframe of track 0.
   bool start(std::string* error = nullptr);
   // Any thread. False: not taken (not armed, no clip, or dropped — see the events).
-  bool push_frame(size_t track, const uint8_t* annex_b, size_t size, int64_t capture_us, bool keyframe);
+  // `index`: the source's frame counter (media::Frame::index), -1 if none. With it the recorder
+  // tells a LATE frame from a LOST one (C1.24a): with no frame missing, a jump in capture time is a
+  // long frame interval — kept as it is, no filler, no frames dropped after it; only a hole in the
+  // counter is a gap (filler, C1.15c2). Without it every jump of more than two frame times counts
+  // as a gap.
+  bool push_frame(size_t track, const uint8_t* annex_b, size_t size, int64_t capture_us, bool keyframe,
+                  int64_t index = -1);
 
   // Any thread. A clip of `length_ms` (kNoEnd: until end_clip()), from the next keyframe of
   // track 0. During a clip: the clip goes on until at least length_ms from now. False if not armed.
@@ -134,6 +140,9 @@ class Recorder {
     uint64_t dropped_queue = 0;     // dropped because the queue was full (and until the next keyframe)
     uint64_t dropped_waiting = 0;   // dropped while a clip waited for its keyframe
     uint64_t lost = 0;              // segments the uploader gave up
+    uint64_t late_frames = 0;       // a long interval before them, but nothing missing: no filler (C1.24a)
+    uint64_t backlog_bytes = 0;     // kept by the uploader, not yet answered (C1.24a: falling behind shows here first)
+    uint64_t pending_uploads = 0;
   };
   Stats stats() const;
   bool failed() const { return run_ == Run::failed; }
@@ -146,12 +155,14 @@ class Recorder {
     bool keyed = false;  // in this clip
     uint64_t last_decode = 0;
     bool any = false;
+    int64_t last_index = -1;
   };
   struct Frame {
     size_t track;
     Bytes data;
     int64_t capture_us;
     bool keyframe;
+    int64_t index;
   };
 
   void drain();
@@ -199,9 +210,11 @@ class Recorder {
   int64_t utc0_ = 0;
   size_t problems_seen_ = 0;
   uint64_t reported_drops_ = 0;
-  std::atomic<uint64_t> frames_{0}, clips_{0}, dropped_waiting_{0}, lost_{0};
+  std::atomic<uint64_t> frames_{0}, clips_{0}, dropped_waiting_{0}, lost_{0}, backlog_{0}, pending_{0}, late_{0};
   int64_t stop_deadline_ = 0;
   std::function<void()> stop_check_;
+  std::function<void()> refresh_;
+  EventLoop::TimerId refresh_timer_ = 0;
   std::condition_variable stopped_cv_;
   std::mutex stopped_mutex_;
   bool stopped_flag_ = false;

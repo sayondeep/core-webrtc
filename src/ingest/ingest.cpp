@@ -555,14 +555,14 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
 }
 
 bool IngestSession::push(size_t track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe,
-                         int64_t utc_ms, std::string* error) {
+                         int64_t utc_ms, std::string* error, bool contiguous) {
   if (failed_) return fail(error, "the session failed earlier: " + error_);
   if (!started_ || finished_) return fail(error, started_ ? "push() after finish()" : "push() before start()");
   if (track >= tracks_.size()) return fail(error, "no track " + std::to_string(track));
   now_utc_ms_ = utc_ms;
   Track& t = *tracks_[track];
   // A jump in time: the camera was silent. Fill the gap first (C1.15c2).
-  if (config_.fill_gaps && t.have_last && t.frame_ticks && decode_time > t.last_time + 2 * t.frame_ticks) {
+  if (config_.fill_gaps && !contiguous && t.have_last && t.frame_ticks && decode_time > t.last_time + 2 * t.frame_ticks) {
     if (t.filler) {
       if (!fill(track, decode_time, utc_ms, error)) return false;
     } else {

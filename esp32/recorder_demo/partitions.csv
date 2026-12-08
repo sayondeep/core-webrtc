@@ -1,0 +1,7 @@
+# The recorder demo's flash layout: ESP-IDF's single-app table with a 4 MB app (TLS 1.3, HTTP/2,
+# the camera drivers do not fit in 1 MB). nvs: Wi-Fi settings (and, later, PSA's persistent keys).
+#
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     ,        0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        4M,

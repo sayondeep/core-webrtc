@@ -20,9 +20,10 @@ class Producer {
   virtual ~Producer() = default;
   // The first frame's decode time and its UTC time (ms since 1970).
   virtual bool start(uint64_t first_decode_time, int64_t utc_ms, std::string* error) = 0;
-  // One frame of `track` (an MP4 sample: 4-byte lengths before NAL units).
+  // One frame of `track` (an MP4 sample: 4-byte lengths before NAL units). `contiguous`: the source
+  // says no frame is missing before it (IngestSession::push).
   virtual bool push(size_t track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
-                    std::string* error) = 0;
+                    std::string* error, bool contiguous) = 0;
   // The end: the last segment (lmsg) and the closing manifests.
   virtual bool finish(uint64_t end_time, int64_t utc_ms, std::string* error) = 0;
   // What went wrong without stopping (gaps, drift), oldest first.

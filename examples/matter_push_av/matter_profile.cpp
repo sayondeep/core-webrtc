@@ -17,8 +17,9 @@ class TransportProducer : public wr::ingest::Producer {
   TransportProducer(const TransportConfig& c, wr::ingest::UploadSink& sink, std::shared_ptr<Numbers> numbers)
       : transport_(c, sink), reference_(c.reference_server), numbers_(std::move(numbers)) {}
   bool start(uint64_t t, int64_t utc, std::string* error) override { return transport_.start(t, utc, error); }
-  bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error) override {
-    return transport_.push(track, s, n, t, key, utc, error);
+  bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error,
+            bool contiguous) override {
+    return transport_.push(track, s, n, t, key, utc, error, contiguous);
   }
   bool finish(uint64_t t, int64_t utc, std::string* error) override {
     const bool ok = transport_.finish(t, utc, error);

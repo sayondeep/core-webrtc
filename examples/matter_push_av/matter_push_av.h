@@ -102,7 +102,7 @@ class Transport {
   // (or new_session() was called) and this keyframe of the first stream begins
   // a new segment, the session ends here and the next begins with this frame.
   bool push(size_t stream, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
-            std::string* error = nullptr);
+            std::string* error = nullptr, bool contiguous = false);
 
   // The camera is silent: filler up to `until` (see IngestSession::fill).
   bool fill(size_t stream, uint64_t until, int64_t utc_ms, std::string* error = nullptr);

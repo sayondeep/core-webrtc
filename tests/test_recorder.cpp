@@ -550,3 +550,40 @@ TEST(recorder_clip_ends_on_request_is_cancelled_or_ended_by_the_clock) {
     CHECK_EQ(r.ended(), "no frames came: ended by the clock");
   }
 }
+
+// C1.24a, found on the P4: one frame stamped >80 ms late (the camera stamps at dequeue) made the
+// session fill a "gap" and drop real frames until the next keyframe — ~4 s frozen, though no frame
+// was missing. With the source's frame counter, late is not lost.
+TEST(recorder_a_late_frame_is_not_a_gap_a_missing_one_is) {
+  for (bool missing : {false, true}) {
+    EventLoop loop;
+    SocketServer s(loop);
+    Log log;
+    RecorderConfig c;
+    c.url = s.url();
+    c.loop = &loop;
+    c.ingest.segments.segment_ms = 1000;
+    Recorder rec(c, [&](const Event& e) { log.events.push_back(e); });
+    VideoTrack t;
+    t.fps_milli = 25000;
+    t.bitrate = 2000000;
+    rec.add_video_track(t);
+    rec.start();
+    int64_t index = 0;
+    for (int i = 0; i < 50; i++, index++) {
+      int64_t at = int64_t(i) * 40000;
+      if (i >= 20) at += 50000;      // frame 20 stamped 50 ms late (90 ms after frame 19) ...
+      if (missing && i == 20) index += 3;  // ... or: three frames really missing before it
+      const Bytes f = frame(i % 25 == 0);
+      rec.push_frame(0, f.data(), f.size(), at, i % 25 == 0, index);
+      if (i % 10 == 0) run_until(loop, [] { return false; }, 5);
+    }
+    rec.stop(3000);
+    run_until(loop, [&] { return log.has(EventType::stopped); }, 3000);
+    bool gap = false;
+    for (const Event& e : log.events) gap = gap || (e.type == EventType::problem && e.text.find("gap") != std::string::npos);
+    CHECK_EQ(gap, missing);                                    // filler only for a real hole
+    CHECK_EQ(rec.stats().late_frames, uint64_t(missing ? 0 : 1));
+    CHECK_EQ(rec.stats().frames, uint64_t(50));
+  }
+}

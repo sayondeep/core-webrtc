@@ -60,7 +60,7 @@ bool Connection::stream_error(uint32_t stream, Error error) {
   Stream& s = streams_[stream];
   s.state = StreamState::closed;
   s.reset_by_us = true;
-  s.queued.clear();
+  Bytes().swap(s.queued);  // released, not just emptied (see flush_data)
   forget_closed();
   return true;  // the connection goes on
 }
@@ -102,6 +102,12 @@ size_t Connection::buffered(uint32_t stream) const {
 int64_t Connection::send_window(uint32_t stream) const {
   auto it = streams_.find(stream);
   return it == streams_.end() ? int64_t(peer_.initial_window_size) : it->second.send_window;
+}
+
+size_t Connection::queued_capacity() const {
+  size_t n = 0;
+  for (const auto& kv : streams_) n += kv.second.queued.capacity();
+  return n;
 }
 
 void Connection::forget_closed() {
@@ -183,6 +189,10 @@ void Connection::flush_data() {
       const bool last = n == s.queued.size() && s.queued_end;
       write_frame(out_, kData, last ? kEndStream : 0, kv.first, s.queued.data(), n);
       s.queued.erase(s.queued.begin(), s.queued.begin() + long(n));
+      // Empty: give the memory back. erase() keeps the capacity, and a closed stream is
+      // remembered (kKeepClosed) — 128 of them each holding a segment-sized buffer was the
+      // C1.24a P4 crash (PSRAM drained at the video bitrate until an allocation aborted).
+      if (s.queued.empty()) Bytes().swap(s.queued);
       s.send_window -= int64_t(n);
       conn_send_window_ -= int64_t(n);
       if (last) {
@@ -470,7 +480,7 @@ bool Connection::handle_rst_stream(const Frame& f) {
   Stream& s = streams_[f.stream];
   s.state = StreamState::closed;
   s.reset_by_peer = true;
-  s.queued.clear();
+  Bytes().swap(s.queued);  // released, not just emptied (see flush_data)
   s.queued_end = false;
   if (ev_.on_rst_stream) ev_.on_rst_stream(f.stream, Error(get32(f.payload.data())));
   forget_closed();

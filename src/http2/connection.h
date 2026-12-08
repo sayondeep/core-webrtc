@@ -120,6 +120,8 @@ class Connection {
   size_t buffered(uint32_t stream) const;          // body bytes waiting for window
   int64_t send_window(uint32_t stream) const;      // this stream's room (may be negative)
   int64_t connection_send_window() const { return conn_send_window_; }
+  // Memory held for DATA waiting for window, over every stream it remembers (C1.24a: must not grow).
+  size_t queued_capacity() const;
 
  private:
   struct Stream {

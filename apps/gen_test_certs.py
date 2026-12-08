@@ -3,6 +3,8 @@
 
     python3 apps/gen_test_certs.py --inc tests/tls_test_certs.inc   # the unit tests' set (committed)
     python3 apps/gen_test_certs.py --pem build-cmaf/tls             # PEM files for the tools (h2_receiver, h2_upload)
+    python3 apps/gen_test_certs.py --pem-from-inc tests/tls_test_certs.inc build-cmaf/tls_inc
+                    # PEM files of the COMMITTED set (C1.24a: the board embeds it; the Mac's receiver must match)
 
 The set, valid 2025-2045 unless said otherwise:
   rsa_root          RSA-2048 CA — like push_av_server's own root
@@ -80,13 +82,31 @@ def c_array(name, data):
     return f"const uint8_t {name}[] = {{\n  " + ",\n  ".join(rows) + "\n};\n"
 
 
+def pem_from_inc(inc: Path, out: Path):
+    """The .inc's arrays (kEcRootCert, kEcServerKey ...) back to PEM files: ec_root.pem, ec_server.key ..."""
+    import base64, re
+    out.mkdir(parents=True, exist_ok=True)
+    for ident, kind, body in re.findall(r"const uint8_t k(\w+?)(Cert|Key)\[\] = \{([^}]*)\}", inc.read_text()):
+        der = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-f]{2})", body))
+        stem = re.sub(r"(?<!^)([A-Z])", r"_\1", ident).lower()  # EcServer -> ec_server
+        label = "PRIVATE KEY" if kind == "Key" else "CERTIFICATE"
+        b64 = base64.b64encode(der).decode()
+        text = f"-----BEGIN {label}-----\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + f"\n-----END {label}-----\n"
+        (out / (stem + (".key" if kind == "Key" else ".pem"))).write_text(text)
+    (out / "client_chain.pem").write_text((out / "client.pem").read_text() + (out / "ec_intermediate.pem").read_text())
+    print(f"wrote {out}/ from {inc}")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--inc", type=Path)
     p.add_argument("--pem", type=Path)
+    p.add_argument("--pem-from-inc", nargs=2, type=Path, metavar=("INC", "DIR"))
     a = p.parse_args()
+    if a.pem_from_inc:
+        return pem_from_inc(*a.pem_from_inc)
     if not a.inc and not a.pem:
-        p.error("--inc and/or --pem")
+        p.error("--inc and/or --pem (or --pem-from-inc)")
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         names = make(d)

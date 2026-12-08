@@ -111,7 +111,7 @@ bool Transport::start(uint64_t first_decode_time, int64_t utc_ms, std::string* e
 }
 
 bool Transport::push(size_t stream, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
-                     std::string* error) {
+                     std::string* error, bool contiguous) {
   if (!session_) return fail(error, sessions_ ? "push() after finish()" : "push() before start()");
   // A new session (S:127): five minutes are over, or a trigger came — at a keyframe of the first
   // stream that starts a segment anyway, so every session is whole segments. (The other streams'
@@ -122,7 +122,7 @@ bool Transport::push(size_t stream, const uint8_t* sample, size_t size, uint64_t
     session_number_++;
     if (!open_session(decode_time, utc_ms, error)) return false;
   }
-  return session_->push(stream, sample, size, decode_time, keyframe, utc_ms, error);
+  return session_->push(stream, sample, size, decode_time, keyframe, utc_ms, error, contiguous);
 }
 
 bool Transport::fill(size_t stream, uint64_t until, int64_t utc_ms, std::string* error) {

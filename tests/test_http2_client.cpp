@@ -2,6 +2,7 @@
 // Connection in memory: responses, backpressure, the server's stream limit,
 // cancel, GOAWAY, malformed answers.
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -185,4 +186,27 @@ TEST(http2_client_cancel_goaway_and_bad_answers) {
     p.pump();
     CHECK_EQ(p.log, "failed 1 REFUSED_STREAM retry | ");
   }
+}
+
+// C1.24a: the P4 ran out of PSRAM after ~50 s of recording — every finished stream kept its
+// send buffer's capacity (erase() keeps it; 128 closed streams are remembered). After many
+// uploads that each waited for window, the connection must hold no buffer at all.
+TEST(http2_client_finished_uploads_keep_no_memory) {
+  Settings small;
+  small.initial_window_size = 16384;  // every 50 KB body has to wait for WINDOW_UPDATEs
+  Pair p(small, 1 << 20);
+  Bytes body(50000, 9);
+  size_t peak = 0;
+  for (int i = 0; i < 200; i++) {
+    const uint32_t s = p.client.request(put("/video/segment-" + std::to_string(i) + ".cmfv"), false);
+    p.client.write(s, body.data(), body.size());
+    p.client.end(s);
+    peak = std::max(peak, p.client.queued_capacity());
+    p.pump();
+    p.server.answer(s, {{":status", "201"}});
+    p.pump();
+  }
+  CHECK(peak >= 30000);                              // the bodies did wait
+  CHECK_EQ(p.client.queued_capacity(), size_t(0));   // and nothing is held afterwards
+  CHECK_EQ(p.client.active(), size_t(0));
 }

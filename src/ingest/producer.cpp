@@ -11,8 +11,9 @@ class SessionProducer : public Producer {
   SessionProducer(const IngestConfig& config, UploadSink& sink) : session_(config, sink) {}
   bool add(const TrackConfig& t, std::string* error) { return session_.add_track(t, error); }
   bool start(uint64_t t, int64_t utc, std::string* error) override { return session_.start(t, utc, error); }
-  bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error) override {
-    return session_.push(track, s, n, t, key, utc, error);
+  bool push(size_t track, const uint8_t* s, size_t n, uint64_t t, bool key, int64_t utc, std::string* error,
+            bool contiguous) override {
+    return session_.push(track, s, n, t, key, utc, error, contiguous);
   }
   bool finish(uint64_t t, int64_t utc, std::string* error) override { return session_.finish(t, utc, error); }
   const std::vector<std::string>& problems() const override { return session_.problems(); }

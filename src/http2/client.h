@@ -66,7 +66,8 @@ class Client {
 
   bool writable(uint32_t stream) const { return buffered(stream) < high_water_; }
   size_t buffered(uint32_t stream) const;  // body bytes not sent yet
-  size_t active() const;                   // requests started and not finished
+  size_t active() const;
+  size_t queued_capacity() const { return h2_.queued_capacity(); }  // memory held for waiting DATA                   // requests started and not finished
   size_t waiting() const { return waiting_.size(); }
   bool closed() const { return h2_.closed() || closed_; }
   const Connection& connection() const { return h2_; }

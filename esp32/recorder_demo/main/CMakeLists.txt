@@ -1,0 +1,26 @@
+set(ROOT ${CMAKE_CURRENT_LIST_DIR}/../../..)
+
+idf_component_register(
+  SRCS main.cpp
+  INCLUDE_DIRS ${ROOT}/tests   # tls_test_certs.inc: the committed test certificates
+  PRIV_REQUIRES
+    cmaf_recorder
+    wr_media
+    wr_camera
+    wr_board
+    esp_system
+    esp_netif
+    nvs_flash
+)
+
+# Where to record: idf.py -DWR_RECORDER_URL=https://192.168.0.136:8443/up/ build  (a test address, per desk)
+# -DWR_RECORDER_MODE=clips: a 10 s clip every 30 s (keyframe on trigger) instead of one continuous recording.
+if(NOT DEFINED WR_RECORDER_URL)
+  set(WR_RECORDER_URL "")
+endif()
+if(NOT DEFINED WR_RECORDER_MODE)
+  set(WR_RECORDER_MODE "continuous")
+endif()
+string(TIMESTAMP WR_BUILD_UTC "%s" UTC)  # the clock's last resort when SNTP does not answer: UTC, not local
+target_compile_definitions(${COMPONENT_LIB} PRIVATE
+  WR_RECORDER_URL="${WR_RECORDER_URL}" WR_RECORDER_MODE="${WR_RECORDER_MODE}" WR_BUILD_UTC=${WR_BUILD_UTC})

@@ -2,7 +2,8 @@
 // over HTTP/2 (h2c, prior knowledge), on 127.0.0.1 only. Test tooling: it
 // receives our uploads and answers what DASH-IF §5.3 says a receiver answers.
 //
-//   ./build-cmaf/h2_receiver [port] [--out DIR] [--point /ingest/] ...  (default 8080, ./received)
+//   ./build-cmaf/h2_receiver [port] [--out DIR] [--point /ingest/] [--bind IP] ...  (default 8080,
+//                            ./received, 127.0.0.1 — --bind the Mac's LAN address for a board, C1.24a)
 //   ./build-cmaf/h2_upload replay ... http://127.0.0.1:8080/ingest/cam1/
 //
 // The HTTP/2 handling is h2_server's (C1.16-C1.18a): every request is checked
@@ -94,10 +95,11 @@ int main(int argc, char** argv) {
   std::string out = "received";
   ingest::ReceiverConfig config;
   bool use_tls = false;
-  std::string cert, key, client_ca, client_cert = "required";
+  std::string cert, key, client_ca, client_cert = "required", bind = "127.0.0.1";
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
     else if (std::strcmp(argv[i], "--tls") == 0) use_tls = true;
+    else if (std::strcmp(argv[i], "--bind") == 0 && i + 1 < argc) bind = argv[++i];  // C1.24a: a board on the LAN
     else if (std::strcmp(argv[i], "--cert") == 0 && i + 1 < argc) cert = argv[++i];
     else if (std::strcmp(argv[i], "--key") == 0 && i + 1 < argc) key = argv[++i];
     else if (std::strcmp(argv[i], "--client-ca") == 0 && i + 1 < argc) client_ca = argv[++i];
@@ -126,12 +128,12 @@ int main(int argc, char** argv) {
 
   EventLoop loop;
   TcpListener listener;
-  if (!listener.listen(port, "127.0.0.1")) {
-    std::fprintf(stderr, "cannot listen on 127.0.0.1:%u\n", port);
+  if (!listener.listen(port, bind)) {
+    std::fprintf(stderr, "cannot listen on %s:%u\n", bind.c_str(), port);
     return 1;
   }
-  std::printf("DASH-IF ingest receiver (HTTP/2, %s) on %s://127.0.0.1:%u/, storing into %s/\n", use_tls ? "TLS" : "h2c",
-              use_tls ? "https" : "http", port, out.c_str());
+  std::printf("DASH-IF ingest receiver (HTTP/2, %s) on %s://%s:%u/, storing into %s/\n", use_tls ? "TLS" : "h2c",
+              use_tls ? "https" : "http", bind.c_str(), port, out.c_str());
   if (use_tls) std::printf("  client certificates: %s\n", client_cert.c_str());
   for (const std::string& p : config.publishing_points) std::printf("  publishing point %s\n", p.c_str());
   std::map<int, std::unique_ptr<Client>> clients;

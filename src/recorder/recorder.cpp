@@ -41,6 +41,7 @@ Recorder::~Recorder() {
     thread_.join();
   }
   if (clip_timer_) loop_->cancel_timer(clip_timer_);
+  if (refresh_timer_) loop_->cancel_timer(refresh_timer_);
   driver_.reset();  // before the uploader it drives
   producer_.reset();
   uploader_.reset();
@@ -100,6 +101,15 @@ bool Recorder::start(std::string* error) {
     EventLoop* loop = loop_;
     thread_ = platform::start_thread("recorder", config_.stack_bytes, config_.priority, [loop] { loop->run(); }, config_.core);
   }
+  // The uploader's backlog for stats(), once a second on the recorder's thread — not only while
+  // frames come (between clips none do: the number went stale, C1.24a). Never read from another thread.
+  loop_->post([this] {
+    refresh_ = [this] {
+      if (uploader_) backlog_ = uploader_->kept_bytes(), pending_ = uploader_->pending();
+      if (run_ != Run::stopped && run_ != Run::failed) refresh_timer_ = loop_->add_timer(1000, refresh_);
+    };
+    refresh_();
+  });
   if (config_.continuous) begin_clip(kNoEnd);
   return true;
 }
@@ -108,7 +118,7 @@ bool Recorder::start(std::string* error) {
 // Any thread
 // ---------------------------------------------------------------------------
 
-bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_t capture_us, bool keyframe) {
+bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_t capture_us, bool keyframe, int64_t index) {
   // No clip pending or running: not taken — no copy, no work.
   if (run_ != Run::armed || !wanted_ || track >= tracks_.size()) return false;
   std::lock_guard<std::mutex> lock(mutex_);
@@ -124,7 +134,7 @@ bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_
     dropped_queue_++;
     return false;
   }
-  queue_.push_back(Frame{track, Bytes(data, data + size), capture_us, keyframe});
+  queue_.push_back(Frame{track, Bytes(data, data + size), capture_us, keyframe, index});
   queued_bytes_ += size;
   if (!wake_posted_) {
     wake_posted_ = true;
@@ -218,7 +228,7 @@ bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   last_capture_us_ = capture_us;
   utc0_ = utc_now();
   problems_seen_ = 0;
-  for (Track& t : tracks_) t.keyed = false, t.any = false, t.last_decode = 0;
+  for (Track& t : tracks_) t.keyed = false, t.any = false, t.last_decode = 0, t.last_index = -1;
   if (!producer_->start(0, utc0_, error)) return false;
   clips_++;
   clip_ = Clip::active;
@@ -309,19 +319,31 @@ void Recorder::process(Frame& f) {
     return finish_clip(uint64_t(clip_length_us_) * 9 / 100, "its length");
   }
   const uint64_t decode = uint64_t(since) * 9 / 100;  // µs → 90 kHz
+  // Late, not lost: the source's counter says this frame follows the last one directly. A jump in
+  // its time is then a long frame interval (the previous frame lasts longer) — not a gap to fill,
+  // and no reason to drop the frames after it. Its real time is kept.
+  const bool contiguous = f.index >= 0 && t.last_index >= 0 && f.index == t.last_index + 1;
+  const uint64_t frame_ticks = t.config.fps_milli ? uint64_t(90000) * 1000 / t.config.fps_milli : 0;
+  if (contiguous && t.any && frame_ticks && decode > t.last_decode + 2 * frame_ticks) late_++;
   if (t.any && decode <= t.last_decode) {
     dropped_waiting_++;  // a capture time that does not move forward cannot be a new frame
     return;
   }
   std::string error;
-  if (!producer_->push(f.track, sample.data(), sample.size(), decode, key, utc0_ + since / 1000, &error)) return fail(error);
+  if (!producer_->push(f.track, sample.data(), sample.size(), decode, key, utc0_ + since / 1000, &error, contiguous))
+    return fail(error);
   t.last_decode = decode;
+  t.last_index = f.index;
   t.any = true;
   last_capture_us_ = std::max(last_capture_us_, f.capture_us);
   frames_++;
 }
 
 void Recorder::report() {
+  if (uploader_) {  // for stats(), from any thread
+    backlog_ = uploader_->kept_bytes();
+    pending_ = uploader_->pending();
+  }
   if (producer_) {
     const auto& p = producer_->problems();
     for (; problems_seen_ < p.size(); problems_seen_++) emit(Event{EventType::problem, "", 0, 0, 0, p[problems_seen_]});
@@ -404,6 +426,9 @@ Recorder::Stats Recorder::stats() const {
   s.clips = clips_;
   s.dropped_waiting = dropped_waiting_;
   s.lost = lost_;
+  s.late_frames = late_;
+  s.backlog_bytes = backlog_;
+  s.pending_uploads = pending_;
   std::lock_guard<std::mutex> lock(mutex_);
   s.dropped_queue = dropped_queue_;
   return s;

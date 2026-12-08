@@ -1,0 +1,27 @@
+# recorder_demo (C1.24a). Board, Mbed TLS, PSRAM and lwIP settings come from esp32/common.cmake.
+CONFIG_COMPILER_CXX_EXCEPTIONS=n
+CONFIG_COMPILER_CXX_RTTI=n
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+# The camera (as esp32/peer): SC2336 on MIPI, 1080p25 or 720p30.
+CONFIG_CAMERA_SC2336=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1280X720_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_30FPS=y
+CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# TCP can have one send buffer in flight per round trip: ESP-IDF's default 5760 bytes at the
+# ~34 ms measured to the board is ~1.35 Mbit/s — below the camera's bitrate (first run: the
+# uploader fell behind and lost one segment in three after two minutes). 32 KB: ~7.5 Mbit/s.
+# Kept moderate: the earlier ESP port found lwIP sending too much at once overruns the SDIO link.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+# Three SNTP servers (the default allows one): the clock decides whether live players play.
+CONFIG_LWIP_SNTP_MAX_SERVERS=3

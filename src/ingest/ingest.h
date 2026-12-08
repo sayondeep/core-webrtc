@@ -291,8 +291,11 @@ class IngestSession {
   // that become complete go out at once, with their manifests where the
   // interface asks for it. `utc_ms`: the wall-clock time now, for the
   // publishTime of a DASH manifest sent with them.
+  // `contiguous` (C1.24a): the source says no frame is missing before this one (its frame counter
+  // moved by one). A jump in time is then a long frame interval, not a gap: no filler, and no real
+  // frames dropped after it. Without it, a jump of more than two frame times counts as a gap.
   bool push(size_t track, const uint8_t* sample, size_t size, uint64_t decode_time, bool keyframe, int64_t utc_ms,
-            std::string* error = nullptr);
+            std::string* error = nullptr, bool contiguous = false);
 
   // No frame came: keep track `track` going with filler frames up to `until`
   // (a decode time; frames are made at the track's frame rate, each before
