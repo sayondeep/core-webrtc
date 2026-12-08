@@ -193,6 +193,11 @@ extern "C" void app_main() {
   std::function<void()> trigger = [&] {
     std::printf("[trigger] a 10 s clip\n");
     rec.begin_clip(10000);
+    if (WR_RECORDER_ABORT_MS > 0)  // C1.23b: Matter's Inactive partway through
+      loop.add_timer(WR_RECORDER_ABORT_MS, [&rec] {
+        std::printf("[trigger] Inactive: abort the clip\n");
+        rec.abort_clip();
+      });
     loop.add_timer(30000, trigger);
   };
   if (clips) loop.add_timer(3000, trigger);

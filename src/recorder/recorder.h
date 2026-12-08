@@ -46,6 +46,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -130,6 +131,13 @@ class Recorder {
   void extend_clip(int64_t length_ms);
   // Any thread. The clip ends now (a pending one is cancelled).
   void end_clip();
+  // Any thread (C1.23b). Stop NOW — Matter's SetTransportStatus Inactive: the clip ends without a
+  // last segment, every queued upload is dropped and those on the wire are cancelled (RST_STREAM
+  // CANCEL), then the closing manifests name only the segments the receiver accepted (the unbroken
+  // run from the first). clip_ended says "aborted: N segments kept, M uploads cancelled". Between
+  // clips it still drops what the last clip left queued. Armed afterwards: begin_clip() starts again
+  // (with `continuous` too — Matter's Active again).
+  void abort_clip();
   // Any thread (C1.23a). At most this many bits per second upload (0: no limit) — the app lowers it
   // while live view needs the link (e.g. from its pacer's busy signal). Below the video bitrate the
   // backlog fills the resend budget, then the oldest segments go and are replaced by filler.
@@ -179,6 +187,7 @@ class Recorder {
   void on_begin(int64_t length_ms);
   void on_extend(int64_t length_ms);
   void on_end();
+  void on_abort();
   void begin_stop(int64_t wait_ms);
   void finish_stop();
   void fail(const std::string& why);
@@ -198,6 +207,10 @@ class Recorder {
   // ended is still replaced (C1.23a). The newest few only.
   std::deque<std::unique_ptr<ingest::Producer>> finished_;
   void replace_lost(const std::string& path);
+  // C1.23b: paths that did not arrive — lost and not (yet) replaced. An answer 2xx takes one out.
+  // Small (losses only); what abort_clip()'s closing manifests leave out. Cleared per clip.
+  std::set<std::string> missing_;
+  uint64_t aborts_ = 0;  // a replacement asked for before an abort is not made after it
   std::vector<Track> tracks_;
   std::atomic<Run> run_{Run::idle};
   std::atomic<bool> wanted_{false};  // a clip is pending or running: push_frame() takes frames

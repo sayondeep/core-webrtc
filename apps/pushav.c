@@ -5,6 +5,7 @@
  *                       [--fps F] [--seconds S] [--speed X] [--ca root.pem] [--cert chain.pem]
  *                       [--key key.pem | --psa-key ID --psa-dir DIR] [--matter] [--reference-server]
  *                       [--triggered --clip START:LENGTH ... [--clip-folders]] [--upload-rate BPS]
+ *                       [--abort-at S ...]
  *
  * The file is played as a camera: frame i is "captured" at i/fps s and pushed at
  * that time (--speed 4: four times as fast; capture times stay those of the clip).
@@ -17,6 +18,9 @@
  * clip's time, 3 s long (repeatable; LENGTH -1: until the end). The recorder asks for a
  * keyframe — a file cannot make one, so each clip begins at the file's next keyframe.
  * --clip-folders: generic profile, each clip in clip_N/.
+ * --abort-at 5 (C1.23b): at 5 s of the clip's time the recording stops NOW, as Matter's
+ * SetTransportStatus Inactive asks (cmr_abort_clip): uploads cancelled, closing manifests naming
+ * only what arrived. Repeatable; a --clip after it starts again.
  *
  * Linked: the recorder library and, for --matter, the Matter adapter (Matter's
  * rules only) — no Matter SDK, no WebRTC. Tooling over the product's interface. */
@@ -148,7 +152,7 @@ static int usage(void) {
           "usage: pushav <in.h264> <url> [--interface cmaf|dash|hls] [--segment-ms N] [--chunk-ms N] [--fps F]\n"
           "              [--seconds S] [--speed X] [--ca root.pem] [--cert chain.pem] [--key key.pem | --psa-key ID\n"
           "              --psa-dir DIR] [--matter] [--reference-server] [--triggered --clip START:LENGTH ...\n"
-          "              [--clip-folders]]\n");
+          "              [--clip-folders]] [--upload-rate BPS] [--abort-at S ...]\n");
   return 2;
 }
 
@@ -165,6 +169,8 @@ int main(int argc, char** argv) {
   const char *ca = NULL, *cert = NULL, *key = NULL, *psa_dir = NULL;
   double clip_at[16], clip_len[16];
   int clips = 0, clip_done[16] = {0};
+  double abort_at[16];
+  int aborts = 0, abort_done[16] = {0};
   unsigned long long upload_rate = 0;
   for (int i = 3; i < argc; i++) {
     const char* a = argv[i];
@@ -185,6 +191,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--triggered")) c.triggered = 1;
     else if (!strcmp(a, "--clip-folders")) c.clip_folders = 1;
     else if (!strcmp(a, "--upload-rate")) upload_rate = strtoull(v, NULL, 10), i++;
+    else if (!strcmp(a, "--abort-at") && aborts < 16) abort_at[aborts++] = atof(v), i++;
     else if (!strcmp(a, "--clip") && clips < 16 && sscanf(v, "%lf:%lf", &clip_at[clips], &clip_len[clips]) == 2) clips++, i++;
     else return usage();
   }
@@ -228,6 +235,12 @@ int main(int argc, char** argv) {
         if (clip_len[k] < 0) printf("%7.3f s  trigger: a clip with no end\n", since());
         else printf("%7.3f s  trigger: a clip of %.1f s\n", since(), clip_len[k]);
         cmr_begin_clip(r, clip_len[k] < 0 ? -1 : (int64_t)(clip_len[k] * 1000));
+      }
+    for (int k = 0; k < aborts; k++)
+      if (!abort_done[k] && (double)capture / 1e6 >= abort_at[k]) {
+        abort_done[k] = 1;
+        printf("%7.3f s  abort: the recording stops now (Inactive)\n", since());
+        cmr_abort_clip(r);
       }
     cmr_push_frame(r, video, clip + f->start, f->size, 1000000 + capture, f->keyframe);
   }

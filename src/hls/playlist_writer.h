@@ -72,6 +72,10 @@ class MediaPlaylistWriter {
   std::string final() const;    // every segment, then ENDLIST
 
   size_t segments() const { return segments_.size(); }
+  // C1.23b: only the first `n` segments stay (a recording cut short names only what arrived).
+  void keep_first(size_t n) {
+    if (n < segments_.size()) segments_.resize(n);
+  }
   // A segment came out longer than the target duration (after rounding, as
   // RFC 8216 §4.3.3.1 counts). The playlists then state the larger value —
   // but HLS forbids changing it while a playlist is live: the SegmentDuration

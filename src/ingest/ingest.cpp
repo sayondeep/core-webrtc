@@ -229,6 +229,9 @@ struct IngestSession::Track {
   // then it is replaced as soon as it is (its duration is known only then).
   std::string current_path;
   bool replace_when_complete = false;
+  // C1.23b: the numbers of the segments its manifest lists, in order (abort() keeps the run of them
+  // the receiver accepted). 8 bytes a segment, like the manifest's own list.
+  std::vector<uint64_t> listed;
 };
 
 void IngestSession::Collector::on_segment_start(uint64_t number, uint64_t) {
@@ -734,6 +737,7 @@ bool IngestSession::replace_lost(const std::string& path, std::string* error) {
     if (error) *error = why;
     return false;
   };
+  if (aborted_) return bad("the session was aborted: nothing more is sent");
   auto it = recent_.find(path);
   if (it == recent_.end()) {
     for (auto& t : tracks_)
@@ -794,7 +798,7 @@ bool IngestSession::replace_lost(const std::string& path, std::string* error) {
 void IngestSession::manifests_after_segment(Track& t, const mp4::SegmentInfo& info, const std::string& path, uint32_t timescale) {
   const bool every = config_.manifest_updates == ManifestUpdates::every_segment;
   if (mpd_) {
-    mpd_->add_segment(info.start, info.duration);
+    if (mpd_->add_segment(info.start, info.duration) && !t.playlist) t.listed.push_back(info.number);
     if (nominal_mpd_out_ && !drift_reported_ && t.segmenter->off_grid()) {
       drift_reported_ = true;
       problem("segment " + std::to_string(info.number) + " starts in grid slot " + std::to_string(info.slot) +
@@ -806,7 +810,7 @@ void IngestSession::manifests_after_segment(Track& t, const mp4::SegmentInfo& in
     if (config_.interface == Interface::dash && every && !t.finishing && !send_mpd(false, false)) return;
   }
   if (t.playlist) {
-    t.playlist->add_segment(relative_path(t.playlist_path, path), info.duration);
+    if (t.playlist->add_segment(relative_path(t.playlist_path, path), info.duration)) t.listed.push_back(info.number);
     if (t.playlist->target_exceeded() && t.playlist_sent && !t.target_reported) {
       t.target_reported = true;
       problem("track \"" + t.config.id + "\": segment " + std::to_string(info.number) + " lasts " +
@@ -847,6 +851,39 @@ bool IngestSession::finish(uint64_t end_time, int64_t utc_ms, std::string* error
       if (!t->final_sent && !send_playlist(*t, true)) return fail(error, error_);
   }
   if (config_.interface == Interface::dash && !send_mpd(false, true)) return fail(error, error_);
+  return true;
+}
+
+bool IngestSession::abort(const std::function<bool(const std::string& path)>& arrived, int64_t utc_ms, size_t* kept,
+                          std::string* error) {
+  if (kept) *kept = 0;
+  if (failed_) return fail(error, "the session failed earlier: " + error_);
+  if (!started_ || finished_) return fail(error, started_ ? "abort() after finish()" : "abort() before start()");
+  finished_ = true;
+  aborted_ = true;
+  now_utc_ms_ = utc_ms;
+  const Naming& n = config_.naming;
+  bool all = true;
+  for (auto& t : tracks_) {
+    t->upload_id = 0;  // the segment being made: its request was cancelled with the rest
+    t->current_path.clear();
+    t->replace_when_complete = false;
+    // The unbroken run from the first segment, behind a header that arrived.
+    size_t k = 0;
+    if (arrived(t->init_path))
+      while (k < t->listed.size() && arrived(n.prefix + expand(n.media, t->config.id, t->listed[k]))) k++;
+    if (&t == &tracks_.front() && kept) *kept = k;
+    if (k == 0) all = false;
+    if (config_.interface == Interface::hls && k > 0) {  // a playlist that ends (ENDLIST) after them
+      t->playlist->keep_first(k);
+      if (!send_playlist(*t, true)) return fail(error, error_);
+    }
+    if (config_.interface == Interface::dash && mpd_ && k > 0) {  // one track: a static MPD of them
+      mpd_->keep_first(k);
+      if (!send_mpd(false, true)) return fail(error, error_);
+    }
+  }
+  if (config_.interface == Interface::hls && all && !multivariant_sent_ && !send_multivariant()) return fail(error, error_);
   return true;
 }
 

@@ -120,6 +120,10 @@ class MpdWriter {
   // or lasts no time. A start after the previous end is a gap; the timeline says so.
   bool add_segment(uint64_t start, uint64_t duration);
   size_t segments() const { return segments_.size(); }
+  // C1.23b: only the first `n` segments stay (a recording cut short names only what arrived).
+  void keep_first(size_t n) {
+    if (n < segments_.size()) segments_.resize(n);
+  }
 
   // The MPD as text. `publish_ms`: when this version is published (UTC ms); 0 = not stated
   // (allowed for static only). False (and why) for a combination that cannot be written:

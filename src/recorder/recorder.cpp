@@ -88,12 +88,19 @@ bool Recorder::start(std::string* error) {
   ev.on_state = [this](upload::State s, const std::string& w) {
     emit(Event{EventType::connection, "", 0, 0, 0, std::string(upload::state_name(s)) + (w.empty() ? "" : ": " + w)});
   };
-  ev.on_answer = [this](const std::string& p, int status, int attempt) { emit(Event{EventType::uploaded, p, status, attempt, 0, ""}); };
+  ev.on_answer = [this](const std::string& p, int status, int attempt) {
+    if (status / 100 == 2) missing_.erase(p);
+    emit(Event{EventType::uploaded, p, status, attempt, 0, ""});
+  };
   ev.on_lost = [this](const std::string& p, const std::string& w) {
     lost_++;
+    missing_.insert(p);
     emit(Event{EventType::lost, p, 0, 0, 0, w});
     // Not from inside the uploader (it may be in a call FROM the producer): next, on the loop.
-    loop_->post([this, p] { replace_lost(p); });
+    const uint64_t aborts = aborts_;
+    loop_->post([this, p, aborts] {
+      if (aborts == aborts_) replace_lost(p);
+    });
   };
   ev.on_failed = [this](const std::string& w) { fail("upload: " + w); };
   uploader_ = std::make_unique<upload::Uploader>(uc, ev);
@@ -169,6 +176,10 @@ void Recorder::end_clip() {
   loop_->post([this] { on_end(); });
 }
 
+void Recorder::abort_clip() {
+  loop_->post([this] { on_abort(); });
+}
+
 void Recorder::set_upload_rate(uint64_t bps) {
   loop_->post([this, bps] {
     if (driver_) driver_->set_rate(bps);
@@ -222,6 +233,46 @@ void Recorder::on_end() {
   }
 }
 
+void Recorder::on_abort() {
+  if (run_ != Run::armed && run_ != Run::stopping) return;
+  // 1. Nothing more is taken; frames waiting in the queue go.
+  if (clip_timer_) loop_->cancel_timer(clip_timer_);
+  clip_timer_ = 0;
+  wanted_ = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.clear();
+    queued_bytes_ = 0;
+  }
+  // 2. "Remove any queued items for upload ... terminate any media content uploads currently in
+  // progress by using the HTTP/2 stream cancel process" (Matter, SetTransportStatus Inactive).
+  aborts_++;
+  const std::vector<std::string> cancelled = uploader_->cancel_all();
+  for (const std::string& p : cancelled) missing_.insert(p);
+  finished_.clear();  // earlier clips: nothing of theirs is waiting any more
+  const Clip was = clip_;
+  clip_ = Clip::none;
+  if (was == Clip::pending) {
+    emit(Event{EventType::clip_ended, "", 0, 0, clips_, "cancelled before its keyframe came (aborted)"});
+  } else if (was == Clip::active) {
+    // 3. "Container specific session closing uploads": only what the receiver has.
+    size_t kept = 0;
+    std::string error;
+    const bool ok = producer_->abort([this](const std::string& p) { return missing_.count(p) == 0; },
+                                     utc_now(), &kept, &error);
+    report();
+    producer_.reset();
+    emit(Event{EventType::clip_ended, "", 0, 0, clips_,
+               "aborted: " + std::to_string(kept) + " segments kept, " + std::to_string(cancelled.size()) +
+                   " uploads cancelled"});
+    if (!ok) emit(Event{EventType::problem, "", 0, 0, 0, "abort: " + error});
+  } else if (!cancelled.empty()) {
+    emit(Event{EventType::problem, "", 0, 0, 0,
+               "aborted between clips: " + std::to_string(cancelled.size()) + " uploads of the last clip cancelled"});
+  }
+  if (driver_) driver_->poke();
+}
+
 bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   std::vector<ingest::TrackConfig> configs;
   for (const Track& t : tracks_) {
@@ -240,6 +291,7 @@ bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   }
   producer_ = config_.producer(configs, *uploader_, clips_ + 1, error);
   if (!producer_) return false;
+  missing_.clear();
   uploader_->set_rules(producer_->upload_rules());  // the protocol's rules for resending
   first_capture_us_ = capture_us;
   last_capture_us_ = capture_us;

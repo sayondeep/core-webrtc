@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/bytes.h"
+#include "dash/mpd.h"
 #include "http2/connection.h"
 #include "http2/hpack.h"
 #include "http2/message.h"
@@ -41,6 +43,7 @@ struct Net {
   int64_t now = 1000;
   bool down = false;  // the server cannot be reached
   size_t bytes_per_ms = 0;  // C1.23a: the uplink's rate (0: no limit)
+  bool black_hole = false;  // C1.23b: bytes go out and nothing comes back (a frozen server)
   size_t allowance = SIZE_MAX;
   void pump() {
     up.tick(now);
@@ -54,8 +57,9 @@ struct Net {
       }
     }
     for (int i = 0; i < 400; i++) {
-      Bytes a = up.take_output(allowance), b = server.take();
+      Bytes a = up.take_output(allowance), b = black_hole ? Bytes() : server.take();
       if (bytes_per_ms) allowance -= a.size();
+      if (black_hole) a.clear();  // taken by TCP, never delivered
       if (!a.empty()) server.give(a);
       if (!b.empty()) up.receive(b.data(), b.size());
       if (a.empty() && b.empty()) break;
@@ -63,7 +67,7 @@ struct Net {
   }
   void advance(int64_t ms) {
     now += ms;
-    if (bytes_per_ms) allowance = bytes_per_ms * size_t(ms);
+    allowance = bytes_per_ms ? bytes_per_ms * size_t(ms) : SIZE_MAX;
     pump();
   }
   void cut() {  // the connection breaks
@@ -461,6 +465,135 @@ TEST(upload_a_slow_link_finishes_the_segment_being_sent) {
     last = n;
   }
   CHECK(last == 20);
+}
+
+// The segments a static MPD names (one Representation), or -1 if it is not a static MPD.
+int mpd_segments(const Bytes& text) {
+  auto m = dash::parse_mpd(std::string_view(reinterpret_cast<const char*>(text.data()), text.size()));
+  if (!m || m->dynamic || m->periods.empty() || m->periods[0].sets.empty() ||
+      m->periods[0].sets[0].representations.empty())
+    return -1;
+  auto list = dash::list_segments(m->periods[0].sets[0].representations[0], m->duration);
+  return list ? int(list->size()) : -1;
+}
+
+// C1.23b: Matter's Inactive — queued uploads dropped, the one on the wire cancelled (RST_STREAM),
+// then a closing MPD naming only what arrived. Over a slow link, so all three kinds exist.
+TEST(upload_abort_cancels_and_the_closing_manifest_names_only_what_arrived) {
+  clock_for_tests();
+  Server server(false);
+  std::set<std::string> missing;
+  UploaderEvents ev;
+  ev.on_answer = [&](const std::string& p, int st, int) {
+    if (st / 100 == 2) missing.erase(p);
+  };
+  ev.on_lost = [&](const std::string& p, const std::string&) { missing.insert(p); };
+  UploaderConfig c = config(false);
+  Uploader up(c, ev);
+  Net net(up, server);
+  net.bytes_per_ms = 10;  // a 30 KB segment takes three seconds
+  ingest::IngestConfig ic;
+  ic.interface = ingest::Interface::dash;
+  ic.segments.segment_ms = 1000;
+  ingest::IngestSession session(ic, up);
+  std::string error;
+  const int64_t t0 = 1765000000000;
+  CHECK(session.add_track(track(), &error) && session.start(0, t0, &error));
+  Bytes frame(1000, 0x11);  // one IDR slice, length-prefixed (996)
+  frame[0] = 0, frame[1] = 0, frame[2] = 0x03, frame[3] = 0xE4, frame[4] = 0x65, frame[5] = 0x88;
+  for (int f = 0; f < 210; f++) {  // 7 s
+    CHECK(session.push(0, frame.data(), frame.size(), uint64_t(f) * 3000, f % 30 == 0, t0 + f * 33, &error));
+    net.advance(33);
+  }
+  CHECK(server.store.count("video/segment-1.cmfv") == 1);  // arrived
+  CHECK(up.pending() >= 3);                                // one on the wire, more queued
+  const std::vector<std::string> gone = up.cancel_all();
+  CHECK(gone.size() >= 3);
+  CHECK(up.pending() == 0);
+  missing.insert(gone.begin(), gone.end());
+  size_t kept = 0;
+  CHECK(session.abort([&](const std::string& p) { return missing.count(p) == 0; }, t0 + 7000, &kept, &error));
+  CHECK(kept >= 1 && kept < 6);
+  CHECK(!session.replace_lost("video/segment-2.cmfv", &error));  // nothing more is sent after a stop
+  CHECK(!session.push(0, frame.data(), frame.size(), 211 * 3000, false, t0 + 7100, &error));
+  net.bytes_per_ms = 0;
+  for (int k = 0; k < 100 && !up.idle(); k++) net.advance(100);
+  CHECK(up.idle());
+  CHECK_EQ(server.open, 0);  // the cancelled requests are gone on the server too
+  CHECK_EQ(mpd_segments(server.store["manifest.mpd"]), int(kept));  // static, and only those
+  for (size_t n = 1; n <= kept; n++) CHECK(server.store.count("video/segment-" + std::to_string(n) + ".cmfv") == 1);
+  // The next one may be on the server all the same: stored, its answer still on the way when the
+  // stop came. Unknown to the sender, so unnamed — the manifest names only what is KNOWN to be there.
+  CHECK(up.lost() == 0);  // cancelled is not lost: nothing was replaced
+}
+
+// C1.23b: a server that goes silent (frozen, or the path gone) is noticed by a PING within about
+// two stall periods — not after TCP's minutes — and the uploads resume when it is back.
+TEST(upload_a_silent_connection_is_noticed_and_resumed) {
+  clock_for_tests();
+  Server server(false);
+  std::vector<std::string> states;
+  UploaderEvents ev;
+  ev.on_state = [&](State s, const std::string& w) { states.push_back(std::string(state_name(s)) + ": " + w); };
+  UploaderConfig c = config(false);
+  c.stall_ms = 1000;
+  Uploader up(c, ev);
+  Net net(up, server);
+  ingest::IngestConfig ic;
+  ic.interface = ingest::Interface::dash;
+  ic.segments.segment_ms = 1000;
+  ingest::IngestSession session(ic, up);
+  std::string error;
+  const int64_t t0 = 1765000000000;
+  CHECK(session.add_track(track(), &error) && session.start(0, t0, &error));
+  Bytes frame(1000, 0x11);
+  frame[0] = 0, frame[1] = 0, frame[2] = 0x03, frame[3] = 0xE4, frame[4] = 0x65, frame[5] = 0x88;
+  int64_t silent_at = 0, noticed_at = 0;
+  for (int f = 0; f < 300; f++) {  // 10 s; silent from 3 s to 6 s
+    if (f == 90) net.black_hole = true, silent_at = net.now;
+    if (f == 180) net.black_hole = false;
+    CHECK(session.push(0, frame.data(), frame.size(), uint64_t(f) * 3000, f % 30 == 0, t0 + f * 33, &error));
+    net.advance(33);
+    if (!noticed_at && up.state() == State::waiting) noticed_at = net.now;
+  }
+  CHECK(session.finish(300 * 3000, t0 + 10000, &error));
+  for (int k = 0; k < 100 && !up.idle(); k++) net.advance(100);
+  CHECK(noticed_at > 0);
+  CHECK(noticed_at - silent_at >= 1000 && noticed_at - silent_at <= 2600);  // silence, then the PING's wait
+  bool said = false;
+  for (const auto& s : states) said = said || s.find("no answer to a PING") != std::string::npos;
+  CHECK(said);
+  CHECK(up.connections() >= 2);
+  CHECK(up.lost() == 0);  // the budget held everything: resent on the new connection
+  for (int n = 1; n <= 10; n++) CHECK(server.store.count("video/segment-" + std::to_string(n) + ".cmfv") == 1);
+}
+
+// C1.23b: a slow link is not a silent one — the PING waits behind held output and is answered.
+TEST(upload_a_slow_link_is_not_taken_for_a_dead_one) {
+  clock_for_tests();
+  Server server(false);
+  UploaderEvents ev;
+  UploaderConfig c = config(false);
+  c.stall_ms = 300;
+  Uploader up(c, ev);
+  Net net(up, server);
+  net.bytes_per_ms = 4;  // 30 KB segments take 7.5 s each; output waits behind the limit
+  ingest::IngestConfig ic;
+  ic.interface = ingest::Interface::dash;
+  ic.segments.segment_ms = 1000;
+  ingest::IngestSession session(ic, up);
+  std::string error;
+  const int64_t t0 = 1765000000000;
+  CHECK(session.add_track(track(), &error) && session.start(0, t0, &error));
+  Bytes frame(1000, 0x11);
+  frame[0] = 0, frame[1] = 0, frame[2] = 0x03, frame[3] = 0xE4, frame[4] = 0x65, frame[5] = 0x88;
+  for (int f = 0; f < 120; f++) {
+    CHECK(session.push(0, frame.data(), frame.size(), uint64_t(f) * 3000, f % 30 == 0, t0 + f * 33, &error));
+    net.advance(33);
+  }
+  for (int k = 0; k < 400; k++) net.advance(33);
+  CHECK_EQ(up.connections(), uint64_t(1));  // never declared dead
+  CHECK(server.store.count("video/segment-1.cmfv") == 1);
 }
 
 // C1.23a: a lost segment is replaced by filler of the same number and span (slat) — so the

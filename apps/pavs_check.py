@@ -73,7 +73,11 @@ CASES = [
     ("hls_reference_playlists", ["--interface", "hls", "--reference-server"], "hls"),  # the server's older rule
 ]
 # The recorder only (C1.22): two triggered clips = two sessions (Matter: a trigger activation starts one).
-PUSHAV_CLIPS = [("dash_two_clips", ["--interface", "dash", "--triggered", "--clip", "1.5:2", "--clip", "6.2:2.5"], "dash")]
+# C1.23b: a clip stopped by Inactive (cmr_abort_clip): cancelled uploads, a closing MPD naming what
+# arrived, then a new clip — the server must take the closing upload and the next session.
+PUSHAV_CLIPS = [("dash_two_clips", ["--interface", "dash", "--triggered", "--clip", "1.5:2", "--clip", "6.2:2.5"], "dash"),
+                ("dash_abort_then_clip", ["--interface", "dash", "--triggered", "--clip", "0:-1", "--abort-at", "5",
+                                          "--clip", "6.2:2.5"], "dash")]
 COMMON = ["--segment-ms", "2000", "--session-seconds", "4"]  # a 10 s clip: three sessions
 
 PLAYLIST_RULE = "Initial media playlist must NOT contain #EXT-X-PLAYLIST-TYPE"     # unchanged server
@@ -303,7 +307,14 @@ def main():
                 errors = state.get("error_uploads", [])
                 sessions = sorted({u["file_path"].split("/")[0] for u in state.get("valid_uploads", [])})
                 ok = push.returncode == 0 and not errors and sessions == ["session_1", "session_2"]
+                if "--abort-at" in opts:  # the aborted session ended with a closing (static) MPD the server took
+                    stored = list((work / "server" / "streams" / str(stream)).rglob("session_1/index.mpd"))
+                    closing = bool(stored) and 'type="static"' in stored[0].read_text()
+                    ok = ok and closing and "aborted" in push.stdout
                 results.append(ok)
+                if not ok:
+                    print("      pushav (exit %d): %s" % (push.returncode, " | ".join(
+                        l.strip() for l in push.stdout.splitlines() if not l.strip().split("  ")[-1][:3].isdigit())[-600:]))
                 print(f"{'ok  ' if ok else 'FAIL'}  {name:26} {interface:12} two clips → {', '.join(sessions) or 'nothing'}"
                       f"{'' if not errors else ' — refused: ' + errors[0]['file_path']}")
         if all(results):

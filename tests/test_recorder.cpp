@@ -14,6 +14,7 @@
 #include "core/bytes.h"
 #include "core/loop.h"
 #include "core/tcp.h"
+#include "dash/mpd.h"
 #include "platform/platform.h"
 #include "recorder/recorder.h"
 #include "test.h"
@@ -548,6 +549,57 @@ TEST(recorder_clip_ends_on_request_is_cancelled_or_ended_by_the_clock) {
     r.camera.push(3);
     r.run(500);
     CHECK_EQ(r.ended(), "no frames came: ended by the clock");
+  }
+}
+
+// The segments a static MPD names, or -1 (not one, or not static).
+int static_mpd_segments(const Bytes& text) {
+  auto m = dash::parse_mpd(std::string_view(reinterpret_cast<const char*>(text.data()), text.size()));
+  if (!m || m->dynamic || m->periods.empty() || m->periods[0].sets.empty() || m->periods[0].sets[0].representations.empty())
+    return -1;
+  auto list = dash::list_segments(m->periods[0].sets[0].representations[0], m->duration);
+  return list ? int(list->size()) : -1;
+}
+
+// C1.23b: abort_clip() — Matter's Inactive: no last segment, the one being made is cancelled, the
+// closing manifest names what arrived; armed afterwards, the next clip records. Generic, and Matter
+// (whose next clip takes the next session number).
+TEST(recorder_abort_stops_now_and_the_next_clip_records) {
+  for (bool matter : {false, true}) {
+    std::vector<uint64_t> next;
+    ClipRig r([&](RecorderConfig& c) {
+      c.ingest.interface = ingest::Interface::dash;
+      if (!matter) return;
+      matter_push_av::TransportConfig m;
+      m.options.interface = matter_push_av::CmafInterface::interface2_dash;
+      m.options.segment_duration_ms = 1000;
+      c.producer = matter_push_av::producer_factory(m, [&](uint64_t n) { next.push_back(n); });
+    });
+    r.camera.gop = 30;
+    r.rec->begin_clip(Recorder::kNoEnd);
+    r.run();
+    r.camera.push(75);  // 2.5 s: segments 1 and 2 complete, the third being made
+    r.run(100);
+    r.rec->abort_clip();
+    r.run(100);
+    const std::string why = r.ended();
+    CHECK(why.rfind("aborted: 2 segments kept, ", 0) == 0);
+    CHECK_EQ(r.camera.push(10), 0);  // nothing is taken after it
+    const std::string mpd = matter ? "session_1/index.mpd" : "clip_1/manifest.mpd";
+    CHECK_EQ(static_mpd_segments(r.server.server.store[mpd]), 2);
+    const std::string third = matter ? "session_1/video/segment_1003.m4s" : "clip_1/video/segment-3.cmfv";
+    CHECK(r.server.server.store.count(third) == 0);  // cancelled, never stored
+    // Armed: a new clip records.
+    CHECK(r.rec->begin_clip(500));
+    r.run();
+    r.camera.push(30);
+    r.run(100);
+    r.rec->stop(3000);
+    run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
+    CHECK(!r.log.has(EventType::failed));
+    CHECK_EQ(r.rec->stats().clips, uint64_t(2));
+    CHECK(r.server.server.store.count(matter ? "session_2/video/segment_1001.m4s" : "clip_2/video/segment-1.cmfv") == 1);
+    if (matter) CHECK(next == std::vector<uint64_t>({2, 3}));  // the aborted session's number stays used
   }
 }
 

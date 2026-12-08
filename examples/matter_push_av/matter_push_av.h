@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -121,6 +122,13 @@ class Transport {
 
   // The transport stops: the session's last segments and closing manifests.
   bool finish(uint64_t end_time, int64_t utc_ms, std::string* error = nullptr);
+
+  // C1.23b: SetTransportStatus Inactive (S:1356-1361) — after the uploader removed what was queued
+  // and cancelled what was in progress (RST_STREAM CANCEL): "any Container specific session closing
+  // uploads", naming only the current session's segments that `arrived` (IngestSession::abort).
+  // PushTransportEnd is the app's (on the recorder's clip_ended).
+  bool abort(const std::function<bool(const std::string& path)>& arrived, int64_t utc_ms, size_t* kept = nullptr,
+             std::string* error = nullptr);
 
   uint64_t session_number() const { return session_number_; }       // of the current session: persist it
   int64_t session_started_ms() const { return session_started_ms_; } // SessionStartedTimestamp

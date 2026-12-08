@@ -28,6 +28,13 @@ class TransportProducer : public wr::ingest::Producer {
     if (numbers_->on_next) numbers_->on_next(numbers_->next);
     return ok;
   }
+  bool abort(const std::function<bool(const std::string&)>& arrived, int64_t utc, size_t* kept,
+             std::string* error) override {
+    const bool ok = transport_.abort(arrived, utc, kept, error);
+    numbers_->next = transport_.session_number() + 1;  // the aborted session's number is used
+    if (numbers_->on_next) numbers_->on_next(numbers_->next);
+    return ok;
+  }
   const std::vector<std::string>& problems() const override { return transport_.problems(); }
   bool replace_lost(const std::string& path, std::string* error) override { return transport_.replace_lost(path, error); }
   // Matter builds on DASH-IF ingest and says nothing about retries (its upload order, S:142, is

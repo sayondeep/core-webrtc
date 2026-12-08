@@ -319,6 +319,16 @@ class IngestSession {
   // duration): the last segments, then the closing manifests.
   bool finish(uint64_t end_time, int64_t utc_ms, std::string* error = nullptr);
 
+  // C1.23b: the recording stops NOW (Matter: SetTransportStatus Inactive) — no last segment, no
+  // filler: what is being made is dropped. Call it after the sink cancelled what it held. Then the
+  // closing manifests (DASH: a static MPD; HLS: playlists with ENDLIST; Interface-1: none) name
+  // only segments `arrived` says the receiver has: per track the unbroken run from the first, if
+  // its header arrived. A segment after a missing one stays on the receiver, unnamed — after a stop
+  // nothing more is sent to fill the hole. A track with none: no closing manifest (an empty list
+  // is no recording). `kept`: how many of the first track's are named.
+  bool abort(const std::function<bool(const std::string& path)>& arrived, int64_t utc_ms, size_t* kept = nullptr,
+             std::string* error = nullptr);
+
   // A keyframe of track `track` at `decode_time` would end that track's current
   // segment (its grid point has come). For a protocol on top that may start
   // something new only between segments (Matter: a new session, C1.15e).
@@ -367,7 +377,7 @@ class IngestSession {
   UploadSink& sink_;
   std::vector<std::unique_ptr<Track>> tracks_;
   std::unique_ptr<dash::MpdWriter> mpd_;  // DASH, and Interface-1 with an MPD: the one track's segments
-  bool started_ = false, finished_ = false, failed_ = false;
+  bool started_ = false, finished_ = false, failed_ = false, aborted_ = false;
   bool multivariant_sent_ = false;
   bool nominal_mpd_out_ = false;  // a live MPD with one nominal duration is on the receiver
   bool drift_reported_ = false;   // ... and a segment off its grid was reported

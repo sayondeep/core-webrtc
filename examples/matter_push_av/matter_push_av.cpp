@@ -135,4 +135,14 @@ bool Transport::finish(uint64_t end_time, int64_t utc_ms, std::string* error) {
   return close_session(end_time, utc_ms, error);
 }
 
+bool Transport::abort(const std::function<bool(const std::string& path)>& arrived, int64_t utc_ms, size_t* kept,
+                      std::string* error) {
+  if (kept) *kept = 0;
+  if (!session_) return fail(error, sessions_ ? "abort() after finish()" : "abort() before start()");
+  const bool ok = session_->abort(arrived, utc_ms, kept, error);
+  for (const std::string& p : session_->problems()) problems_.push_back("session_" + std::to_string(session_number_) + ": " + p);
+  session_.reset();
+  return ok;
+}
+
 }  // namespace matter_push_av

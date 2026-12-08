@@ -47,6 +47,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "core/bytes.h"
 #include "http2/client.h"
@@ -78,6 +79,11 @@ struct UploaderConfig {
   size_t high_water = 64 * 1024;
   // What may be sent again (ingest::UploadRules): the profile decides (Producer::upload_rules()).
   ingest::UploadRules rules;
+  // C1.23b: a silent connection. With requests open and nothing received for this long, a PING;
+  // no answer within as long again after it LEFT (it may wait behind a rate limit) — the
+  // connection is dead: closed, reconnected, resent from the copies. TCP alone takes minutes to
+  // give up on a peer that vanished. 0: off.
+  int64_t stall_ms = 5000;
 };
 
 enum class State { idle, connecting, connected, waiting, failed };
@@ -112,6 +118,12 @@ class Uploader : public ingest::StreamingUploadSink {
   bool wants_close() const { return close_; }  // the driver closes TCP, then calls tcp_failed
   int64_t next_deadline() const;               // -1: none
   void tick(int64_t now_ms);
+
+  // C1.23b: stop now (Matter: Inactive) — every queued upload goes, and those on the wire are
+  // cancelled (RST_STREAM CANCEL: the receiver drops them). Not losses: nothing is replaced, no
+  // on_lost. The connection stays, for what comes next (closing manifests). Returns the paths
+  // that were dropped or cancelled (they did not arrive).
+  std::vector<std::string> cancel_all();
 
   State state() const { return state_; }
   void set_rules(const ingest::UploadRules& rules) { config_.rules = rules; }
@@ -160,6 +172,9 @@ class Uploader : public ingest::StreamingUploadSink {
   // Lets copies go until `incoming` more bytes of `owner` fit. False: `owner` itself was let go.
   bool trim(size_t incoming, uint64_t owner);
   void place(Item&& item);  // at the end — a substitute where its lost segment was
+  void pull();              // HTTP/2 (and TLS) output into held_
+  bool any_open() const;    // a request on the wire, not answered yet
+  void check_stall();
   Item* find(uint64_t id);
   Item* by_stream(uint32_t stream);
   static std::string folder_of(const std::string& path);
@@ -187,6 +202,14 @@ class Uploader : public ingest::StreamingUploadSink {
   std::deque<std::pair<std::string, uint64_t>> lost_next_;
   Bytes held_;         // output past the rate limit, sent next (C1.23a)
   size_t held_at_ = 0;  // ... from here on
+  // C1.23b: stall detection.
+  enum class Ping { none, queued, out };  // queued: made, still behind other output; out: it left
+  Ping ping_ = Ping::none;
+  int64_t last_rx_ms_ = 0;    // bytes came in (or the waiting began)
+  int64_t ping_out_ms_ = 0;   // when the PING left
+  uint64_t taken_ = 0;        // bytes the driver has taken, ever
+  uint64_t ping_mark_ = 0;    // ... once this many, the PING is out
+  uint64_t pings_ = 0;
 };
 
 }  // namespace wr::upload

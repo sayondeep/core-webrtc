@@ -272,6 +272,7 @@ void Uploader::tcp_connected() {
 void Uploader::start_connection_layers() {
   Bytes().swap(held_);  // the old connection's bytes: never onto the new one
   held_at_ = 0;
+  ping_ = Ping::none;
   http2::Client::Events he;
   auto status = std::make_shared<std::map<uint32_t, int>>();
   auto text = std::make_shared<std::map<uint32_t, std::string>>();
@@ -295,6 +296,7 @@ void Uploader::start_connection_layers() {
   he.on_writable = [this](uint32_t s) {  // below half the high water again: the next part of the copy
     if (Item* item = by_stream(s)) feed(*item);
   };
+  he.on_ping_ack = [this](const std::array<uint8_t, 8>&) { ping_ = Ping::none; };
   he.on_closed = [this](http2::Error, const std::string& why) {
     connection_lost("the HTTP/2 connection closed" + (why.empty() ? std::string() : ": " + why));
   };
@@ -321,6 +323,7 @@ void Uploader::start_connection_layers() {
 
 void Uploader::on_secure() {
   secure_ = true;
+  last_rx_ms_ = now_ms_;
   deadline_ = -1;
   backoff_ms_ = 0;
   set_state(State::connected);
@@ -337,6 +340,7 @@ void Uploader::tcp_failed(const std::string& why) {
 void Uploader::connection_lost(const std::string& why) {
   if (state_ != State::connecting && state_ != State::connected) return;
   secure_ = false;
+  ping_ = Ping::none;
   close_ = tcp_open_;  // the driver closes the socket
   // Whatever was on the wire is cut short: from its copy, or lost.
   std::vector<std::string> folders;
@@ -372,6 +376,7 @@ void Uploader::connection_lost(const std::string& why) {
 void Uploader::tick(int64_t now_ms) {
   bury();
   now_ms_ = now_ms;
+  check_stall();
   if (deadline_ < 0 || now_ms < deadline_) return;
   deadline_ = -1;
   if (state_ == State::connecting) return connection_lost("no connection within " + std::to_string(config_.connect_timeout_ms) + " ms");
@@ -381,10 +386,50 @@ void Uploader::tick(int64_t now_ms) {
   }
 }
 
-int64_t Uploader::next_deadline() const { return deadline_; }
+int64_t Uploader::next_deadline() const {
+  int64_t d = deadline_;
+  if (config_.stall_ms > 0 && state_ == State::connected && secure_ && any_open()) {
+    const int64_t s = ping_ == Ping::none ? last_rx_ms_ + config_.stall_ms
+                      : ping_ == Ping::out ? ping_out_ms_ + config_.stall_ms
+                                           : -1;  // queued: the driver's next take_output() moves it on
+    if (s >= 0 && (d < 0 || s < d)) d = s;
+  }
+  return d;
+}
+
+bool Uploader::any_open() const {
+  for (const Item& i : items_)
+    if (i.stream) return true;
+  return false;
+}
+
+// C1.23b: requests are open and nothing came back for stall_ms — a PING, which any live HTTP/2
+// peer answers at once, however busy its application. Its clock starts when it LEFT: under a rate
+// limit it may wait behind held output. No answer within stall_ms of that: the peer or the path is
+// gone (Wi-Fi dropped, the server froze) — a new connection, and what the copies hold goes again.
+void Uploader::check_stall() {
+  if (config_.stall_ms <= 0 || state_ != State::connected || !secure_ || !h2_) return;
+  if (!any_open()) {
+    ping_ = Ping::none;
+    return;
+  }
+  if (ping_ == Ping::none && now_ms_ - last_rx_ms_ >= config_.stall_ms) {
+    std::array<uint8_t, 8> data{};
+    const uint64_t n = ++pings_;
+    for (int i = 0; i < 8; i++) data[size_t(i)] = uint8_t(n >> (8 * i));
+    h2_->ping(data);
+    pull();  // everything before it, and it, into held_: it is out once the driver took that much
+    ping_mark_ = taken_ + (held_.size() - held_at_);
+    ping_ = Ping::queued;
+  } else if (ping_ == Ping::out && now_ms_ - ping_out_ms_ >= config_.stall_ms) {
+    connection_lost("nothing from the server for " + std::to_string((now_ms_ - last_rx_ms_) / 1000) +
+                    " s, and no answer to a PING: the connection is dead");
+  }
+}
 
 void Uploader::receive(const uint8_t* data, size_t size) {
   bury();
+  last_rx_ms_ = now_ms_;
   if (tls_) tls_->receive(data, size);
   else if (h2_) h2_->receive(data, size);
   pump();
@@ -397,15 +442,7 @@ Bytes Uploader::take_output(size_t max) {
   // bytes: copying the whole remainder (up to the 64 KB window) every 10 ms to keep it cost more
   // CPU than the upload itself (P4, 800 kbit/s: the recorder thread at 50%). held_ is read from
   // held_at_ on, and compacted once half of it is read.
-  if (held_.size() - held_at_ < max) {
-    Bytes more = h2_ ? h2_->take_output() : Bytes();
-    if (tls_) {
-      if (!more.empty()) tls_->write(more.data(), more.size());
-      more = tls_->take_output();
-    }
-    if (held_.empty()) held_.swap(more);
-    else held_.insert(held_.end(), more.begin(), more.end());
-  }
+  if (held_.size() - held_at_ < max) pull();
   const size_t n = std::min(max, held_.size() - held_at_);
   Bytes out;
   if (held_at_ == 0 && n == held_.size()) {
@@ -421,7 +458,39 @@ Bytes Uploader::take_output(size_t max) {
       held_at_ = 0;
     }
   }
+  taken_ += out.size();
+  if (ping_ == Ping::queued && taken_ >= ping_mark_) {
+    ping_ = Ping::out;
+    ping_out_ms_ = now_ms_;
+  }
   return out;
+}
+
+void Uploader::pull() {
+  Bytes more = h2_ ? h2_->take_output() : Bytes();
+  if (tls_) {
+    if (!more.empty()) tls_->write(more.data(), more.size());
+    more = tls_->take_output();
+  }
+  if (held_.empty()) held_.swap(more), held_at_ = 0;
+  else held_.insert(held_.end(), more.begin(), more.end());
+}
+
+std::vector<std::string> Uploader::cancel_all() {
+  std::vector<std::string> gone;
+  for (const Item& i : items_) {
+    if (i.stream && h2_) h2_->cancel(i.stream);
+    gone.push_back(i.head.path);
+  }
+  items_.clear();
+  kept_bytes_ = 0;
+  lost_next_.clear();
+  ping_ = Ping::none;
+  if (state_ == State::waiting) {  // nothing left to reconnect for
+    deadline_ = -1;
+    set_state(State::idle);
+  }
+  return gone;
 }
 
 bool Uploader::has_output() const { return held_at_ < held_.size() || (h2_ && h2_->has_output()) || (tls_ && tls_->has_output()); }
@@ -469,6 +538,7 @@ void Uploader::send(Item& item) {
   if (!item.head.content_type.empty()) h.push_back({"content-type", item.head.content_type});
   for (const auto& x : item.head.headers) h.push_back({x.first, x.second});
   const bool no_body = item.ended && item.copy.empty();
+  if (!any_open()) last_rx_ms_ = now_ms_;  // C1.23b: waiting for an answer begins now
   const uint32_t stream = h2_->request(h, no_body);
   if (!stream) return connection_lost("the server is going away (GOAWAY): a new connection");
   item.stream = stream;

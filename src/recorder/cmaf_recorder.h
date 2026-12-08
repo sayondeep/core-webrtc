@@ -104,6 +104,11 @@ int cmr_begin_clip(cmr_recorder* r, int64_t length_ms);
 void cmr_extend_clip(cmr_recorder* r, int64_t length_ms);
 /* Any thread. The clip ends now. */
 void cmr_end_clip(cmr_recorder* r);
+/* Any thread (C1.23b). Stop NOW (Matter: SetTransportStatus Inactive): no last segment; queued
+ * uploads dropped, those in progress cancelled (RST_STREAM); the closing manifests name only the
+ * segments the receiver accepted. CMR_EVENT_CLIP_ENDED: "aborted: N segments kept, M uploads
+ * cancelled". cmr_begin_clip() starts again afterwards. */
+void cmr_abort_clip(cmr_recorder* r);
 /* Any thread. At most this many bits per second upload (0: no limit) — e.g. while live view needs
  * the link. Below the video bitrate the oldest segments go and are replaced by filler. */
 void cmr_set_upload_rate(cmr_recorder* r, uint64_t bits_per_second);

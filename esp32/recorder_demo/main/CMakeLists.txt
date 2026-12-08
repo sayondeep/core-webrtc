@@ -26,7 +26,12 @@ endif()
 if(NOT DEFINED WR_RECORDER_RATE)
   set(WR_RECORDER_RATE 0)
 endif()
+# -DWR_RECORDER_ABORT_MS=5000: clips mode, each clip stopped after 5 s as Matter's Inactive does
+# (C1.23b: cancelled uploads, a closing manifest naming what arrived).
+if(NOT DEFINED WR_RECORDER_ABORT_MS)
+  set(WR_RECORDER_ABORT_MS 0)
+endif()
 string(TIMESTAMP WR_BUILD_UTC "%s" UTC)  # the clock's last resort when SNTP does not answer: UTC, not local
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
   WR_RECORDER_URL="${WR_RECORDER_URL}" WR_RECORDER_MODE="${WR_RECORDER_MODE}" WR_BUILD_UTC=${WR_BUILD_UTC}
-  WR_RECORDER_RATE=${WR_RECORDER_RATE})
+  WR_RECORDER_RATE=${WR_RECORDER_RATE} WR_RECORDER_ABORT_MS=${WR_RECORDER_ABORT_MS})

@@ -26,6 +26,11 @@ class Producer {
                     std::string* error, bool contiguous) = 0;
   // The end: the last segment (lmsg) and the closing manifests.
   virtual bool finish(uint64_t end_time, int64_t utc_ms, std::string* error) = 0;
+  // C1.23b: stop NOW (Matter: Inactive) — after the uploader cancelled what it held. No last
+  // segment; the closing manifests name only what `arrived` says the receiver has (IngestSession::
+  // abort). `kept`: segments named (first track).
+  virtual bool abort(const std::function<bool(const std::string& path)>& arrived, int64_t utc_ms, size_t* kept,
+                     std::string* error) = 0;
   // What went wrong without stopping (gaps, drift), oldest first.
   virtual const std::vector<std::string>& problems() const = 0;
   // C1.23a: replace a segment the uploader gave up with filler of the same number and span

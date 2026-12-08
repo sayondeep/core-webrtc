@@ -16,6 +16,10 @@ class SessionProducer : public Producer {
     return session_.push(track, s, n, t, key, utc, error, contiguous);
   }
   bool finish(uint64_t t, int64_t utc, std::string* error) override { return session_.finish(t, utc, error); }
+  bool abort(const std::function<bool(const std::string&)>& arrived, int64_t utc, size_t* kept,
+             std::string* error) override {
+    return session_.abort(arrived, utc, kept, error);
+  }
   const std::vector<std::string>& problems() const override { return session_.problems(); }
   bool replace_lost(const std::string& path, std::string* error) override { return session_.replace_lost(path, error); }
 

@@ -64,6 +64,9 @@ Client::Client(Events events, size_t high_water)
               fail_request(kv.first, Error::refused_stream, true, "not processed (GOAWAY)");
         };
         e.on_settings = [this](const Settings&) { start_waiting(); };
+        e.on_ping_ack = [this](const std::array<uint8_t, 8>& d) {
+          if (ev_.on_ping_ack) ev_.on_ping_ack(d);
+        };
         return e;
       }()) {}
 

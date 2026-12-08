@@ -114,6 +114,10 @@ void cmr_end_clip(cmr_recorder* r) {
   if (r) r->rec.end_clip();
 }
 
+void cmr_abort_clip(cmr_recorder* r) {
+  if (r) r->rec.abort_clip();
+}
+
 void cmr_set_upload_rate(cmr_recorder* r, uint64_t bps) {
   if (r) r->rec.set_upload_rate(bps);
 }
