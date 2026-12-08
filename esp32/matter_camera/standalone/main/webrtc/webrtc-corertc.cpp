@@ -14,6 +14,7 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -159,6 +160,33 @@ void device_task(void *)
     for (sdp::Codec &c : config.media[0].codecs) {
         size_t at = c.fmtp.find("profile-level-id=");
         if (c.is("H264") && at != std::string::npos) c.fmtp.replace(at + 17, 6, d.camera->profile_level_id());
+    }
+    // ACCEPT the viewer's audio section, send nothing on it (until Step 42).
+    // SmartThings' player (C2C, "order: audio/video") shows the first 3 frames
+    // and then none when the audio section is rejected, although its WebRTC
+    // decodes and renders 30 fps (phone log, 2026-12-09). KVS on this board has
+    // no microphone either, but always answers audio (Opus, sendonly, in the
+    // video's stream "myKvsVideoStream"), and SmartThings plays it. So: Opus,
+    // send only, the same stream id and CNAME as the video. (Not the H.264
+    // level: SmartThings offers only 3.1 and plays our 1080p at 4.1.)
+    {
+        sdp::MediaCapability audio;
+        audio.kind = "audio";
+        audio.can_send = true;
+        audio.can_recv = false;
+        sdp::Codec opus;
+        opus.payload_type = 111;
+        opus.name = "opus";
+        opus.clock_rate = 48000;
+        opus.channels = 2;
+        opus.fmtp = "minptime=10;useinbandfec=1";
+        audio.codecs.push_back(opus);
+        uint8_t r[4];
+        esp_fill_random(r, sizeof r);
+        audio.ssrc = uint32_t(r[0]) << 24 | uint32_t(r[1]) << 16 | uint32_t(r[2]) << 8 | r[3];
+        audio.cname = config.media[0].cname;  // one participant: the same CNAME as the video
+        audio.msid = "wr-stream wr-audio";    // the video's stream: "wr-stream wr-video"
+        config.media.push_back(audio);
     }
     // In the home (Step 40's scope): host candidates only, no STUN or TURN.
     d.streamer = std::make_unique<pc::LocalStreamer>(d.loop, config);

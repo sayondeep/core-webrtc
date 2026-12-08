@@ -187,6 +187,34 @@ CHIP_ERROR
 WebRTCProviderManager::HandleProvideOffer(const ProvideOfferRequestArgs  &args, WebRTCSessionStruct  &outSession)
 {
     ChipLogProgress(Camera, "Handle Provide Offer Delegate called");
+
+    // What the controller offers (to see how each ecosystem sets up live view):
+    // its SDP line by line (a log line is limited), its ICE servers' URLs and the
+    // transport policy. A TURN server's username and credential are never printed.
+    ChipLogProgress(Camera, "Remote Description (offer), %u bytes:", static_cast<unsigned>(args.sdp.size()));
+    for (size_t start = 0; start < args.sdp.size();) {
+        size_t end = args.sdp.find('\n', start);
+        if (end == std::string::npos) end = args.sdp.size();
+        std::string line = args.sdp.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        ChipLogProgress(Camera, "  %s", line.c_str());
+        start = end + 1;
+    }
+    if (args.iceServers.HasValue()) {
+        for (const auto &server : args.iceServers.Value()) {
+            auto it = server.URLs.begin();
+            while (it.Next()) {
+                const CharSpan url = it.GetValue();
+                ChipLogProgress(Camera, "ICE server: %.*s%s", static_cast<int>(url.size()), url.data(),
+                                server.username.HasValue() ? " (with a username and credential)" : "");
+            }
+        }
+    } else {
+        ChipLogProgress(Camera, "ICE servers: none given");
+    }
+    if (args.iceTransportPolicy.HasValue()) {
+        ChipLogProgress(Camera, "ICE transport policy: %s", args.iceTransportPolicy.Value().c_str());
+    }
     // Initialize a new WebRTC session from the SolicitOfferRequestArgs
     outSession.id             = args.sessionId;
     outSession.peerNodeID     = args.peerNodeId;
@@ -316,6 +344,7 @@ WebRTCProviderManager::HandleProvideAnswer(uint16_t sessionId, const std::string
     transport->GetPeerConnection()->SetRemoteDescription(sdpAnswer, SDPType::Answer);
 
     transport->MoveToState(WebrtcTransport::State::SendingICECandidates);
+    mICECandidatesSent.insert(sessionId);
     ScheduleICECandidatesSend(sessionId);
 
     return CHIP_NO_ERROR;
@@ -362,6 +391,11 @@ CHIP_ERROR WebRTCProviderManager::HandleProvideICECandidates(uint16_t sessionId,
         return CHIP_NO_ERROR;
     }
 
+    // Ours went out already, right after the answer: nothing more to send.
+    if (mICECandidatesSent.count(sessionId) != 0) {
+        return CHIP_NO_ERROR;
+    }
+
     // Schedule sending Ice Candidates when remote candidates are received. This
     // keeps the exchange simple
     transport->MoveToState(WebrtcTransport::State::SendingICECandidates);
@@ -397,6 +431,7 @@ CHIP_ERROR WebRTCProviderManager::HandleEndSession(uint16_t sessionId, WebRTCEnd
 
     // Finally, remove and destroy the transport
     mPendingICECandidatesSend.erase(sessionId);
+    mICECandidatesSent.erase(sessionId);
     mWebrtcTransportMap.erase(sessionId);
 
     ChipLogProgress(Camera, "Session %u cleanup completed", sessionId);
@@ -745,9 +780,13 @@ void WebRTCProviderManager::OnDeviceConnected(void * context, Messaging::Exchang
     case WebrtcTransport::CommandType::kAnswer:
         err = self->SendAnswerCommand(exchangeMgr, sessionHandle, sessionId);
         transport->MoveToState(WebrtcTransport::State::Idle);
-        // Remote candidates arrived before the answer: send ours now that the
-        // answer is on its way.
-        if (self->mPendingICECandidatesSend.erase(sessionId) != 0 && err == CHIP_NO_ERROR) {
+        // The answer is on its way: send our candidates now, whether or not the
+        // controller's candidates came first. A controller that puts none in its
+        // offer and waits for ours before trickling its own (SmartThings) would
+        // otherwise wait for us while we wait for it, and hang up after ~13 s.
+        self->mPendingICECandidatesSend.erase(sessionId);
+        if (err == CHIP_NO_ERROR) {
+            self->mICECandidatesSent.insert(sessionId);
             transport->MoveToState(WebrtcTransport::State::SendingICECandidates);
             self->ScheduleICECandidatesSend(sessionId);
         }
@@ -780,6 +819,7 @@ void WebRTCProviderManager::OnDeviceConnected(void * context, Messaging::Exchang
             self->mWebRTCTransportProvider->RemoveSession(sessionId);
         }
         self->mPendingICECandidatesSend.erase(sessionId);
+        self->mICECandidatesSent.erase(sessionId);
         self->mWebrtcTransportMap.erase(sessionId);
         break;
     }
@@ -942,6 +982,7 @@ void WebRTCProviderManager::OnConnectionStateChanged(bool connected, const uint1
 
             // Finally, remove and destroy the transport
             mPendingICECandidatesSend.erase(sessionId);
+            mICECandidatesSent.erase(sessionId);
             mWebrtcTransportMap.erase(sessionId);
 
             ChipLogProgress(Camera, "Session %u cleanup completed", sessionId);

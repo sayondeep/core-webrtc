@@ -136,6 +136,10 @@ private:
     // Sessions whose remote ICE candidates arrived while our answer was still being
     // generated. Their local candidates are sent right after the answer goes out.
     std::set<uint16_t> mPendingICECandidatesSend;
+    // Sessions whose local candidates went out already (after our answer, or
+    // after the controller's answer). Trickled remote candidates arriving later
+    // do not make us send them again.
+    std::set<uint16_t> mICECandidatesSent;
 
     WebRTCTransportProviderCluster * mWebRTCTransportProvider = nullptr;
 
