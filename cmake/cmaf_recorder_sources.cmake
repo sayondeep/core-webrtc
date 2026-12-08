@@ -53,6 +53,9 @@ set(CMAF_RECORDER_SOURCES
   src/tls/session.cpp
   # C1.19b — a device's own key (PSA), signing request, nonce signature
   src/tls/keys.cpp
+  # C1.20a — the uploader: ordered, resending uploads over one TLS + HTTP/2 connection
+  src/upload/uploader.cpp
+  src/upload/socket_driver.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -86,6 +89,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_tls.cpp
   tests/test_tls_keys.cpp
   tests/test_matter_client_certificates.cpp
+  tests/test_uploader.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
   examples/matter_push_av/client_certificates.cpp

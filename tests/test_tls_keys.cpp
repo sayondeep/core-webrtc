@@ -124,6 +124,8 @@ Handshake handshake(const Identity& identity) {
 namespace wr::test_ca {
 Bytes issue(const Bytes& csr_der, const char* subject) { return ::issue(csr_der, subject); }
 Bytes intermediate() { return DER(kEcIntermediateCert); }
+Bytes root() { return DER(kEcRootCert); }
+tls::Identity server_identity() { return tls::Identity{DER(kEcServerCert), {}, {DER(kEcServerKey), 0}}; }
 bool handshake(const tls::Identity& identity, std::string* why) {
   const Handshake h = ::handshake(identity);
   if (why) *why = h.client_why;

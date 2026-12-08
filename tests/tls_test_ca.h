@@ -18,5 +18,8 @@ Bytes intermediate();
 // A TLS handshake in memory with `identity` against a server requiring client certificates;
 // true if both sides connected. `why`: the client's failure, if any.
 bool handshake(const tls::Identity& identity, std::string* why = nullptr);
+// The test root, and the test server's certificate and key ("ingest.test", "localhost", 127.0.0.1).
+Bytes root();
+tls::Identity server_identity();
 
 }  // namespace wr::test_ca

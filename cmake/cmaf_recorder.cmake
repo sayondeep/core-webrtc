@@ -57,6 +57,8 @@ add_executable(h2_receiver apps/h2_receiver.cpp)  # C1.18c
 target_link_libraries(h2_receiver cmaf_recorder)
 add_executable(tls_device apps/tls_device.cpp)    # C1.19b
 target_link_libraries(tls_device cmaf_recorder)
+add_executable(upload_check apps/upload_check.cpp)  # C1.20a
+target_link_libraries(upload_check cmaf_recorder)
 
 # Matter's Push AV as an example ON TOP of the library (C1.15e): Matter's names,
 # manifest rules and sessions as settings — nothing Matter is in cmaf_recorder.
