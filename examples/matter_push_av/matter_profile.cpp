@@ -54,13 +54,15 @@ class TransportProducer : public wr::ingest::Producer {
 
 }  // namespace
 
-wr::ingest::ProducerFactory producer_factory(const TransportConfig& base, std::function<void(uint64_t)> on_next_session) {
+wr::ingest::ProducerFactory producer_factory(const TransportConfig& base, std::function<void(uint64_t)> on_next_session,
+                                             std::function<uint64_t()> session_for_clip) {
   auto numbers = std::make_shared<TransportProducer::Numbers>();
   numbers->next = base.session_number;
   numbers->on_next = std::move(on_next_session);
-  return [base, numbers](const std::vector<wr::ingest::TrackConfig>& tracks, wr::ingest::UploadSink& sink, uint64_t,
-                         std::string* error) -> std::unique_ptr<wr::ingest::Producer> {
+  return [base, numbers, session_for_clip](const std::vector<wr::ingest::TrackConfig>& tracks, wr::ingest::UploadSink& sink,
+                                           uint64_t, std::string* error) -> std::unique_ptr<wr::ingest::Producer> {
     TransportConfig c = base;
+    if (session_for_clip) numbers->next = session_for_clip();
     c.session_number = numbers->next;
     c.video.clear();
     for (const auto& t : tracks) c.video.push_back(VideoStream{t.id, t});

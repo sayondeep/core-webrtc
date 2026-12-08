@@ -12,6 +12,10 @@
 #include "crypto/sha256.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/ssl.h"
+#if defined(MBEDTLS_SSL_TICKET_C) && defined(MBEDTLS_SSL_SRV_C)
+#include "mbedtls/ssl_ticket.h"
+#define WR_TLS_CAN_ISSUE_TICKETS 1
+#endif
 #include "mbedtls/x509_crt.h"
 
 namespace wr::tls {
@@ -151,16 +155,25 @@ struct Session::Impl {
   mbedtls_x509_crt own;      // our certificate, then its intermediates
   mbedtls_pk_context key;
   std::vector<const char*> alpn;  // the library keeps pointers into config_.alpn
+#ifdef WR_TLS_CAN_ISSUE_TICKETS
+  mbedtls_ssl_ticket_context tickets;  // Config::issue_tickets (a server, for tests)
+#endif
   Impl() {
     mbedtls_ssl_config_init(&conf);
     mbedtls_ssl_init(&ssl);
     mbedtls_x509_crt_init(&roots);
     mbedtls_x509_crt_init(&own);
     mbedtls_pk_init(&key);
+#ifdef WR_TLS_CAN_ISSUE_TICKETS
+    mbedtls_ssl_ticket_init(&tickets);
+#endif
   }
   ~Impl() {
     mbedtls_ssl_free(&ssl);  // before the config it points to
     mbedtls_ssl_config_free(&conf);
+#ifdef WR_TLS_CAN_ISSUE_TICKETS
+    mbedtls_ssl_ticket_free(&tickets);
+#endif
     mbedtls_pk_free(&key);
     mbedtls_x509_crt_free(&own);
     mbedtls_x509_crt_free(&roots);
@@ -195,8 +208,11 @@ bool Session::start(std::string* error) {
   mbedtls_ssl_conf_max_tls_version(&m.conf, to_mbedtls(config_.max_version));
   mbedtls_ssl_conf_ciphersuites(&m.conf, kSuites);
   mbedtls_ssl_conf_groups(&m.conf, kGroups);
-  // TLS 1.3: a fresh (EC)DHE share every time; no resumption that skips it.
-  mbedtls_ssl_conf_tls13_key_exchange_modes(&m.conf, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
+  // TLS 1.3: a fresh (EC)DHE share every time; no resumption that skips it. (offer_psk_modes: tests,
+  // so that an mbedTLS server sends tickets; a server sending them is what the client must survive.)
+  mbedtls_ssl_conf_tls13_key_exchange_modes(
+      &m.conf, client && config_.offer_psk_modes ? MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_ALL
+                                                 : MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL);
 
   // Whom we trust.
   for (const Bytes& der : config_.trust_roots)
@@ -240,6 +256,17 @@ bool Session::start(std::string* error) {
     for (const std::string& p : config_.alpn) m.alpn.push_back(p.c_str());
     m.alpn.push_back(nullptr);
     if ((rc = mbedtls_ssl_conf_alpn_protocols(&m.conf, m.alpn.data())) != 0) return bad("ALPN list not accepted");
+  }
+  if (config_.issue_tickets) {
+    if (client) return bad("only a server issues session tickets");
+#ifdef WR_TLS_CAN_ISSUE_TICKETS
+    if ((rc = mbedtls_ssl_ticket_setup(&m.tickets, PSA_ALG_GCM, PSA_KEY_TYPE_AES, 256, 3600)) != 0)
+      return bad("session tickets not available (" + hex_error(rc) + ")");
+    mbedtls_ssl_conf_session_tickets_cb(&m.conf, mbedtls_ssl_ticket_write, mbedtls_ssl_ticket_parse, &m.tickets);
+    mbedtls_ssl_conf_new_session_tickets(&m.conf, 2);  // as Python's ssl (OpenSSL) does
+#else
+    return bad("this build cannot issue session tickets (MBEDTLS_SSL_TICKET_C)");
+#endif
   }
   if ((rc = mbedtls_ssl_setup(&m.ssl, &m.conf)) != 0) return bad("mbedtls_ssl_setup failed (" + hex_error(rc) + ")");
   // SNI and the name the server's certificate must carry (a DNS name, or an IP address).
@@ -362,6 +389,7 @@ Failure Session::from_error(int rc, std::string* why) {
 
 void Session::pump() {
   mbedtls_ssl_context* ssl = &impl_->ssl;
+  int idle_reads = 0;  // reads in a row that brought nothing (see WANT_READ below)
   for (int round = 0; round < 1000; round++) {
     if (state_ == State::handshaking) {
       const int rc = mbedtls_ssl_handshake(ssl);
@@ -382,6 +410,7 @@ void Session::pump() {
     const int rc = mbedtls_ssl_read(ssl, buf, sizeof buf);
     if (rc > 0) {
       data_received_ = true;
+      idle_reads = 0;
       if (ev_.on_data) ev_.on_data(buf, size_t(rc));
       continue;
     }
@@ -390,8 +419,20 @@ void Session::pump() {
       if (ev_.on_closed) ev_.on_closed();
       return;
     }
+    // TLS 1.3 (C1.25, found on the P4 against push_av_server): when the library meets a session
+    // ticket it does NOT process it — it remembers it and answers WANT_READ, to be called again (and
+    // mbedtls_ssl_is_handshake_over() says "over" meanwhile: no way to ask). A "nothing to read" here
+    // left the ticket pending and every record that came with it unread — the server's answers; it
+    // then waits for us, and nothing new arrives to read them — and the next mbedtls_ssl_write()
+    // processed the ticket instead. So after WANT_READ, read once more: a pending ticket is processed
+    // by it (RECEIVED_NEW_SESSION_TICKET below), and the records behind it are read. Truly nothing
+    // left: the second WANT_READ ends it. (Python's ssl sends two tickets: the count starts over.)
+    if (rc == MBEDTLS_ERR_SSL_WANT_READ && ++idle_reads <= 1) continue;
     if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) return;
-    if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+    if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {  // processed (we do not resume): on
+      idle_reads = 0;
+      continue;
+    }
     std::string why;
     const Failure f = from_error(rc, &why);
     return fail(f, why);
@@ -431,7 +472,7 @@ bool Session::write(const uint8_t* data, size_t size) {
   if (state_ != State::connected) return false;
   // At most 4 KB of data per record, on every platform (the P4's out buffer is 4 KB;
   // the desktop's 16 KB): the network below gets small pieces, as the earlier port learned.
-  for (int stuck = 0; size > 0;) {
+  for (int stuck = 0, tickets = 0; size > 0;) {
     const int rc = mbedtls_ssl_write(&impl_->ssl, data, std::min(size, kMaxRecordData));
     if (rc > 0) {
       data += rc;
@@ -439,6 +480,9 @@ bool Session::write(const uint8_t* data, size_t size) {
       stuck = 0;
       continue;
     }
+    // TLS 1.3: a session ticket was still pending (see pump()); the library processed it instead of
+    // writing. Not an error: write again. (Bounded: a server sends a few tickets, not an endless row.)
+    if (rc == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET && ++tickets <= 16) continue;
     // Our send never blocks, so the library should not ask to wait; never spin on it.
     if ((rc == MBEDTLS_ERR_SSL_WANT_WRITE || rc == MBEDTLS_ERR_SSL_WANT_READ) && ++stuck < 8) continue;
     std::string why;

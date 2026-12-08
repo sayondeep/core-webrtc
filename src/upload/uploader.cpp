@@ -470,6 +470,9 @@ void Uploader::pull() {
   Bytes more = h2_ ? h2_->take_output() : Bytes();
   if (tls_) {
     if (!more.empty()) tls_->write(more.data(), more.size());
+    // The write may fail the TLS session: its callback loses the connection, which moves tls_ (and
+    // h2_) aside (connection_lost). Then nothing is left to send on it (C1.25: a crash on the P4).
+    if (!tls_) return;
     more = tls_->take_output();
   }
   if (held_.empty()) held_.swap(more), held_at_ = 0;

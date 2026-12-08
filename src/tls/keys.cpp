@@ -18,9 +18,7 @@ namespace wr::tls {
 namespace {
 
 std::string code(const char* what, int rc) {
-  char buf[64];
-  std::snprintf(buf, sizeof buf, "%s failed (%d)", what, rc);
-  return buf;
+  return std::string(what) + " failed (" + std::to_string(rc) + ")";
 }
 
 // The 65-byte point at the end of a SubjectPublicKeyInfo — for P-256:

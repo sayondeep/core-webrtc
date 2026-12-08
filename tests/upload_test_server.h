@@ -29,6 +29,7 @@ struct Server {
   bool manifest_while_open = false;  // a manifest arrived while another request was still unanswered
   bool use_tls;
   http2::Settings settings;  // C1.23a: e.g. initial_window_size 0 — a server that takes no data
+  bool issue_tickets = false;  // C1.25: a TLS 1.3 session ticket after the handshake (push_av_server's Python ssl does)
   std::unique_ptr<tls::Session> tls;
   std::unique_ptr<http2::Connection> h2;
   http2::hpack::Decoder decoder;
@@ -74,6 +75,7 @@ struct Server {
     c.role = tls::Role::server;
     c.identity = test_ca::server_identity();
     c.alpn = {"h2"};
+    c.issue_tickets = issue_tickets;
     tls::Session::Events te;
     te.on_data = [this](const uint8_t* d, size_t n) { h2->receive(d, n); };
     tls = std::make_unique<tls::Session>(c, te);

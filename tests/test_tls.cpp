@@ -468,3 +468,46 @@ TEST(tls_handshake_cost_on_each_side) {
     }
   }
 }
+
+TEST(tls13_a_session_ticket_arriving_with_data_neither_hides_the_data_nor_fails_a_write) {
+  // C1.25, found on the P4 against connectedhomeip's push_av_server (Python ssl sends a ticket after
+  // the handshake). The ticket came in ONE piece with the server's answer, and then nothing more:
+  // mbedTLS answers the first read with WANT_READ (it keeps the ticket for the next call) — taken for
+  // "nothing to read", the answer stayed unread — and the next write processed the ticket instead
+  // and answered RECEIVED_NEW_SESSION_TICKET, which failed the connection.
+  clock_for_tests();
+  Config s = server_config();
+  s.issue_tickets = true;
+  Config c = client_config();
+  c.offer_psk_modes = true;  // else an mbedTLS server sends none (OpenSSL / Python send them anyway)
+  End client(c), server(s);
+  std::string error;
+  CHECK(server.s.start(&error));
+  CHECK(client.s.start(&error));
+  CHECK_EQ(error, "");
+  // The handshake. An mbedTLS server writes its tickets with its NEXT read or write: whatever it sends
+  // once the client is connected is held back, to arrive together with its answer.
+  Bytes held;
+  for (int i = 0; i < 100 && (client.s.has_output() || server.s.has_output()); i++) {
+    Bytes a = client.s.take_output(), z = server.s.take_output();
+    Pair::deliver(server.s, a, 0);
+    if (client.connected) held.insert(held.end(), z.begin(), z.end());
+    else Pair::deliver(client.s, z, 0);
+  }
+  CHECK(client.connected && server.connected);
+  // The server answers (its two tickets go first); tickets and answer reach the client together.
+  const std::string answer = "HTTP/2 answer";
+  CHECK(server.s.write(reinterpret_cast<const uint8_t*>(answer.data()), answer.size()));
+  Bytes z = server.s.take_output();
+  held.insert(held.end(), z.begin(), z.end());
+  CHECK(held.size() > answer.size() + 2 * 100);  // the tickets are in it (each well over 100 bytes)
+  client.s.receive(held.data(), held.size());
+  CHECK_EQ(std::string(client.data.begin(), client.data.end()), answer);  // not left behind the ticket
+  // And the client's next write goes out.
+  const std::string request = "next request";
+  CHECK(client.s.write(reinterpret_cast<const uint8_t*>(request.data()), request.size()));
+  CHECK(!client.failed);
+  Bytes a = client.s.take_output();
+  server.s.receive(a.data(), a.size());
+  CHECK_EQ(std::string(server.data.begin(), server.data.end()), request);
+}

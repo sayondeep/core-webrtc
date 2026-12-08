@@ -641,3 +641,33 @@ TEST(upload_lost_segments_are_replaced_by_filler) {
   }
   CHECK(!session.replace_lost("video/segment-99.cmfv", &error));  // not one of its segments
 }
+
+TEST(upload_a_tls13_session_ticket_does_not_stop_the_uploads) {
+  // Found on the P4 against connectedhomeip's push_av_server (Python ssl sends a session ticket
+  // after the handshake): mbedTLS answers WANT_READ when it meets the ticket and expects another
+  // read; taking that for "nothing to read" left the server's answers unread — the segments waited
+  // for their header's answer and nothing was uploaded — and the next write then failed the
+  // connection, and pull() used the TLS session that failure had just put away (a crash).
+  clock_for_tests();
+  for (auto i : {ingest::Interface::cmaf, ingest::Interface::dash}) {
+    Server server;
+    server.issue_tickets = true;
+    std::vector<std::string> states;
+    UploaderEvents ev;
+    ev.on_state = [&](State s, const std::string& why) { states.push_back(std::string(state_name(s)) + " " + why); };
+    UploaderConfig uc = config();
+    uc.tls.offer_psk_modes = true;  // so that the mbedTLS test server sends its tickets
+    Uploader up(uc, ev);
+    Net net(up, server);
+    Collect expected;
+    std::string error;
+    CHECK(record(i, expected, 4, [](int) {}, &error));
+    CHECK(record(i, up, 4, [&](int) { net.advance(33); }, &error));
+    CHECK_EQ(error, "");
+    net.pump();
+    CHECK(up.idle());
+    CHECK(server.store == expected.tree);
+    CHECK_EQ(up.connections(), uint64_t(1));  // never lost
+    for (const std::string& s : states) CHECK(s.rfind("waiting", 0) != 0 && s.rfind("failed", 0) != 0);
+  }
+}

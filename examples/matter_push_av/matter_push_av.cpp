@@ -116,7 +116,8 @@ bool Transport::push(size_t stream, const uint8_t* sample, size_t size, uint64_t
   // A new session (S:127): five minutes are over, or a trigger came — at a keyframe of the first
   // stream that starts a segment anyway, so every session is whole segments. (The other streams'
   // keyframes come at the same times; they go into the new session.)
-  const bool due = new_session_ || utc_ms - session_started_ms_ >= int64_t(config_.max_session_ms);
+  const bool due =
+      new_session_ || (config_.split_by_time && utc_ms - session_started_ms_ >= int64_t(config_.max_session_ms));
   if (stream == 0 && keyframe && due && session_->segment_due(0, decode_time)) {
     if (!close_session(decode_time, utc_ms, error)) return false;
     session_number_++;

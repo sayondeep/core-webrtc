@@ -64,6 +64,10 @@ struct TransportConfig {
   std::vector<VideoStream> video;
   uint64_t session_number = 1;      // the SessionNumber the next session gets (persisted; 1 at first allocation)
   uint32_t max_session_ms = 300000; // a session ends after five minutes (S:119-127); shorter for tests
+  // C1.25a: false when the caller cuts the sessions itself — connectedhomeip's PushAVTransport
+  // counts the five minutes and the session numbers (they are in its events), and begins a new
+  // clip for each session. Then a clip is exactly one session.
+  bool split_by_time = true;
   // The DASH-IF parts that are no Matter question: prft, lmsg, cmfl, slat, filler, avc3 (C1.15c).
   bool producer_times = true, mark_chunks = true, mark_last = true, mark_filler = true;
   // ONLY for Matter's reference server (connectedhomeip push_av_server) — a certification

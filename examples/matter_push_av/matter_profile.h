@@ -18,8 +18,14 @@ namespace matter_push_av {
 // Every clip (a trigger activation) is a new session; the numbers continue across clips from
 // base.session_number. `on_next_session`: the number the next session will get, after every clip
 // — the app persists it (the spec keeps SessionNumber across reboots).
+//
+// `session_for_clip` (C1.25a): the caller numbers the sessions itself — asked when a clip begins
+// (at its first keyframe), its answer is that clip's session number. For an app whose own code
+// reports the numbers (connectedhomeip's PushAVTransport: PushTransportBegin / End carry them);
+// use it with base.split_by_time = false.
 wr::ingest::ProducerFactory producer_factory(const TransportConfig& base,
-                                             std::function<void(uint64_t next_session)> on_next_session = {});
+                                             std::function<void(uint64_t next_session)> on_next_session = {},
+                                             std::function<uint64_t()> session_for_clip = {});
 
 }  // namespace matter_push_av
 

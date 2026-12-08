@@ -60,6 +60,8 @@ set(CMAF_RECORDER_SOURCES
   src/ingest/producer.cpp
   src/recorder/recorder.cpp
   src/recorder/cmaf_recorder_c.cpp
+  # C1.25a — recorders driven from a control side (in-process now, across a link in the split)
+  src/recorder/recorder_control.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target

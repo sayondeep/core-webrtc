@@ -81,6 +81,7 @@ struct Event {
   uint64_t count = 0; // dropped: frames since the last report; clip_started, clip_ended: the clip's number
   std::string text;   // clip_started: how long its keyframe took; clip_ended: why; connection: the state and
                       // why; lost, dropped, problem, failed: why
+  uint64_t tag = 0;   // clip_started, clip_ended: the tag its begin_clip() gave (C1.25a)
 };
 
 struct RecorderConfig {
@@ -126,7 +127,10 @@ class Recorder {
 
   // Any thread. A clip of `length_ms` (kNoEnd: until end_clip()), from the next keyframe of
   // track 0. During a clip: the clip goes on until at least length_ms from now. False if not armed.
-  bool begin_clip(int64_t length_ms);
+  // `tag` (C1.25a): the caller's own id for this clip, given back in its clip_started and clip_ended
+  // — so a controller that begins clips one after another (Matter's transport, a controller across a
+  // link) knows which clip an event is about, even when the previous clip's end is still on its way.
+  bool begin_clip(int64_t length_ms, uint64_t tag = 0);
   // Any thread. The running (or pending) clip's length, from its first keyframe (kNoEnd: none).
   void extend_clip(int64_t length_ms);
   // Any thread. The clip ends now (a pending one is cancelled).
@@ -184,7 +188,7 @@ class Recorder {
   bool open_clip(int64_t capture_us, std::string* error);
   void finish_clip(uint64_t end_decode, const std::string& reason);
   uint64_t end_of_last_frame() const;
-  void on_begin(int64_t length_ms);
+  void on_begin(int64_t length_ms, uint64_t tag);
   void on_extend(int64_t length_ms);
   void on_end();
   void on_abort();
@@ -227,6 +231,7 @@ class Recorder {
   Clip clip_ = Clip::none;
   int64_t clip_length_us_ = kNoEnd;  // from the clip's first keyframe (capture time)
   int64_t clip_requested_ms_ = 0;    // when begin_clip() came (steady clock): the keyframe's delay
+  uint64_t pending_tag_ = 0, clip_tag_ = 0;  // begin_clip()'s tag: of the clip that waits, of the one that runs
   EventLoop::TimerId clip_timer_ = 0;
   int64_t first_capture_us_ = 0;
   int64_t last_capture_us_ = 0;
@@ -237,6 +242,9 @@ class Recorder {
       replaced_{0}, memory_{0};
   int64_t stop_deadline_ = 0;
   std::function<void()> stop_check_;
+  EventLoop::TimerId stop_timer_ = 0;  // stop_check_'s next run
+  // For tasks we post to a loop that may outlive us (RecorderConfig::loop): they check it first.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   std::function<void()> refresh_;
   EventLoop::TimerId refresh_timer_ = 0;
   std::condition_variable stopped_cv_;

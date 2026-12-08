@@ -42,6 +42,7 @@ Recorder::~Recorder() {
   }
   if (clip_timer_) loop_->cancel_timer(clip_timer_);
   if (refresh_timer_) loop_->cancel_timer(refresh_timer_);
+  if (stop_timer_) loop_->cancel_timer(stop_timer_);  // on a shared loop the loop outlives us (C1.25)
   driver_.reset();  // before the uploader it drives
   producer_.reset();
   uploader_.reset();
@@ -96,10 +97,12 @@ bool Recorder::start(std::string* error) {
     lost_++;
     missing_.insert(p);
     emit(Event{EventType::lost, p, 0, 0, 0, w});
-    // Not from inside the uploader (it may be in a call FROM the producer): next, on the loop.
+    // Not from inside the uploader (it may be in a call FROM the producer): next, on the loop —
+    // unless we are destroyed by then (a shared loop outlives us: `alive_`).
     const uint64_t aborts = aborts_;
-    loop_->post([this, p, aborts] {
-      if (aborts == aborts_) replace_lost(p);
+    std::weak_ptr<bool> alive = alive_;
+    loop_->post([this, p, aborts, alive] {
+      if (alive.lock() && aborts == aborts_) replace_lost(p);
     });
   };
   ev.on_failed = [this](const std::string& w) { fail("upload: " + w); };
@@ -161,10 +164,10 @@ bool Recorder::push_frame(size_t track, const uint8_t* data, size_t size, int64_
   return true;
 }
 
-bool Recorder::begin_clip(int64_t length_ms) {
+bool Recorder::begin_clip(int64_t length_ms, uint64_t tag) {
   if (run_ != Run::armed) return false;
   wanted_ = true;  // at once: the keyframe the app makes for this clip must not be refused
-  loop_->post([this, length_ms] { on_begin(length_ms); });
+  loop_->post([this, length_ms, tag] { on_begin(length_ms, tag); });
   return true;
 }
 
@@ -190,7 +193,7 @@ void Recorder::set_upload_rate(uint64_t bps) {
 // The recorder's thread: clips
 // ---------------------------------------------------------------------------
 
-void Recorder::on_begin(int64_t length_ms) {
+void Recorder::on_begin(int64_t length_ms, uint64_t tag) {
   if (run_ != Run::armed) return;
   const int64_t length_us = length_ms == kNoEnd ? kNoEnd : length_ms * 1000;
   if (clip_ == Clip::active) {
@@ -201,7 +204,8 @@ void Recorder::on_begin(int64_t length_ms) {
   }
   wanted_ = true;
   clip_length_us_ = length_us;
-  if (clip_ == Clip::pending) return;  // still waiting for its keyframe: only the length changed
+  pending_tag_ = tag;
+  if (clip_ == Clip::pending) return;  // still waiting for its keyframe: only the length (and tag) changed
   clip_ = Clip::pending;
   clip_requested_ms_ = EventLoop::now_ms();
   if (config_.on_keyframe_needed) config_.on_keyframe_needed();
@@ -227,7 +231,7 @@ void Recorder::on_end() {
   if (clip_ == Clip::pending) {
     clip_ = Clip::none;
     wanted_ = false;
-    emit(Event{EventType::clip_ended, "", 0, 0, 0, "cancelled before its keyframe came"});
+    emit(Event{EventType::clip_ended, "", 0, 0, 0, "cancelled before its keyframe came", pending_tag_});
   } else if (clip_ == Clip::active) {
     finish_clip(end_of_last_frame(), "ended");
   }
@@ -253,7 +257,7 @@ void Recorder::on_abort() {
   const Clip was = clip_;
   clip_ = Clip::none;
   if (was == Clip::pending) {
-    emit(Event{EventType::clip_ended, "", 0, 0, clips_, "cancelled before its keyframe came (aborted)"});
+    emit(Event{EventType::clip_ended, "", 0, 0, clips_, "cancelled before its keyframe came (aborted)", pending_tag_});
   } else if (was == Clip::active) {
     // 3. "Container specific session closing uploads": only what the receiver has.
     size_t kept = 0;
@@ -264,7 +268,8 @@ void Recorder::on_abort() {
     producer_.reset();
     emit(Event{EventType::clip_ended, "", 0, 0, clips_,
                "aborted: " + std::to_string(kept) + " segments kept, " + std::to_string(cancelled.size()) +
-                   " uploads cancelled"});
+                   " uploads cancelled",
+               clip_tag_});
     if (!ok) emit(Event{EventType::problem, "", 0, 0, 0, "abort: " + error});
   } else if (!cancelled.empty()) {
     emit(Event{EventType::problem, "", 0, 0, 0,
@@ -301,8 +306,10 @@ bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   if (!producer_->start(0, utc0_, error)) return false;
   clips_++;
   clip_ = Clip::active;
+  clip_tag_ = pending_tag_;
   const int64_t waited = EventLoop::now_ms() - clip_requested_ms_;
-  emit(Event{EventType::clip_started, "", 0, 0, clips_, "its keyframe came " + std::to_string(waited) + " ms after the request"});
+  emit(Event{EventType::clip_started, "", 0, 0, clips_, "its keyframe came " + std::to_string(waited) + " ms after the request",
+             clip_tag_});
   on_extend(clip_length_us_ == kNoEnd ? kNoEnd : clip_length_us_ / 1000);  // the clock's backstop
   return true;
 }
@@ -326,7 +333,7 @@ void Recorder::finish_clip(uint64_t end_decode, const std::string& reason) {
   if (finished_.size() > 2) finished_.pop_front();
   clip_ = Clip::none;
   wanted_ = false;
-  emit(Event{EventType::clip_ended, "", 0, 0, clips_, reason});
+  emit(Event{EventType::clip_ended, "", 0, 0, clips_, reason, clip_tag_});
   if (!ok) fail(error);
   if (driver_) driver_->poke();
 }
@@ -474,14 +481,19 @@ void Recorder::begin_stop(int64_t wait_ms) {
   stop_deadline_ = EventLoop::now_ms() + wait_ms;
   // Wait for the uploads: every 20 ms, until the uploader is idle (or failed), or the time is up.
   stop_check_ = [this] {
+    stop_timer_ = 0;
     driver_->poke();
     if (uploader_->idle() || run_ == Run::failed || EventLoop::now_ms() >= stop_deadline_) return finish_stop();
-    loop_->add_timer(20, stop_check_);
+    stop_timer_ = loop_->add_timer(20, stop_check_);
   };
   stop_check_();
 }
 
 void Recorder::finish_stop() {
+  // Also reached from fail() while the check above waits: its timer goes too. After `stopped` the
+  // owner may destroy us at once (LocalRecorders does) — nothing of ours may be left on the loop.
+  if (stop_timer_) loop_->cancel_timer(stop_timer_);
+  stop_timer_ = 0;
   if (run_ != Run::failed) run_ = Run::stopped;
   wanted_ = false;
   std::string left = uploader_ && !uploader_->idle() ? std::to_string(uploader_->pending()) + " uploads unfinished" : "";

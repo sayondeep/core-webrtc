@@ -99,6 +99,14 @@ struct Config {
   Version min_version = Version::tls1_3;
   Version max_version = Version::tls1_3;
   ClientAuth client_auth = ClientAuth::none;  // server only
+  // Server only: send a TLS 1.3 session ticket after the handshake, as most servers do (Python's
+  // ssl in connectedhomeip's push_av_server, OpenSSL, nginx). Our clients never resume a session;
+  // this lets tests check they get through one (C1.25: on the P4 one stopped the uploads).
+  bool issue_tickets = false;
+  // Client, for tests only: also offer TLS 1.3's PSK key-exchange modes. An mbedTLS server sends
+  // tickets only to clients that do (OpenSSL and Python's ssl send them anyway). We never resume:
+  // without it the ClientHello offers a fresh (EC)DHE exchange only.
+  bool offer_psk_modes = false;
 };
 
 // What the handshake agreed, and who the peer is.

@@ -17,6 +17,7 @@
 #include "dash/mpd.h"
 #include "platform/platform.h"
 #include "recorder/recorder.h"
+#include "recorder/recorder_control.h"
 #include "test.h"
 #include "upload_test_server.h"
 
@@ -638,4 +639,167 @@ TEST(recorder_a_late_frame_is_not_a_gap_a_missing_one_is) {
     CHECK_EQ(rec.stats().late_frames, uint64_t(missing ? 0 : 1));
     CHECK_EQ(rec.stats().frames, uint64_t(50));
   }
+}
+
+// ---------------------------------------------------------------------------
+// C1.25a: recorders driven from a control side (recorder_control.h)
+// ---------------------------------------------------------------------------
+
+TEST(recorder_clip_events_carry_the_tag_of_their_begin_clip) {
+  ClipRig r;
+  r.rec->begin_clip(500, 7);
+  r.run();
+  r.camera.push(30);
+  r.run(20);
+  // The next clip is begun while nothing of the first one's end has been looked at.
+  r.rec->begin_clip(Recorder::kNoEnd, 8);
+  r.rec->end_clip();  // cancelled before its keyframe: still tag 8
+  r.rec->begin_clip(500, 9);
+  r.run();
+  r.camera.push(30);
+  r.run(20);
+  std::string seen;
+  for (const Event& e : r.log.events)
+    if (e.type == EventType::clip_started || e.type == EventType::clip_ended)
+      seen += std::string(e.type == EventType::clip_started ? "s" : "e") + std::to_string(e.tag) + " ";
+  CHECK_EQ(seen, "s7 e7 e8 s9 e9 ");
+}
+
+TEST(recorders_on_one_thread_are_driven_by_calls_and_answer_with_events) {
+  // The server on its own thread; two recordings on the recorders' one thread; frames from here.
+  // (The test server takes one connection: each recording has its own connection, so two servers.)
+  EventLoop server_loop;
+  SocketServer s(server_loop), s2(server_loop);
+  std::thread server_thread = platform::start_thread("test_server", 16384, 5, [&] { server_loop.run(); });
+  std::mutex m;
+  std::map<RecorderControl::Id, std::string> seen;  // per recording: s<tag> e<tag> ...
+  std::atomic<int> keyframes_asked{0}, ended{0}, failed{0};
+  {
+    LocalRecorders::Options o;
+    o.on_keyframe_needed = [&] { keyframes_asked++; };
+    LocalRecorders recorders(o);
+    RecorderControl& control = recorders;  // what a controller sees
+    auto on_event = [&](RecorderControl::Id id, const Event& e) {
+      std::lock_guard<std::mutex> lock(m);
+      if (e.type == EventType::clip_started) seen[id] += "s" + std::to_string(e.tag) + " ";
+      if (e.type == EventType::clip_ended) seen[id] += "e" + std::to_string(e.tag) + " ", ended++;
+      if (e.type == EventType::failed) failed++;
+    };
+    auto recording = [&](const char* folder, bool matter) {
+      RecorderControl::Recording r;
+      r.config.url = matter ? s2.url() : s.url();
+      if (matter) {
+        matter_push_av::TransportConfig mc;
+        mc.options.segment_duration_ms = 1000;
+        mc.split_by_time = false;
+        // The controller numbers the sessions: 41 for the clip tagged 1, 42 for the next.
+        auto n = std::make_shared<uint64_t>(40);
+        r.config.producer = matter_push_av::producer_factory(mc, {}, [n] { return ++*n; });
+      } else {
+        r.config.ingest.interface = ingest::Interface::cmaf;
+        r.config.ingest.segments.segment_ms = 1000;
+      }
+      VideoTrack t;
+      t.name = folder;
+      t.fps_milli = 30000;
+      t.bitrate = 2000000;
+      r.tracks.push_back(t);
+      return r;
+    };
+    const RecorderControl::Id a = control.open(recording("cam", false), on_event);
+    const RecorderControl::Id b = control.open(recording("video", true), on_event);
+    CHECK(a != 0 && b != 0 && a != b);
+    auto push = [&](int frames, int64_t from) {
+      for (int i = 0; i < frames; i++) {
+        const Bytes f = frame(i == 0);
+        recorders.push_frame(a, 0, f.data(), f.size(), (from + i) * 33333, i == 0);
+        recorders.push_frame(b, 0, f.data(), f.size(), (from + i) * 33333, i == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    };
+    auto wait = [&](int n) {
+      for (int i = 0; i < 400 && ended < n; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      return ended >= n;
+    };
+    // Only b records the first clip; a takes nothing (no clip: no copy).
+    control.begin_clip(b, 1000, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));  // the calls are posted: let them land
+    push(45, 0);
+    CHECK(wait(1));
+    CHECK_EQ(recorders.stats(a).frames, uint64_t(0));
+    CHECK_EQ(recorders.stats(b).frames, uint64_t(31));  // 1 s (frames 0-30 at 33.333 ms), then ended by its length
+    // Both record the second; b is stopped at once (Matter's Inactive), a ends on request.
+    control.begin_clip(a, Recorder::kNoEnd, 5);
+    control.begin_clip(b, Recorder::kNoEnd, 2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    push(40, 100);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the first uploads are answered
+    control.abort_clip(b);
+    control.end_clip(a);
+    CHECK(wait(3));
+    CHECK(keyframes_asked >= 3);
+    // Closed: no event after close() returns; the recorders finish in the background and go.
+    control.close(a, 3000);
+    control.close(b, 3000);
+    const int after_close = ended;
+    control.begin_clip(a, 1000, 99);  // too late: ignored
+    for (int i = 0; i < 400 && recorders.count() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(recorders.count(), size_t(0));
+    CHECK_EQ(int(ended), after_close);
+    // A recording that cannot work answers with `failed`, and close() still clears it.
+    RecorderControl::Recording bad = recording("x", false);
+    bad.config.url = "ftp://nowhere/";
+    const RecorderControl::Id c = control.open(std::move(bad), on_event);
+    for (int i = 0; i < 400 && failed == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(int(failed), 1);
+    control.close(c, 0);
+    for (int i = 0; i < 400 && recorders.count() > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_EQ(recorders.count(), size_t(0));
+  }
+  server_loop.post([&] { server_loop.stop(); });
+  server_thread.join();
+  std::lock_guard<std::mutex> lock(m);
+  CHECK_EQ(seen.size(), size_t(2));
+  CHECK_EQ(seen.begin()->second, "s5 e5 ");
+  CHECK_EQ(seen.rbegin()->second, "s1 e1 s2 e2 ");
+  // The generic recording under its own names, Matter's under the sessions the controller gave.
+  CHECK(s.server.store.count("cam/segment-1.cmfv") == 1);  // ended on request: its one segment (one keyframe)
+  CHECK(s2.server.store.count("session_41/video/segment_1001.m4s") == 1);
+  CHECK(s2.server.store.count("session_42/video/video.init") == 1);
+  CHECK(s2.server.store.count("session_43/video/video.init") == 0);
+}
+
+TEST(recorder_on_a_shared_loop_can_be_destroyed_when_it_failed_while_stopping) {
+  // Found on the P4 (C1.25, LocalRecorders): stop() waits for the last uploads with a 20 ms check
+  // timer; when the recording FAILED meanwhile (here: the closing manifest refused, 404), the
+  // recorder said `stopped` — and its owner destroyed it, with that timer still on the loop.
+  EventLoop loop;
+  SocketServer s(loop);
+  s.server.answer_first["manifest.mpd"] = {200, 404};  // the first MPD goes in, the closing one is refused
+  Log log;
+  RecorderConfig c;
+  c.url = s.url();
+  c.loop = &loop;
+  c.ingest.interface = ingest::Interface::dash;
+  c.ingest.segments.segment_ms = 1000;
+  std::unique_ptr<Recorder> rec;
+  rec = std::make_unique<Recorder>(c, [&](const Event& e) {
+    log.events.push_back(e);
+    if (e.type == EventType::stopped) loop.post([&] { rec.reset(); });  // as LocalRecorders does
+  });
+  VideoTrack t;
+  t.fps_milli = 30000;
+  t.bitrate = 2000000;
+  rec->add_video_track(t);
+  rec->start();
+  for (int i = 0; i < 45; i++) {
+    const Bytes f = frame(i % 30 == 0);
+    rec->push_frame(0, f.data(), f.size(), int64_t(i) * 33333, i % 30 == 0);
+  }
+  run_until(loop, [] { return false; }, 300);
+  rec->stop(3000);
+  CHECK(run_until(loop, [&] { return !rec; }, 3000));
+  run_until(loop, [] { return false; }, 200);  // the check timer would fire here (ASan: use after free)
+  CHECK(log.has(EventType::failed));
+  CHECK(log.has(EventType::stopped));
 }
