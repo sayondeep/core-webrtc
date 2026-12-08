@@ -1,14 +1,15 @@
-// h2_server — Step C1.16: an HTTP/2 test server over plain TCP ("h2c, prior
-// knowledge"), on 127.0.0.1 only. Every request gets ":status 200" and a short
-// body; every frame in and out is printed, like `nghttp -v`.
+// h2_server — Steps C1.16-C1.17: an HTTP/2 test server over plain TCP ("h2c,
+// prior knowledge"), on 127.0.0.1 only. Every request gets ":status 200" and a
+// short body; every frame in and out is printed, like `nghttp -v`, and since
+// C1.17 every header block decoded (HPACK, one decoder per connection: its
+// dynamic table lives as long as the connection).
 //
 //   ./build-cmaf/h2_server [port]                          (default 8080)
 //   curl --http2-prior-knowledge http://127.0.0.1:8080/    a real HTTP/2 client (nghttp2 inside)
 //   nghttp -v http://127.0.0.1:8080/                       nghttp2's own client, frame by frame
 //
-// Before HPACK (C1.17) it cannot read a request's header block — it prints its
-// bytes — but it can ANSWER: ":status 200" is entry 8 of HPACK's static table,
-// so the response's whole header block is the single byte 0x88.
+// (In C1.16, before HPACK, it answered with the one-byte header block 0x88:
+// ":status 200" is entry 8 of the static table. The encoder still writes it so.)
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include "core/loop.h"
 #include "core/tcp.h"
 #include "http2/connection.h"
+#include "http2/hpack.h"
 
 using namespace wr;
 using namespace wr::http2;
@@ -35,6 +37,7 @@ void print_frames(const char* arrow, const Bytes& bytes, size_t skip = 0) {
 struct Client {
   TcpConnection tcp;
   std::unique_ptr<Connection> h2;
+  hpack::Decoder decoder;  // the peer's dynamic table: one per connection, blocks in order
   std::map<uint32_t, size_t> received;  // body bytes per stream
 };
 
@@ -70,12 +73,22 @@ int main(int argc, char** argv) {
       Connection::Events ev;
       ev.on_frame = [](const Frame& f) { std::printf("  <- %s\n", describe(f).c_str()); };
       auto respond = [cp](uint32_t stream) {
-        const std::string body = "hello from wr::http2 (C1.16), stream " + std::to_string(stream) + ", " +
+        const std::string body = "hello from wr::http2, stream " + std::to_string(stream) + ", " +
                                  std::to_string(cp->received[stream]) + " body bytes received\n";
-        cp->h2->send_headers(stream, Bytes{0x88}, false);  // :status 200
+        Bytes block;
+        hpack::Encoder().encode({{":status", "200"}, {"content-type", "text/plain"}, {"server", "wr-http2 C1.17"}}, block);
+        std::printf("     headers: :status: 200, content-type: text/plain, server: wr-http2 C1.17\n");
+        cp->h2->send_headers(stream, block, false);
         cp->h2->send_data(stream, reinterpret_cast<const uint8_t*>(body.data()), body.size(), true);
       };
-      ev.on_headers = [respond](uint32_t stream, const Bytes&, bool end_stream) {
+      ev.on_headers = [cp, respond](uint32_t stream, const Bytes& block, bool end_stream) {
+        hpack::HeaderList headers;
+        std::string why;
+        if (!cp->decoder.decode(block, headers, &why)) {
+          cp->h2->goaway(Error::compression_error, why);  // the decoder is out of step for good
+          return;
+        }
+        for (const auto& h : headers) std::printf("     %s: %s%s\n", h.name.c_str(), h.value.c_str(), h.sensitive ? "  (never indexed)" : "");
         if (end_stream) respond(stream);  // a request without a body: answer now
       };
       ev.on_data = [cp, respond](uint32_t stream, const uint8_t*, size_t n, bool end_stream) {

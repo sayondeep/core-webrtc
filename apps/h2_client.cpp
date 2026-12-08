@@ -1,17 +1,14 @@
-// h2_client — Step C1.16: an HTTP/2 client over plain TCP ("h2c, prior
+// h2_client — Steps C1.16-C1.17: an HTTP/2 client over plain TCP ("h2c, prior
 // knowledge"): preface, SETTINGS, a PING, one GET; every frame in and out is
-// printed, like `nghttp -v`. Then a clean GOAWAY.
+// printed, like `nghttp -v`, and the header blocks decoded (HPACK). Then a
+// clean GOAWAY.
 //
 //   ./build-cmaf/h2_client 127.0.0.1 8080 [/path]     our h2_server
 //   nghttpd --no-tls 8081  ...  h2_client 127.0.0.1 8081   nghttp2's own server
 //
-// The request's header block is built by hand from HPACK's static table (the
-// encoder is C1.17):
-//   82                        :method GET        (static entry 2)
-//   86                        :scheme http       (static entry 6)
-//   84 | 04 <len> <path>      :path /            (entry 4) | :path, literal value, not indexed
-//   01 <len> <host:port>      :authority, literal value, not indexed (entry 1 is its name)
-// A response's header block is printed as bytes; reading it needs HPACK (C1.17).
+// The request's header block comes from the HPACK encoder (C1.17): static-table
+// entries as one byte (:method GET = 82, :scheme http = 86, :path / = 84), the
+// rest as literals, Huffman-coded when shorter.
 
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +18,7 @@
 #include "core/socket.h"
 #include "core/tcp.h"
 #include "http2/connection.h"
+#include "http2/hpack.h"
 
 using namespace wr;
 using namespace wr::http2;
@@ -34,14 +32,6 @@ void print_frames(const char* arrow, const Bytes& bytes, size_t skip = 0) {
   while (r.next(f) == FrameReader::Result::frame) std::printf("  %s %s\n", arrow, describe(f).c_str());
 }
 
-// An HPACK "literal header field without indexing" with an indexed name (RFC 7541 §6.2.2),
-// value not Huffman-coded: 0000 + 4-bit name index, then 0 + 7-bit length, then the bytes.
-void literal(Bytes& block, uint8_t name_index, const std::string& value) {
-  block.push_back(name_index);              // index < 15 fits the 4-bit prefix
-  block.push_back(uint8_t(value.size()));   // length < 127 fits the 7-bit prefix
-  block.insert(block.end(), value.begin(), value.end());
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -52,7 +42,6 @@ int main(int argc, char** argv) {
   }
   const std::string host = argv[1], path = argc > 3 ? argv[3] : "/";
   const uint16_t port = uint16_t(std::atoi(argv[2]));
-  if (path.size() > 100) return 2;
   auto addr = SocketAddr::from_ipv4(host, port);
   auto tcp = addr ? TcpConnection::connect(*addr) : std::nullopt;
   if (!tcp) {
@@ -70,9 +59,21 @@ int main(int argc, char** argv) {
     body.append(d, d + n);
     response_done = response_done || end;
   };
-  ev.on_headers = [&](uint32_t, const Bytes&, bool end) { response_done = response_done || end; };
+  hpack::Decoder decoder;  // the server's dynamic table, for this connection
+  Connection* conn = nullptr;
+  ev.on_headers = [&](uint32_t, const Bytes& block, bool end) {
+    hpack::HeaderList headers;
+    std::string why;
+    if (!decoder.decode(block, headers, &why)) {
+      conn->goaway(Error::compression_error, why);
+      return;
+    }
+    for (const auto& h : headers) std::printf("     %s: %s\n", h.name.c_str(), h.value.c_str());
+    response_done = response_done || end;
+  };
   ev.on_ping_ack = [&](const std::array<uint8_t, 8>&) { ping_done = true; };
   Connection h2(Role::client, ev);
+  conn = &h2;
 
   bool first_output = true;
   auto flush = [&] {
@@ -87,10 +88,14 @@ int main(int argc, char** argv) {
 
   h2.start();
   h2.ping({'C', '1', '.', '1', '6', 0, 0, 0});
-  Bytes block = {0x82, 0x86};
-  if (path == "/") block.push_back(0x84);
-  else literal(block, 4, path);
-  literal(block, 1, host + ":" + std::to_string(port));
+  const hpack::HeaderList request = {{":method", "GET"},
+                                     {":scheme", "http"},
+                                     {":path", path},
+                                     {":authority", host + ":" + std::to_string(port)},
+                                     {"user-agent", "wr-http2 C1.17"}};
+  Bytes block;
+  hpack::Encoder().encode(request, block);
+  for (const auto& h : request) std::printf("     %s: %s\n", h.name.c_str(), h.value.c_str());
   const uint32_t stream = h2.open_stream();
   h2.send_headers(stream, block, true);
   flush();
