@@ -104,6 +104,9 @@ int cmr_begin_clip(cmr_recorder* r, int64_t length_ms);
 void cmr_extend_clip(cmr_recorder* r, int64_t length_ms);
 /* Any thread. The clip ends now. */
 void cmr_end_clip(cmr_recorder* r);
+/* Any thread. At most this many bits per second upload (0: no limit) — e.g. while live view needs
+ * the link. Below the video bitrate the oldest segments go and are replaced by filler. */
+void cmr_set_upload_rate(cmr_recorder* r, uint64_t bits_per_second);
 /* The clip (if any) ends, then the uploads — at most wait_ms. 0 when stopped in time. */
 int cmr_stop(cmr_recorder* r, uint32_t wait_ms);
 void cmr_destroy(cmr_recorder* r);

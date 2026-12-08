@@ -4,7 +4,7 @@
  *   ./build-cmaf/pushav <in.h264> <url> [--interface cmaf|dash|hls] [--segment-ms N] [--chunk-ms N]
  *                       [--fps F] [--seconds S] [--speed X] [--ca root.pem] [--cert chain.pem]
  *                       [--key key.pem | --psa-key ID --psa-dir DIR] [--matter] [--reference-server]
- *                       [--triggered --clip START:LENGTH ... [--clip-folders]]
+ *                       [--triggered --clip START:LENGTH ... [--clip-folders]] [--upload-rate BPS]
  *
  * The file is played as a camera: frame i is "captured" at i/fps s and pushed at
  * that time (--speed 4: four times as fast; capture times stay those of the clip).
@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
   const char *ca = NULL, *cert = NULL, *key = NULL, *psa_dir = NULL;
   double clip_at[16], clip_len[16];
   int clips = 0, clip_done[16] = {0};
+  unsigned long long upload_rate = 0;
   for (int i = 3; i < argc; i++) {
     const char* a = argv[i];
     const char* v = i + 1 < argc ? argv[i + 1] : "";
@@ -183,6 +184,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--reference-server")) reference = 1;
     else if (!strcmp(a, "--triggered")) c.triggered = 1;
     else if (!strcmp(a, "--clip-folders")) c.clip_folders = 1;
+    else if (!strcmp(a, "--upload-rate")) upload_rate = strtoull(v, NULL, 10), i++;
     else if (!strcmp(a, "--clip") && clips < 16 && sscanf(v, "%lf:%lf", &clip_at[clips], &clip_len[clips]) == 2) clips++, i++;
     else return usage();
   }
@@ -209,6 +211,7 @@ int main(int argc, char** argv) {
   if (!r) return fprintf(stderr, "cmr_create: %s\n", why), 1;
   const int video = cmr_add_video_track(r, "video", (uint32_t)(fps * 1000 + 0.5), 4000000);
   if (cmr_start(r) != 0) return fprintf(stderr, "cmr_start failed\n"), 1;
+  if (upload_rate) cmr_set_upload_rate(r, upload_rate);
   t0 = (double)now_us() / 1e6;
   printf("%zu frames (%zu in the file) at %.2f fps, x%.1f, %s%s, to %s\n", total, count, fps, speed,
          interface == CMR_DASH ? "dash" : interface == CMR_HLS ? "hls" : "cmaf", matter ? " (Matter profile)" : "", c.url);

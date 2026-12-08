@@ -130,6 +130,10 @@ class Recorder {
   void extend_clip(int64_t length_ms);
   // Any thread. The clip ends now (a pending one is cancelled).
   void end_clip();
+  // Any thread (C1.23a). At most this many bits per second upload (0: no limit) — the app lowers it
+  // while live view needs the link (e.g. from its pacer's busy signal). Below the video bitrate the
+  // backlog fills the resend budget, then the oldest segments go and are replaced by filler.
+  void set_upload_rate(uint64_t bits_per_second);
   // The clip (if any) ends, then the uploads — at most wait_ms.
   // Own thread: blocks until `stopped`. On the app's loop: begins it, `stopped` follows.
   bool stop(int64_t wait_ms);
@@ -140,6 +144,8 @@ class Recorder {
     uint64_t dropped_queue = 0;     // dropped because the queue was full (and until the next keyframe)
     uint64_t dropped_waiting = 0;   // dropped while a clip waited for its keyframe
     uint64_t lost = 0;              // segments the uploader gave up
+    uint64_t replaced = 0;          // ... and replaced by filler (C1.23a)
+    uint64_t memory_bytes = 0;      // the frame queue + the uploader (copies, HTTP/2): bounded
     uint64_t late_frames = 0;       // a long interval before them, but nothing missing: no filler (C1.24a)
     uint64_t backlog_bytes = 0;     // kept by the uploader, not yet answered (C1.24a: falling behind shows here first)
     uint64_t pending_uploads = 0;
@@ -188,6 +194,10 @@ class Recorder {
   std::unique_ptr<upload::Uploader> uploader_;
   std::unique_ptr<upload::SocketDriver> driver_;
   std::unique_ptr<ingest::Producer> producer_;
+  // Finished clips' producers, kept until their uploads are done: a segment lost after a clip
+  // ended is still replaced (C1.23a). The newest few only.
+  std::deque<std::unique_ptr<ingest::Producer>> finished_;
+  void replace_lost(const std::string& path);
   std::vector<Track> tracks_;
   std::atomic<Run> run_{Run::idle};
   std::atomic<bool> wanted_{false};  // a clip is pending or running: push_frame() takes frames
@@ -210,7 +220,8 @@ class Recorder {
   int64_t utc0_ = 0;
   size_t problems_seen_ = 0;
   uint64_t reported_drops_ = 0;
-  std::atomic<uint64_t> frames_{0}, clips_{0}, dropped_waiting_{0}, lost_{0}, backlog_{0}, pending_{0}, late_{0};
+  std::atomic<uint64_t> frames_{0}, clips_{0}, dropped_waiting_{0}, lost_{0}, backlog_{0}, pending_{0}, late_{0},
+      replaced_{0}, memory_{0};
   int64_t stop_deadline_ = 0;
   std::function<void()> stop_check_;
   std::function<void()> refresh_;

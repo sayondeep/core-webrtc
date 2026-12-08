@@ -40,6 +40,7 @@
 
 #pragma once
 
+#include <climits>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -72,7 +73,9 @@ struct UploaderConfig {
   int64_t backoff_first_ms = 1000, backoff_max_ms = 30000;
   size_t resend_budget = 3u << 20;  // bytes of unanswered uploads kept for resending
   int max_attempts = 4;             // sends of one upload, before it counts as lost
-  size_t high_water = 256 * 1024;   // per HTTP/2 stream (http2::Client)
+  // C1.23a: per HTTP/2 stream, what may wait inside HTTP/2 for window; the rest stays in the
+  // uploader's copy (one budget) and follows as the window opens (on_writable).
+  size_t high_water = 64 * 1024;
   // What may be sent again (ingest::UploadRules): the profile decides (Producer::upload_rules()).
   ingest::UploadRules rules;
 };
@@ -104,7 +107,7 @@ class Uploader : public ingest::StreamingUploadSink {
   void tcp_connected();                       // TCP is up: TLS, then HTTP/2
   void tcp_failed(const std::string& why);    // could not connect, or the connection broke
   void receive(const uint8_t* data, size_t size);
-  Bytes take_output();
+  Bytes take_output(size_t max = SIZE_MAX);  // at most `max` bytes (a rate limit); the rest waits
   bool has_output() const;
   bool wants_close() const { return close_; }  // the driver closes TCP, then calls tcp_failed
   int64_t next_deadline() const;               // -1: none
@@ -116,6 +119,8 @@ class Uploader : public ingest::StreamingUploadSink {
   bool idle() const { return items_.empty(); }  // everything answered
   size_t pending() const { return items_.size(); }
   size_t kept_bytes() const { return kept_bytes_; }
+  // All this uploader holds: the copies, plus what waits inside HTTP/2 (C1.23a: bounded).
+  size_t memory_bytes() const { return kept_bytes_ + held_.size() + (h2_ ? h2_->queued_capacity() : 0); }
   uint64_t lost() const { return lost_; }
   uint64_t connections() const { return connections_; }
 
@@ -130,6 +135,8 @@ class Uploader : public ingest::StreamingUploadSink {
     bool kept = true;       // `copy` holds every byte so far: it can be (re)sent from the start
     Bytes copy;
     uint32_t stream = 0;    // its HTTP/2 stream on the current connection (0: not sent)
+    size_t sent = 0;        // bytes of `copy` handed to HTTP/2 on this stream (C1.23a)
+    bool end_sent = false;  // END_STREAM handed over
     int attempts = 0;
     bool resent_after_4xx = false;
     std::string answer;     // the last error answer's text ("403 no client certificate")
@@ -143,13 +150,16 @@ class Uploader : public ingest::StreamingUploadSink {
   void pump();                      // start what may start
   bool may_start(size_t index) const;
   void send(Item& item);
+  void feed(Item& item);  // as much of the copy as the stream may take now (high water), then the end
   void answered(uint32_t stream, int status);
   void stream_failed(uint32_t stream, bool retry_safe, const std::string& why);
   void again(Item& item, const std::string& why, bool counts);
   void resend_header_before(const std::string& folder);
   void lose(uint64_t id, const std::string& why);
   void fail(const std::string& why);
-  void trim(size_t incoming);
+  // Lets copies go until `incoming` more bytes of `owner` fit. False: `owner` itself was let go.
+  bool trim(size_t incoming, uint64_t owner);
+  void place(Item&& item);  // at the end — a substitute where its lost segment was
   Item* find(uint64_t id);
   Item* by_stream(uint32_t stream);
   static std::string folder_of(const std::string& path);
@@ -173,6 +183,10 @@ class Uploader : public ingest::StreamingUploadSink {
   uint64_t next_id_ = 1;
   size_t kept_bytes_ = 0;
   uint64_t lost_ = 0, connections_ = 0;
+  // C1.23a: a lost segment's path, and the item that followed it: its substitute goes there.
+  std::deque<std::pair<std::string, uint64_t>> lost_next_;
+  Bytes held_;         // output past the rate limit, sent next (C1.23a)
+  size_t held_at_ = 0;  // ... from here on
 };
 
 }  // namespace wr::upload

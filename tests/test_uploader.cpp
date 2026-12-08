@@ -3,6 +3,7 @@
 // and HTTP/2 server pieces, with ingest::Receiver deciding). The server can
 // be told to answer with errors, or to lose the connection; a fake clock.
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -39,6 +40,8 @@ struct Net {
   Server& server;
   int64_t now = 1000;
   bool down = false;  // the server cannot be reached
+  size_t bytes_per_ms = 0;  // C1.23a: the uplink's rate (0: no limit)
+  size_t allowance = SIZE_MAX;
   void pump() {
     up.tick(now);
     if (up.wants_close()) up.tcp_failed("closed");
@@ -51,7 +54,8 @@ struct Net {
       }
     }
     for (int i = 0; i < 400; i++) {
-      Bytes a = up.take_output(), b = server.take();
+      Bytes a = up.take_output(allowance), b = server.take();
+      if (bytes_per_ms) allowance -= a.size();
       if (!a.empty()) server.give(a);
       if (!b.empty()) up.receive(b.data(), b.size());
       if (a.empty() && b.empty()) break;
@@ -59,6 +63,7 @@ struct Net {
   }
   void advance(int64_t ms) {
     now += ms;
+    if (bytes_per_ms) allowance = bytes_per_ms * size_t(ms);
     pump();
   }
   void cut() {  // the connection breaks
@@ -370,4 +375,136 @@ TEST(upload_a_connect_that_takes_too_long_is_given_up) {
   CHECK(up.state() == State::waiting);
   CHECK(why.size() >= 2 && why[1] == "waiting: no connection within 4000 ms — again in 1000 ms");
   CHECK_EQ(up.next_deadline(), 5000);
+}
+
+// C1.23a: a receiver that takes nothing (its HTTP/2 window stays 0). Before, every chunk went into
+// HTTP/2 regardless and waited there without limit; now HTTP/2 holds at most the high water per
+// stream, the copies at most the budget — and the oldest segments go, in order.
+TEST(upload_memory_stays_bounded_when_the_receiver_takes_nothing) {
+  clock_for_tests();
+  Server server(false);
+  server.settings.initial_window_size = 0;
+  std::vector<std::string> lost;
+  UploaderEvents ev;
+  ev.on_lost = [&](const std::string& p, const std::string&) { lost.push_back(p); };
+  UploaderConfig c = config(false);
+  c.resend_budget = 40000;
+  c.high_water = 8192;
+  Uploader up(c, ev);
+  Net net(up, server);
+  std::string error;
+  size_t peak = 0;
+  record(ingest::Interface::cmaf, up, 10,
+         [&](int) {
+           net.advance(33);
+           peak = std::max(peak, up.memory_bytes());
+         },
+         &error);
+  CHECK(peak <= c.resend_budget + 4 * c.high_water);  // the copies + what may wait in HTTP/2
+  CHECK(lost.size() >= 6);                              // ten 12 KB segments, a 40 KB budget
+  CHECK(lost.front() == "video/segment-1.cmfv" || lost.front() == "video/segment-2.cmfv");  // the oldest first
+  CHECK(server.store.count("video/segment-10.cmfv") == 0);  // nothing got through
+}
+
+// C1.23a, from the P4 at 800 kbit/s: a whole segment arrived while another was 90% sent, and both
+// did not fit. Making room cut the one nearly done — then let the new one go as well: nothing ever
+// arrived. Now the newcomer goes (it cost nothing), the one being sent finishes, and every
+// substitute lands where its segment was: the server sees the numbers in order.
+TEST(upload_a_slow_link_finishes_the_segment_being_sent) {
+  clock_for_tests();
+  Server server(false);
+  std::vector<std::string> lost, why;
+  UploaderEvents ev;
+  ev.on_lost = [&](const std::string& p, const std::string& w) { lost.push_back(p), why.push_back(w); };
+  UploaderConfig c = config(false);
+  c.resend_budget = 50000;  // a segment and a half
+  c.high_water = 4096;
+  Uploader up(c, ev);
+  Net net(up, server);
+  net.bytes_per_ms = 10;  // 10 KB/s: a 30 KB segment takes three seconds, one comes every second
+  ingest::IngestConfig ic;
+  ic.interface = ingest::Interface::dash;
+  ic.segments.segment_ms = 1000;
+  ingest::IngestSession session(ic, up);
+  std::string error;
+  const int64_t t0 = 1765000000000;
+  CHECK(session.add_track(track(), &error) && session.start(0, t0, &error));
+  Bytes frame(1000, 0x11);  // one IDR slice, length-prefixed (996)
+  frame[0] = 0, frame[1] = 0, frame[2] = 0x03, frame[3] = 0xE4, frame[4] = 0x65, frame[5] = 0x88;
+  size_t replaced = 0;
+  for (int f = 0; f < 600; f++) {
+    CHECK(session.push(0, frame.data(), frame.size(), uint64_t(f) * 3000, f % 30 == 0, t0 + f * 33, &error));
+    for (; replaced < lost.size(); replaced++) CHECK(session.replace_lost(lost[replaced], &error));
+    net.advance(33);
+  }
+  CHECK(session.finish(600 * 3000, t0 + 20000, &error));
+  for (int k = 0; k < 400 && !up.idle(); k++) {  // as the recorder does: each loss replaced at once
+    for (; replaced < lost.size(); replaced++) CHECK(session.replace_lost(lost[replaced], &error));
+    net.advance(100);
+  }
+  CHECK(!lost.empty());
+  for (const auto& w : why) CHECK(w.find("cut while sending") == std::string::npos);  // never the one being sent
+  size_t whole = 0;
+  for (int n = 1; n <= 20; n++) {
+    const std::string p = "video/segment-" + std::to_string(n) + ".cmfv";
+    CHECK(server.store.count(p) == 1);
+    if (server.store[p].size() > 20000) whole++;
+  }
+  CHECK(whole >= 4);  // about one in three gets through
+  // The segments reached the server in order of their numbers.
+  int last = 0;
+  for (const auto& l : server.log) {
+    const size_t at = l.find("video/segment-");
+    if (at == std::string::npos) continue;
+    const int n = std::atoi(l.c_str() + at + 14);
+    CHECK(n == last + 1);
+    last = n;
+  }
+  CHECK(last == 20);
+}
+
+// C1.23a: a lost segment is replaced by filler of the same number and span (slat) — so the
+// receiver ends with EVERY segment the manifests name, and a player never meets a 404.
+TEST(upload_lost_segments_are_replaced_by_filler) {
+  clock_for_tests();
+  Server server(false);
+  std::vector<std::string> lost;
+  UploaderEvents ev;
+  ev.on_lost = [&](const std::string& p, const std::string&) { lost.push_back(p); };
+  UploaderConfig c = config(false);
+  c.resend_budget = 30000;
+  Uploader up(c, ev);
+  Net net(up, server);
+  ingest::IngestConfig ic;
+  ic.interface = ingest::Interface::dash;
+  ic.segments.segment_ms = 1000;
+  ingest::IngestSession session(ic, up);
+  std::string error;
+  const int64_t t0 = 1765000000000;
+  CHECK(session.add_track(track(), &error) && session.start(0, t0, &error));
+  Bytes frame(400, 0x11);
+  frame[0] = 0, frame[1] = 0, frame[2] = 0x01, frame[3] = 0x8C, frame[4] = 0x65, frame[5] = 0x88;
+  size_t replaced = 0;
+  for (int f = 0; f < 300; f++) {
+    if (f == 36) net.cut(), net.down = true;
+    if (f == 225) net.down = false;
+    CHECK(session.push(0, frame.data(), frame.size(), uint64_t(f) * 3000, f % 30 == 0, t0 + f * 33, &error));
+    // What the recorder does on each loss (on its loop, after the uploader's call returned).
+    for (; replaced < lost.size(); replaced++) {
+      const bool ok = session.replace_lost(lost[replaced], &error);
+      CHECK(ok);
+    }
+    net.advance(33);
+  }
+  CHECK(session.finish(300 * 3000, t0 + 10000, &error));
+  for (int k = 0; k < 40 && !up.idle(); k++) net.advance(1000);
+  CHECK(!lost.empty());
+  // Every segment is there; the replaced ones are small, marked slat, and valid CMAF (the receiver checked).
+  for (int n = 1; n <= 10; n++) CHECK(server.store.count("video/segment-" + std::to_string(n) + ".cmfv") == 1);
+  for (const auto& p : lost) {
+    const Bytes& b = server.store[p];
+    CHECK(b.size() < 6000);
+    CHECK(std::search(b.begin(), b.end(), std::begin("slat"), std::begin("slat") + 4) != b.end());
+  }
+  CHECK(!session.replace_lost("video/segment-99.cmfv", &error));  // not one of its segments
 }

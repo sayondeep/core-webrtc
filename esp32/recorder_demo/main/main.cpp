@@ -103,11 +103,12 @@ std::string cpu_load() {
 void status(recorder::Recorder& rec, const RecorderSink& sink, const media::CameraSource& source) {
   const auto s = rec.stats();
   std::printf("[status] camera %u frames (%u dropped by the loop) | recorder: offered %u, taken %u, recorded %llu, clips %llu, "
-              "dropped %llu queue / %llu waiting, lost %llu, late %llu | upload backlog %llu KB in %llu | %s | heap: internal %u KB (min %u KB), PSRAM %u KB\n",
+              "dropped %llu queue / %llu waiting, lost %llu (replaced %llu), late %llu | upload backlog %llu KB in %llu, memory %llu KB | %s | heap: internal %u KB (min %u KB), PSRAM %u KB\n",
               unsigned(source.frames_posted()), unsigned(source.pictures_dropped()), unsigned(sink.offered), unsigned(sink.taken),
               (unsigned long long)s.frames, (unsigned long long)s.clips, (unsigned long long)s.dropped_queue,
-              (unsigned long long)s.dropped_waiting, (unsigned long long)s.lost, (unsigned long long)s.late_frames,
-              (unsigned long long)(s.backlog_bytes / 1024), (unsigned long long)s.pending_uploads, cpu_load().c_str(),
+              (unsigned long long)s.dropped_waiting, (unsigned long long)s.lost, (unsigned long long)s.replaced,
+              (unsigned long long)s.late_frames, (unsigned long long)(s.backlog_bytes / 1024), (unsigned long long)s.pending_uploads,
+              (unsigned long long)(s.memory_bytes / 1024), cpu_load().c_str(),
               unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
               unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
               unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
@@ -174,6 +175,7 @@ extern "C" void app_main() {
   t.bitrate = cc.bitrate;
   t.keyframe_interval_ms = 2000;
   rec.add_video_track(t);
+  if (WR_RECORDER_RATE > 0) rec.set_upload_rate(WR_RECORDER_RATE);  // C1.23a: e.g. half the bitrate, to watch it degrade
   if (!rec.start(&error)) {
     ESP_LOGE(TAG, "recorder: %s", error.c_str());
     return;

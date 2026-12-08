@@ -29,6 +29,7 @@ class TransportProducer : public wr::ingest::Producer {
     return ok;
   }
   const std::vector<std::string>& problems() const override { return transport_.problems(); }
+  bool replace_lost(const std::string& path, std::string* error) override { return transport_.replace_lost(path, error); }
   // Matter builds on DASH-IF ingest and says nothing about retries (its upload order, S:142, is
   // the normal flow): DASH-IF's resend rules by default. The reference server refuses an init
   // segment after the track's segments started and a segment number it has seen — for it alone

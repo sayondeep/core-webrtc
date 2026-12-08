@@ -28,6 +28,13 @@ class Producer {
   virtual bool finish(uint64_t end_time, int64_t utc_ms, std::string* error) = 0;
   // What went wrong without stopping (gaps, drift), oldest first.
   virtual const std::vector<std::string>& problems() const = 0;
+  // C1.23a: replace a segment the uploader gave up with filler of the same number and span
+  // (IngestSession::replace_lost). False (and why) if it cannot.
+  virtual bool replace_lost(const std::string& path, std::string* error) {
+    (void)path;
+    if (error) *error = "this producer cannot replace segments";
+    return false;
+  }
   // The protocol's rules for resending (ingest.h: UploadRules). DASH-IF's by default.
   virtual UploadRules upload_rules() const { return {}; }
 };

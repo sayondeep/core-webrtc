@@ -111,12 +111,30 @@ bool Uploader::upload(ingest::Upload&& u, std::string* error) {
     h.body = item.copy;
     headers_[folder_of(h.path)] = std::move(h);
   }
-  trim(item.copy.size());
+  const uint64_t id = item.id;
   kept_bytes_ += item.copy.size();
-  items_.push_back(std::move(item));
+  place(std::move(item));
+  if (!trim(0, id)) return true;  // let go at once: room for it would have cost a segment nearer done
   need_connection();
   pump();
   return true;
+}
+
+void Uploader::place(Item&& item) {
+  if (item.head.keep) {  // a substitute: where its lost segment was, if what followed it still waits
+    for (auto l = lost_next_.begin(); l != lost_next_.end(); ++l) {
+      if (l->first != item.head.path) continue;
+      const uint64_t next = l->second;
+      lost_next_.erase(l);
+      auto at = std::find_if(items_.begin(), items_.end(), [next](const Item& i) { return i.id == next; });
+      if (at != items_.end() && !at->stream) {
+        items_.insert(at, std::move(item));
+        return;
+      }
+      break;
+    }
+  }
+  items_.push_back(std::move(item));
 }
 
 uint64_t Uploader::begin(ingest::Upload&& head, std::string* error) {
@@ -143,15 +161,24 @@ bool Uploader::body(uint64_t id, const uint8_t* data, size_t size, std::string* 
   Item* item = find(id);
   if (!item) return true;  // lost already: the session goes on, the bytes go nowhere
   if (item->kept) {
-    trim(size);
-    item = find(id);  // trim may have let this one go
+    if (!trim(size, id)) return true;  // this segment itself was let go: its bytes go nowhere
+    item = find(id);
     if (!item) return true;
     if (item->kept) {
       item->copy.insert(item->copy.end(), data, data + size);
       kept_bytes_ += size;
+      feed(*item);  // as much as HTTP/2 may take now; the rest when the window opens
+      return true;
     }
   }
-  if (item->stream && h2_) h2_->write(item->stream, data, size);  // live, chunk by chunk
+  // Its copy is gone (budget): these bytes can only go straight on — if HTTP/2 has room. If not,
+  // there is nowhere to keep them: the stream is cut and the segment lost.
+  if (item->stream && h2_ && h2_->buffered(item->stream) + size <= config_.high_water) {
+    h2_->write(item->stream, data, size);
+  } else {
+    if (item->stream && h2_) h2_->cancel(item->stream);
+    lose(id, "no room to keep it while the uplink was slow (resend budget)");
+  }
   return true;
 }
 
@@ -163,29 +190,64 @@ bool Uploader::end(uint64_t id, std::string* error) {
   Item* item = find(id);
   if (!item) return true;
   item->ended = true;
-  if (item->stream && h2_) h2_->end(item->stream);
+  if (!item->kept) {  // streaming without a copy: everything is in HTTP/2 already
+    if (item->stream && h2_ && !item->end_sent) h2_->end(item->stream), item->end_sent = true;
+  } else {
+    feed(*item);  // END_STREAM once the whole copy is in
+  }
   pump();
   return true;
 }
 
-// The resend budget: let the oldest segments' copies go until `incoming` more fits.
-// Manifests and headers are never let go (small, and needed for order).
-void Uploader::trim(size_t incoming) {
+// The resend budget: let segments' copies go until `incoming` more bytes of `owner` fit. WHICH
+// ones matters (C1.23a, measured): cutting the segment being sent throws away the bandwidth it
+// already used, and keeps nothing worth more. In order:
+//   1. the oldest segment not sent at all (not `owner`): it cost nothing yet;
+//   2. a copy whose bytes are all in HTTP/2 already: it still arrives, it just cannot be resent;
+//   3. `owner` itself, if not sent yet — its bytes are the ones that do not fit. (Measured on the
+//      P4 at 800 kbit/s: a whole 1.6 MB segment came in while one was 90% sent; making room for it
+//      cut that one, then let the new one go too — nothing arrived. Once `owner` goes, stop.)
+//   4. last: a segment being sent — cut; the one with the fewest bytes sent.
+// Never a substitute (Upload::keep): a few KB, and the repair of a loss. Manifests and headers
+// are never let go (small, and needed for order).
+bool Uploader::trim(size_t incoming, uint64_t owner) {
   while (kept_bytes_ + incoming > config_.resend_budget) {
-    Item* oldest = nullptr;
-    for (Item& i : items_)
-      if (i.kind == Kind::segment && i.kept && !i.copy.empty()) {
-        oldest = &i;
+    Item* victim = nullptr;
+    int pass = 0;
+    for (Item& i : items_) {  // 1, 2
+      if (i.kind != Kind::segment || !i.kept || i.head.keep || i.id == owner || i.copy.empty()) continue;
+      if (!i.stream) {
+        victim = &i, pass = 1;
         break;
       }
-    if (!oldest) return;
-    kept_bytes_ -= oldest->copy.size();
-    Bytes().swap(oldest->copy);
-    oldest->kept = false;
-    if (!oldest->stream) {  // never sent, and now it never can be
-      lose(oldest->id, "let go before it could be sent (resend budget)");
+      if (!victim && i.sent == i.copy.size()) victim = &i, pass = 2;
     }
+    if (!victim) {
+      Item* o = find(owner);
+      if (o && o->kind == Kind::segment && o->kept && !o->head.keep && !o->stream) victim = o, pass = 3;
+    }
+    if (!victim) {
+      for (Item& i : items_) {  // 4
+        if (i.kind != Kind::segment || !i.kept || i.head.keep || !i.stream) continue;
+        if (!victim || i.sent < victim->sent) victim = &i;
+      }
+      pass = 4;
+    }
+    if (!victim) return true;  // only what is never let go: over the budget for a while
+    const uint64_t id = victim->id;
+    if (pass == 1 || pass == 3) {  // never sent, and now it never can be
+      lose(id, "let go before it could be sent (resend budget)");
+    } else if (pass == 4) {  // part of it never reached HTTP/2: without the copy it cannot be finished
+      if (h2_) h2_->cancel(victim->stream);
+      lose(id, "cut while sending: the uplink was too slow to keep it (resend budget)");
+    } else {  // 2: it still arrives; only a resend is no longer possible
+      kept_bytes_ -= victim->copy.size();
+      Bytes().swap(victim->copy);
+      victim->kept = false;
+    }
+    if (id == owner && pass != 2) return false;
   }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +270,8 @@ void Uploader::tcp_connected() {
 }
 
 void Uploader::start_connection_layers() {
+  Bytes().swap(held_);  // the old connection's bytes: never onto the new one
+  held_at_ = 0;
   http2::Client::Events he;
   auto status = std::make_shared<std::map<uint32_t, int>>();
   auto text = std::make_shared<std::map<uint32_t, std::string>>();
@@ -228,6 +292,9 @@ void Uploader::start_connection_layers() {
     answered(s, st);
   };
   he.on_failed = [this](uint32_t s, http2::Error, bool retry_safe, const std::string& why) { stream_failed(s, retry_safe, why); };
+  he.on_writable = [this](uint32_t s) {  // below half the high water again: the next part of the copy
+    if (Item* item = by_stream(s)) feed(*item);
+  };
   he.on_closed = [this](http2::Error, const std::string& why) {
     connection_lost("the HTTP/2 connection closed" + (why.empty() ? std::string() : ": " + why));
   };
@@ -323,17 +390,41 @@ void Uploader::receive(const uint8_t* data, size_t size) {
   pump();
 }
 
-Bytes Uploader::take_output() {
+Bytes Uploader::take_output(size_t max) {
   bury();
-  Bytes out = h2_ ? h2_->take_output() : Bytes();
-  if (tls_) {
-    if (!out.empty()) tls_->write(out.data(), out.size());
-    out = tls_->take_output();
+  // C1.23a: at most `max` (the driver's rate limit); the rest waits in held_, in order, and
+  // HTTP/2 is asked for more only when held_ runs short. Under a limit a call takes a few hundred
+  // bytes: copying the whole remainder (up to the 64 KB window) every 10 ms to keep it cost more
+  // CPU than the upload itself (P4, 800 kbit/s: the recorder thread at 50%). held_ is read from
+  // held_at_ on, and compacted once half of it is read.
+  if (held_.size() - held_at_ < max) {
+    Bytes more = h2_ ? h2_->take_output() : Bytes();
+    if (tls_) {
+      if (!more.empty()) tls_->write(more.data(), more.size());
+      more = tls_->take_output();
+    }
+    if (held_.empty()) held_.swap(more);
+    else held_.insert(held_.end(), more.begin(), more.end());
+  }
+  const size_t n = std::min(max, held_.size() - held_at_);
+  Bytes out;
+  if (held_at_ == 0 && n == held_.size()) {
+    out.swap(held_);  // all of it: no copy
+  } else {
+    out.assign(held_.begin() + long(held_at_), held_.begin() + long(held_at_ + n));
+    held_at_ += n;
+    if (held_at_ == held_.size()) {
+      held_.clear();
+      held_at_ = 0;
+    } else if (held_at_ >= held_.size() / 2) {
+      held_.erase(held_.begin(), held_.begin() + long(held_at_));
+      held_at_ = 0;
+    }
   }
   return out;
 }
 
-bool Uploader::has_output() const { return (h2_ && h2_->has_output()) || (tls_ && tls_->has_output()); }
+bool Uploader::has_output() const { return held_at_ < held_.size() || (h2_ && h2_->has_output()) || (tls_ && tls_->has_output()); }
 
 // ---------------------------------------------------------------------------
 // Order and sending
@@ -382,8 +473,24 @@ void Uploader::send(Item& item) {
   if (!stream) return connection_lost("the server is going away (GOAWAY): a new connection");
   item.stream = stream;
   item.attempts++;
-  if (!item.copy.empty()) h2_->write(stream, item.copy.data(), item.copy.size());
-  if (item.ended && !no_body) h2_->end(stream);
+  item.sent = 0;
+  item.end_sent = no_body;
+  feed(item);
+}
+
+void Uploader::feed(Item& item) {
+  if (!item.stream || !h2_ || !item.kept) return;
+  while (item.sent < item.copy.size()) {
+    const size_t waiting = h2_->buffered(item.stream);
+    if (waiting >= config_.high_water) return;  // on_writable brings us back
+    const size_t n = std::min(item.copy.size() - item.sent, config_.high_water - waiting);
+    if (!h2_->write(item.stream, item.copy.data() + item.sent, n)) return;
+    item.sent += n;
+  }
+  if (item.ended && !item.end_sent) {
+    h2_->end(item.stream);
+    item.end_sent = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +574,11 @@ void Uploader::lose(uint64_t id, const std::string& why) {
   if (it == items_.end()) return;
   kept_bytes_ -= it->copy.size();
   const std::string path = it->head.path;
+  if (it->kind == Kind::segment && !it->head.keep) {  // its substitute (if one comes) goes here
+    // The item after it — or, if it was the last, whatever comes next (the id it will get).
+    lost_next_.emplace_back(path, std::next(it) == items_.end() ? next_id_ : std::next(it)->id);
+    if (lost_next_.size() > 32) lost_next_.pop_front();
+  }
   items_.erase(it);
   lost_++;
   if (ev_.on_lost) ev_.on_lost(path, why);

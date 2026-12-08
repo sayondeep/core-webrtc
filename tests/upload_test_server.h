@@ -28,6 +28,7 @@ struct Server {
   int open = 0;
   bool manifest_while_open = false;  // a manifest arrived while another request was still unanswered
   bool use_tls;
+  http2::Settings settings;  // C1.23a: e.g. initial_window_size 0 — a server that takes no data
   std::unique_ptr<tls::Session> tls;
   std::unique_ptr<http2::Connection> h2;
   http2::hpack::Decoder decoder;
@@ -65,7 +66,7 @@ struct Server {
     e.on_rst_stream = [this](uint32_t s, http2::Error) {
       if (requests.erase(s)) open--;
     };
-    h2 = std::make_unique<http2::Connection>(http2::Role::server, e);
+    h2 = std::make_unique<http2::Connection>(http2::Role::server, e, settings);
     h2->start();
     tls.reset();
     if (!use_tls) return;

@@ -21,6 +21,7 @@ SocketDriver::SocketDriver(EventLoop& loop, Uploader& uploader) : loop_(loop), u
 
 SocketDriver::~SocketDriver() {
   if (timer_) loop_.cancel_timer(timer_);
+  if (rate_timer_) loop_.cancel_timer(rate_timer_);
   abort_connect();
   if (tcp_) {
     loop_.unwatch(tcp_->fd());
@@ -109,9 +110,33 @@ void SocketDriver::readable() {
   poke();
 }
 
+void SocketDriver::set_rate(uint64_t bps) {
+  rate_bps_ = bps;
+  tokens_ = 0;
+  tokens_at_ms_ = EventLoop::now_ms();
+  poke();
+}
+
 void SocketDriver::flush() {
   if (!tcp_) return;
-  Bytes out = up_.take_output();
+  size_t allowed = SIZE_MAX;
+  if (rate_bps_) {
+    // A token bucket: rate / 8 bytes a second, at most 100 ms of them at once (16 KB at least).
+    const int64_t now = EventLoop::now_ms();
+    const double per_ms = double(rate_bps_) / 8000.0;
+    tokens_ = std::min(tokens_ + double(now - tokens_at_ms_) * per_ms, std::max(per_ms * 100, 16384.0));
+    tokens_at_ms_ = now;
+    allowed = size_t(tokens_);
+  }
+  Bytes out = up_.take_output(allowed);
+  if (rate_bps_) {
+    tokens_ -= double(out.size());
+    if (up_.has_output() && !rate_timer_)  // more is waiting: come back when tokens have grown
+      rate_timer_ = loop_.add_timer(10, [this] {
+        rate_timer_ = 0;
+        poke();
+      });
+  }
   if (!out.empty() && !tcp_->send(out.data(), out.size())) return close_socket("the connection broke while sending");
   if (tcp_->has_pending() && !writable_watched_) {
     writable_watched_ = true;

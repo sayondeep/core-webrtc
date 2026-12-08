@@ -21,6 +21,12 @@ endif()
 if(NOT DEFINED WR_RECORDER_MODE)
   set(WR_RECORDER_MODE "continuous")
 endif()
+# -DWR_RECORDER_RATE=800000: the upload limited to 800 kbit/s (C1.23a: below the bitrate it degrades
+# by design — lost segments replaced by filler). 0: no limit.
+if(NOT DEFINED WR_RECORDER_RATE)
+  set(WR_RECORDER_RATE 0)
+endif()
 string(TIMESTAMP WR_BUILD_UTC "%s" UTC)  # the clock's last resort when SNTP does not answer: UTC, not local
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
-  WR_RECORDER_URL="${WR_RECORDER_URL}" WR_RECORDER_MODE="${WR_RECORDER_MODE}" WR_BUILD_UTC=${WR_BUILD_UTC})
+  WR_RECORDER_URL="${WR_RECORDER_URL}" WR_RECORDER_MODE="${WR_RECORDER_MODE}" WR_BUILD_UTC=${WR_BUILD_UTC}
+  WR_RECORDER_RATE=${WR_RECORDER_RATE})

@@ -33,6 +33,11 @@ class SocketDriver {
   SocketDriver& operator=(const SocketDriver&) = delete;
 
   void poke();
+  // C1.23a: at most `bits_per_second` onto the network (0: no limit) — e.g. while live view needs
+  // the link. Below the video bitrate the uploader's backlog grows to its budget, then the oldest
+  // segments go (and are replaced by filler); the camera is never slowed.
+  void set_rate(uint64_t bits_per_second);
+  uint64_t rate() const { return rate_bps_; }
   bool socket_open() const { return tcp_.has_value() || connect_fd_ >= 0; }
 
  private:
@@ -53,6 +58,10 @@ class SocketDriver {
   int64_t timer_at_ = -1;
   bool writable_watched_ = false;
   bool in_poke_ = false;
+  uint64_t rate_bps_ = 0;
+  double tokens_ = 0;            // bytes that may go now
+  int64_t tokens_at_ms_ = 0;
+  EventLoop::TimerId rate_timer_ = 0;
 };
 
 }  // namespace wr::upload

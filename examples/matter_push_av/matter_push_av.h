@@ -107,6 +107,15 @@ class Transport {
   // The camera is silent: filler up to `until` (see IngestSession::fill).
   bool fill(size_t stream, uint64_t until, int64_t utc_ms, std::string* error = nullptr);
 
+  // C1.23a: a lost segment of the current session replaced by filler (IngestSession::replace_lost).
+  bool replace_lost(const std::string& path, std::string* error = nullptr) {
+    if (!session_) {
+      if (error) *error = "no session";
+      return false;
+    }
+    return session_->replace_lost(path, error);
+  }
+
   // A trigger activation (S:127): the next segment boundary starts a new session.
   void new_session() { new_session_ = true; }
 

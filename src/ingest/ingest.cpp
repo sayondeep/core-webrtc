@@ -225,6 +225,10 @@ struct IngestSession::Track {
   bool final_sent = false;       // HLS: the playlist with ENDLIST went out
   bool playlist_sent = false;    // HLS: any playlist went out
   bool target_reported = false;  // HLS: a segment longer than the target was reported
+  // C1.23a: the segment being made (streaming), and whether it was lost before it was complete —
+  // then it is replaced as soon as it is (its duration is known only then).
+  std::string current_path;
+  bool replace_when_complete = false;
 };
 
 void IngestSession::Collector::on_segment_start(uint64_t number, uint64_t) {
@@ -249,6 +253,8 @@ void IngestSession::segment_start(Track& t, uint64_t number) {
   head.method = config_.method;
   head.path = config_.naming.prefix + expand(config_.naming.media, t.config.id, number);
   head.content_type = content_type_for(head.path);
+  t.current_path = head.path;
+  t.replace_when_complete = false;
   std::string why;
   t.upload_id = sink_.streaming()->begin(std::move(head), &why);
   if (!t.upload_id) {
@@ -487,6 +493,7 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
   sc.last_brand_in_band = streaming() && config_.mark_last;
   if (!mp4::Segmenter::validate(sc, error)) return false;
   if (!check_names(error)) return false;
+  segment_config_ = sc;
   // The number of the first segment, for the manifests (on an epoch timeline: its slot).
   const uint64_t first_number = mp4::Segmenter::first_number(sc, first_decode_time);
   started_ = true;
@@ -647,6 +654,18 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
   const Naming& n = config_.naming;
   const uint32_t timescale = t.config.video.timescale;
   std::string path = n.prefix + expand(n.media, t.config.id, info.number);
+  // Remembered for replace_lost(): the last 32 segments are plenty (the resend window holds ~3).
+  size_t index = 0;
+  while (tracks_[index].get() != &t) index++;
+  recent_[path] = Recent{index, info};
+  recent_order_.push_back(path);
+  if (recent_order_.size() > 32) {
+    recent_.erase(recent_order_.front());
+    recent_order_.pop_front();
+  }
+  const bool replace_now = streamed && t.replace_when_complete && t.current_path == path;
+  t.current_path.clear();
+  t.replace_when_complete = false;
   if (streamed) {  // its body has gone already: end the request
     std::string why;
     const uint64_t id = t.upload_id;
@@ -659,6 +678,10 @@ void IngestSession::segment_complete(Track& t, const mp4::SegmentInfo& info, Byt
     uploads_++;
   } else if (!send_segment(t, info, std::move(bytes), timescale)) {
     return;
+  }
+  if (replace_now) {  // lost while it was being made: its substitute now that its span is known
+    std::string why;
+    if (!replace_lost(path, &why)) problem("track \"" + t.config.id + "\": " + path + " not replaced: " + why);
   }
   manifests_after_segment(t, info, path, timescale);
 }
@@ -689,6 +712,82 @@ bool IngestSession::send_segment(Track& t, const mp4::SegmentInfo& info, Bytes&&
   if (!brand(info.last && config_.mark_last, "lmsg") || !brand(!t.segment_real && config_.mark_filler, "slat")) return false;
   if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, timescale, sent}, u);
   return send(std::move(u));
+}
+
+namespace {
+// Collects the one segment a substitute's own segmenter makes.
+struct OneSegment : mp4::SegmentSink {
+  Bytes bytes;
+  mp4::SegmentInfo info;
+  bool done = false;
+  void on_segment_start(uint64_t, uint64_t) override {}
+  void on_bytes(const uint8_t* d, size_t n) override { bytes.insert(bytes.end(), d, d + n); }
+  void on_segment_end(const mp4::SegmentInfo& i) override {
+    info = i;
+    done = true;
+  }
+};
+}  // namespace
+
+bool IngestSession::replace_lost(const std::string& path, std::string* error) {
+  auto bad = [&](const std::string& why) {
+    if (error) *error = why;
+    return false;
+  };
+  auto it = recent_.find(path);
+  if (it == recent_.end()) {
+    for (auto& t : tracks_)
+      if (!t->current_path.empty() && t->current_path == path) {  // still being made: when it is complete
+        t->replace_when_complete = true;
+        return true;
+      }
+    return bad(path + ": not a recent segment of this session");
+  }
+  Track& t = *tracks_[it->second.track];
+  const mp4::SegmentInfo info = it->second.info;
+  std::string why;
+  auto filler = mp4::FillerFrames::make(t.config.video.sps, t.config.video.pps, &why);
+  if (!filler) return bad("no filler for track \"" + t.config.id + "\": " + why);
+  const uint64_t frame = t.frame_ticks ? t.frame_ticks : 3000;
+  // Its own segmenter: one segment, the lost one's number, starting at the lost one's start.
+  mp4::SegmenterConfig sc = segment_config_;
+  sc.track_id = t.config.video.track_id;
+  sc.first_segment = info.number;
+  sc.grid_origin = info.start;
+  sc.chunk_ms = 0;
+  sc.last_brand_in_band = false;
+  OneSegment out;
+  mp4::Segmenter seg(sc, out);
+  Bytes sample;
+  filler->grey(sample);  // a segment starts with a keyframe: a grey one
+  filler->saw(sample.data(), sample.size());
+  if (!seg.push(sample.data(), sample.size(), info.start, true, &why)) return bad(why);
+  for (uint64_t at = info.start + frame; at < info.start + info.duration; at += frame) {
+    if (!filler->repeat(sample, &why)) return bad(why);
+    if (!seg.push(sample.data(), sample.size(), at, false, &why)) return bad(why);
+  }
+  if (!seg.finish(info.start + info.duration, &why) || !out.done) return bad("the substitute was not made: " + why);
+  // The segment as it was announced: its number and span — and slat (and lmsg if it was the last).
+  mp4::SegmentInfo made = out.info;
+  made.number = info.number;
+  made.last = info.last;
+  Upload u;
+  u.method = config_.method;
+  u.path = path;
+  u.content_type = content_type_for(path);
+  u.body = std::move(out.bytes);
+  u.keep = true;  // small, and the repair itself: the budget must not drop it
+  if (config_.segments.styp) {
+    if (!mp4::add_segment_brand(u.body, "slat", &why)) return bad(why);
+    if (info.last && config_.mark_last && !mp4::add_segment_brand(u.body, "lmsg", &why)) return bad(why);
+  }
+  made.bytes = u.body.size();
+  if (config_.on_segment) config_.on_segment(SegmentUpload{t.config.id, t.config.video.timescale, made}, u);
+  // Kept in recent_: if the substitute is lost too, it can be made again.
+  std::string sink_error;
+  if (!sink_.upload(std::move(u), &sink_error)) return bad(sink_error);
+  uploads_++;
+  return true;
 }
 
 // After a segment has gone: the manifests that name it, where the interface asks for them.

@@ -85,6 +85,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <map>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -114,6 +116,9 @@ struct Upload {
   std::string content_type;  // DASH-IF Table 6, from the path's extension
   std::vector<std::pair<std::string, std::string>> headers;  // extra headers, in order
   Bytes body;
+  // C1.23a: the sink must not let a resend budget drop it — a small filler substitute that
+  // repairs a loss (IngestSession::replace_lost). Still resent after errors like the rest.
+  bool keep = false;
 };
 
 class StreamingUploadSink;
@@ -330,6 +335,15 @@ class IngestSession {
   // duration; a segment off the live MPD's nominal grid). Each problem once.
   const std::vector<std::string>& problems() const { return problems_; }
 
+  // C1.23a. A segment the uploader gave up (UploadSink: lost) is replaced by FILLER of the same
+  // number and time span — a grey keyframe, then "nothing changed" frames, brand slat (DASH-IF:
+  // "replacement content ... as valid CMAF segments") — so every manifest stays right and a player
+  // shows a still picture instead of stalling on a 404. A few KB, uploaded at once. Works after
+  // finish() too (a clip's last segments may be lost after it ended). False (and why) for a path
+  // that is not one of this session's recent segments, or a stream filler cannot be written for
+  // (CABAC ...): then the gap stays.
+  bool replace_lost(const std::string& path, std::string* error = nullptr);
+
  private:
   struct Track;
   class Collector;
@@ -363,6 +377,14 @@ class IngestSession {
   std::string error_;  // why the session failed (inside a segmenter callback)
   Bytes keyframe_;     // avc3: a keyframe with the parameter sets put in front
   std::vector<std::string> problems_;
+  // C1.23a: the segment settings, and the recent segments by path — what replace_lost() needs.
+  mp4::SegmenterConfig segment_config_;
+  struct Recent {
+    size_t track;
+    mp4::SegmentInfo info;
+  };
+  std::map<std::string, Recent> recent_;
+  std::deque<std::string> recent_order_;
 };
 
 }  // namespace wr::ingest

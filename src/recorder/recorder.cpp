@@ -92,6 +92,8 @@ bool Recorder::start(std::string* error) {
   ev.on_lost = [this](const std::string& p, const std::string& w) {
     lost_++;
     emit(Event{EventType::lost, p, 0, 0, 0, w});
+    // Not from inside the uploader (it may be in a call FROM the producer): next, on the loop.
+    loop_->post([this, p] { replace_lost(p); });
   };
   ev.on_failed = [this](const std::string& w) { fail("upload: " + w); };
   uploader_ = std::make_unique<upload::Uploader>(uc, ev);
@@ -105,7 +107,16 @@ bool Recorder::start(std::string* error) {
   // frames come (between clips none do: the number went stale, C1.24a). Never read from another thread.
   loop_->post([this] {
     refresh_ = [this] {
-      if (uploader_) backlog_ = uploader_->kept_bytes(), pending_ = uploader_->pending();
+      if (uploader_) {
+        backlog_ = uploader_->kept_bytes(), pending_ = uploader_->pending();
+        size_t queued;
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          queued = queued_bytes_;
+        }
+        memory_ = queued + uploader_->memory_bytes();
+        if (uploader_->idle()) finished_.clear();  // nothing of theirs can be lost any more
+      }
       if (run_ != Run::stopped && run_ != Run::failed) refresh_timer_ = loop_->add_timer(1000, refresh_);
     };
     refresh_();
@@ -156,6 +167,12 @@ void Recorder::extend_clip(int64_t length_ms) {
 
 void Recorder::end_clip() {
   loop_->post([this] { on_end(); });
+}
+
+void Recorder::set_upload_rate(uint64_t bps) {
+  loop_->post([this, bps] {
+    if (driver_) driver_->set_rate(bps);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +270,8 @@ void Recorder::finish_clip(uint64_t end_decode, const std::string& reason) {
   std::string error;
   const bool ok = producer_->finish(end_decode, utc0_ + int64_t(end_decode / 90), &error);
   report();
-  producer_.reset();
+  finished_.push_back(std::move(producer_));  // until its uploads are done (replace_lost)
+  if (finished_.size() > 2) finished_.pop_front();
   clip_ = Clip::none;
   wanted_ = false;
   emit(Event{EventType::clip_ended, "", 0, 0, clips_, reason});
@@ -337,6 +355,18 @@ void Recorder::process(Frame& f) {
   t.any = true;
   last_capture_us_ = std::max(last_capture_us_, f.capture_us);
   frames_++;
+}
+
+void Recorder::replace_lost(const std::string& path) {
+  std::string why = "no producer of this clip any more";
+  bool done = false;
+  if (producer_) done = producer_->replace_lost(path, &why);
+  for (auto it = finished_.rbegin(); !done && it != finished_.rend(); ++it) done = (*it)->replace_lost(path, &why);
+  if (done) replaced_++;
+  emit(Event{EventType::problem, path, 0, 0, 0,
+             done ? "replaced by filler (a still picture, brand slat): the manifests stay right"
+                  : "not replaced, a gap players may stall on: " + why});
+  if (driver_) driver_->poke();
 }
 
 void Recorder::report() {
@@ -427,6 +457,8 @@ Recorder::Stats Recorder::stats() const {
   s.dropped_waiting = dropped_waiting_;
   s.lost = lost_;
   s.late_frames = late_;
+  s.replaced = replaced_;
+  s.memory_bytes = memory_;
   s.backlog_bytes = backlog_;
   s.pending_uploads = pending_;
   std::lock_guard<std::mutex> lock(mutex_);

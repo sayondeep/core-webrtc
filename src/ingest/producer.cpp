@@ -17,6 +17,7 @@ class SessionProducer : public Producer {
   }
   bool finish(uint64_t t, int64_t utc, std::string* error) override { return session_.finish(t, utc, error); }
   const std::vector<std::string>& problems() const override { return session_.problems(); }
+  bool replace_lost(const std::string& path, std::string* error) override { return session_.replace_lost(path, error); }
 
  private:
   IngestSession session_;
