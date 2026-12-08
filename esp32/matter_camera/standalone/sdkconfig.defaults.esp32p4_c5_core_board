@@ -117,3 +117,15 @@ CONFIG_WIFI_RMT_TX_BA_WIN=16
 #
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+#
+# GCM in software (the AES block cipher stays in hardware, one block at a time).
+# Found with SmartThings' upload server (C1.25c, 2026-12-09): the P4's hardware
+# AES-GCM (IDF 6.2, mbedTLS 4.1.1) sometimes leaves the output of a short
+# decryption undecrypted — all of it, or everything after its first 8 bytes —
+# while the tag still verifies. A 30-byte TLS 1.3 record (a 13-byte HTTP/2
+# WINDOW_UPDATE) then reads as ciphertext; mbedTLS sees a record of a random
+# type and drops the connection (-0x7700, unexpected message). Every few seconds
+# under upload; never with this setting.
+#
+# CONFIG_MBEDTLS_HARDWARE_GCM is not set
