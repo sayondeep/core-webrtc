@@ -7,6 +7,8 @@
  *   MBEDTLS_X509_CREATE_C       create certificates        (Step 19)
  *   MBEDTLS_X509_CRT_WRITE_C
  *   MBEDTLS_SSL_ALPN            ALPN, for HTTP/2 over TLS  (CMAF recorder)
+ *   MBEDTLS_SSL_PROTO_TLS1_3    TLS 1.3, for HTTP/2 uploads (CMAF recorder C1.19a)
+ *   MBEDTLS_HAVE_TIME_DATE      certificate dates checked  (CMAF recorder C1.19a)
  */
 
 /* RFC 5764: the use_srtp extension — the DTLS handshake also agrees on the

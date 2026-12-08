@@ -14,3 +14,11 @@ CONFIG_MBEDTLS_X509_CSR_WRITE_C=y
 # Step 20: DTLS. Step 21: the use_srtp extension (RFC 5764) and key export.
 CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
 CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
+
+# CMAF recorder C1.19a: TLS 1.3 for HTTP/2 uploads (Matter requires 1.3 and
+# nothing earlier), and certificate dates checked (without HAVE_TIME_DATE mbedTLS
+# never looks at notBefore/notAfter; Matter requires the dates checked, after
+# Time Synchronization). DTLS (Step 20) is unaffected: its verify callback
+# accepts self-signed certificates by fingerprint and clears every flag.
+CONFIG_MBEDTLS_SSL_PROTO_TLS1_3=y
+CONFIG_MBEDTLS_HAVE_TIME_DATE=y
