@@ -277,3 +277,22 @@ TEST(matter_chunk_overhead_against_the_spec_figure) {
   CHECK_EQ(bare, size_t(104));
   CHECK_EQ(ingest, bare + 32 + 20);
 }
+
+TEST(matter_reference_server_option_writes_its_older_hls_rule) {
+  // C1.15f: Matter's reference server refuses the spec's EVENT playlists (seen live). The option
+  // writes what it checks — no type first, VOD at the end — and changes nothing else.
+  Recorder spec, server;
+  TransportConfig c = config(CmafInterface::interface2_hls);
+  Transport a(c, spec);
+  c.reference_server_playlists = true;
+  Transport b(c, server);
+  std::string error;
+  CHECK(record(a, 1, 3, &error) && record(b, 1, 3, &error));
+  CHECK(spec.paths() == server.paths());
+  if (server.list.size() != 7) return;
+  CHECK(server.text(1).find("#EXT-X-PLAYLIST-TYPE") == std::string::npos);
+  CHECK(server.text(6).find("#EXT-X-PLAYLIST-TYPE:VOD") != std::string::npos);
+  CHECK(server.text(6).size() > 15 && server.text(6).compare(server.text(6).size() - 15, 15, "#EXT-X-ENDLIST\n") == 0);
+  CHECK(spec.text(1).find("#EXT-X-PLAYLIST-TYPE:EVENT") != std::string::npos);  // the default stays the spec
+  CHECK(spec.list[3].body == server.list[3].body);                              // segments untouched
+}

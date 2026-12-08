@@ -12,6 +12,8 @@
 //     --session-seconds N      a session's length (default 300: five minutes)
 //     --first-session N        SessionNumber of the first session (default 1)
 //     --fps N                  frame rate, if the SPS does not state one
+//     --reference-server       HLS playlists as Matter's reference server checks them (no type,
+//                              then VOD) instead of the spec's EVENT (C1.15f)
 //
 // The file plays as a camera: frame i is captured at start + i / fps, and the
 // wall clock moves with it — so sessions roll over after N seconds of video.
@@ -32,7 +34,8 @@ namespace {
 int usage() {
   std::fprintf(stderr,
                "usage: matter_push_av <in.h264> <out_dir> [--interface 1|dash|hls] [--segment-ms N] [--chunk-ms N]\n"
-               "                      [--stream NAME] [--streams N] [--session-seconds N] [--first-session N] [--fps N]\n");
+               "                      [--stream NAME] [--streams N] [--session-seconds N] [--first-session N] [--fps N]\n"
+               "                      [--reference-server]\n");
   return 2;
 }
 
@@ -69,6 +72,8 @@ int main(int argc, char** argv) {
       config.session_number = std::strtoull(value().c_str(), nullptr, 10);
     } else if (a == "--fps") {
       fps = std::atof(value().c_str());
+    } else if (a == "--reference-server") {
+      config.reference_server_playlists = true;
     } else {
       return usage();
     }

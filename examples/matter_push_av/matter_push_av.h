@@ -65,6 +65,11 @@ struct TransportConfig {
   uint32_t max_session_ms = 300000; // a session ends after five minutes (S:119-127); shorter for tests
   // The DASH-IF parts that are no Matter question: prft, lmsg, cmfl, slat, filler, avc3 (C1.15c).
   bool producer_times = true, mark_chunks = true, mark_last = true, mark_filler = true;
+  // C1.15f. ONLY for Matter's reference server (connectedhomeip push_av_server), whose
+  // HLS check is older than the spec: it refuses the initial media playlist with
+  // #EXT-X-PLAYLIST-TYPE:EVENT (S:173 requires it) and wants the final one to say
+  // VOD. Set: no type at first, VOD at the end. Off: the spec.
+  bool reference_server_playlists = false;
 };
 
 constexpr uint32_t kFirstSegment = 1001;  // S:95: every track of every session starts here
