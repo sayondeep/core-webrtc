@@ -10,6 +10,11 @@
     python3 apps/pavs_check.py --patch 0001 only the patches whose names start like this
     python3 apps/pavs_check.py --client ours   push with OUR client (build-cmaf/h2_upload: our TLS 1.3,
                                             HTTP/2 and HPACK, C1.16-C1.19a) instead of curl
+    python3 apps/pavs_check.py --client ours --device-key
+                                            Matter's certificate flow (C1.19b): a P-256 key made in
+                                            PSA by build-cmaf/tls_device, its CSR signed by the
+                                            server (/certs/{name}/sign), every upload with that
+                                            certificate and the key still inside PSA
 
 What it does, all in the git-ignored build-cmaf/receivers/:
   1. a Python 3.12 venv with the server's requirements and its Hypercorn patch (the server
@@ -150,7 +155,10 @@ def main():
     ap.add_argument("--patched", action="store_true", help="a throwaway copy with all of apps/pavs_patches/")
     ap.add_argument("--patch", action="append", default=[], help="only the patches whose names start with this")
     ap.add_argument("--client", choices=["curl", "ours"], default="curl", help="who pushes: curl, or our h2_upload")
+    ap.add_argument("--device-key", action="store_true", help="our own key and CSR, signed by the server (needs --client ours)")
     args = ap.parse_args()
+    if args.device_key and args.client != "ours":
+        sys.exit("--device-key needs --client ours")
 
     tool = BUILD / "matter_push_av"
     if not tool.exists():
@@ -213,6 +221,27 @@ def main():
         run(["curl", "-sS", "--http2", "--cacert", str(ca), "-X", "POST", f"{base}/certs/dev/keypair"])
         dev = work / "server" / "certs" / "device"
         tls = ["--http2", "--cacert", str(ca), "--cert", str(dev / "dev.pem"), "--key", str(dev / "dev.key")]
+        identity = ["--cert", str(dev / "dev.pem"), "--key", str(dev / "dev.key")]
+        if args.device_key:
+            # The device makes its key in PSA and a CSR; the server signs it (Matter: the controller
+            # has it signed and sends ProvisionClientCertificate); we upload with it.
+            keys = work / "device_key"
+            keys.mkdir()
+            r = run([str(BUILD / "tls_device"), "csr", str(keys), "1", str(work / "device.csr.pem"), "--subject", "O=wr test,CN=camera-psa"])
+            if r.returncode:
+                sys.exit(f"tls_device: {r.stderr or r.stdout}")
+            csr = (work / "device.csr.pem").read_text()
+            out = run(["curl", "-sS", "--http2", "--cacert", str(ca), "-X", "POST", "-H", "Content-Type: application/json",
+                       "--data-binary", json.dumps({"csr": csr}), f"{base}/certs/devpsa/sign"]).stdout
+            try:
+                cert_path = Path(json.loads(out)["cert"])
+            except (ValueError, KeyError):
+                sys.exit(f"the server did not sign the CSR: {out}")
+            if not cert_path.is_absolute():
+                cert_path = src / "src" / cert_path
+            subject = run(["openssl", "x509", "-in", str(cert_path), "-noout", "-subject", "-issuer", "-enddate"]).stdout.split("\n")
+            print("device key: P-256 in PSA (tls_device); CSR signed by the server: " + "; ".join(x for x in subject if x))
+            identity = ["--cert", str(cert_path), "--psa-key", "1", "--psa-dir", str(keys)]
 
         results = []
         for name, _, interface in CASES:
@@ -221,8 +250,7 @@ def main():
             stream = json.loads(out)["id"]
             if args.client == "ours":
                 push = run([str(BUILD / "h2_upload"), "replay", str(work / name), "127.0.0.1", str(port), "--prefix",
-                            f"/streams/{stream}/", "--tls", "--ca", str(ca), "--cert", str(dev / "dev.pem"),
-                            "--key", str(dev / "dev.key"), "--name", "localhost"])
+                            f"/streams/{stream}/", "--tls", "--ca", str(ca), *identity, "--name", "localhost"])
                 if "TLS FAILED" in push.stdout:
                     print(push.stdout.strip().splitlines()[-1])
             else:

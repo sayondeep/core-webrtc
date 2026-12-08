@@ -24,8 +24,12 @@
 //       TLS 1.3 with ALPN h2: the server checked against the roots in --ca and
 //       the name --name (default: the address); our certificate (then its
 //       intermediates) and key when given. Without --tls: h2c, prior knowledge.
+//   --psa-key ID --psa-dir DIR  (C1.19b) instead of --key: a persistent PSA key
+//       made by tls_device — it signs inside PSA, it is never read out.
 //
 // Tooling, not product.
+
+#include <unistd.h>
 
 #include <cinttypes>
 #include <cstdio>
@@ -44,6 +48,7 @@
 #include "http2/client.h"
 #include "ingest/ingest.h"
 #include "ingest_tool.h"
+#include "tls/keys.h"
 #include "tls_tool.h"
 
 using namespace wr;
@@ -151,7 +156,8 @@ int usage() {
                "usage: h2_upload replay <out_dir> <ip> <port> [--prefix /p/] [--parallel]\n"
                "       h2_upload live <in.h264> <ip> <port> [--interface cmaf|dash] [--segment-ms N] [--chunk-ms N]\n"
                "                      [--cancel-at S] [--prefix /p/]\n"
-               "       TLS (either mode): --tls --ca root.pem [--cert chain.pem --key key.pem] [--name host]\n");
+               "       TLS (either mode): --tls --ca root.pem [--cert chain.pem --key key.pem] [--name host]\n"
+               "                          [--psa-key ID --psa-dir DIR]  (instead of --key: tls_device's key)\n");
   return 2;
 }
 
@@ -166,7 +172,8 @@ int main(int argc, char** argv) {
   uint32_t segment_ms = 2000, chunk_ms = 500;
   double cancel_at = -1;
   bool parallel = false, use_tls = false;
-  std::string ca, cert, key, name;
+  std::string ca, cert, key, name, psa_dir;
+  uint32_t psa_key = 0;
   for (int i = 5; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -181,6 +188,8 @@ int main(int argc, char** argv) {
     else if (a == "--cert") cert = value();
     else if (a == "--key") key = value();
     else if (a == "--name") name = value();
+    else if (a == "--psa-key") psa_key = uint32_t(std::strtoul(value().c_str(), nullptr, 0));
+    else if (a == "--psa-dir") psa_dir = value();
     else return usage();
   }
   if (prefix.empty() || prefix.back() != '/') prefix += "/";
@@ -212,7 +221,21 @@ int main(int argc, char** argv) {
     c.role = tls::Role::client;
     c.server_name = name.empty() ? ip : name;
     c.alpn = {"h2"};
-    if (!tool::load_pem(c, ca, cert, key)) return 1;
+    if (!tool::load_pem(c, ca, psa_key ? "" : cert, psa_key ? "" : key)) return 1;
+    if (psa_key) {
+      // PSA reads persistent keys from files in the current folder: load it there, once.
+      char here[1024];
+      if (!getcwd(here, sizeof here) || chdir(psa_dir.empty() ? "." : psa_dir.c_str()) != 0) return 1;
+      const bool found = tls::key_exists(psa_key);
+      if (chdir(here) != 0 || !found) return std::fprintf(stderr, "no PSA key %u in %s\n", psa_key, psa_dir.c_str()), 1;
+      auto chain = tls::certificates_from_pem(tool::read_text(cert));
+      if (chain.empty()) return std::fprintf(stderr, "--psa-key needs --cert\n"), 1;
+      tls::Identity id;
+      id.certificate = chain[0];
+      id.intermediates.assign(chain.begin() + 1, chain.end());
+      id.key.psa_key_id = psa_key;
+      c.identity = std::move(id);
+    }
     tls::Session::Events te;
     te.on_connected = [&](const tls::Peer& p) {
       std::printf("%7.3f s  TLS: %s, %s, ALPN %s, server %s, sha-256 %s\n", since_start(), p.version.c_str(), p.cipher_suite.c_str(),

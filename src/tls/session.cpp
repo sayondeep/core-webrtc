@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 
 #include "core/base64.h"
@@ -223,6 +224,15 @@ bool Session::start(std::string* error) {
     rc = id.key.psa_key_id ? mbedtls_pk_wrap_psa(&m.key, id.key.psa_key_id)
                            : mbedtls_pk_parse_key(&m.key, id.key.der.data(), id.key.der.size(), nullptr, 0);
     if (rc != 0) return bad("our private key is not usable (" + hex_error(rc) + ")");
+    // A certificate for another key would only fail at the peer (a bad CertificateVerify): say it
+    // here. Compare the public keys (SubjectPublicKeyInfo DER) — works for RSA, EC and PSA keys.
+    {
+      uint8_t a[600], b[600];
+      const int na = mbedtls_pk_write_pubkey_der(&m.own.pk, a, sizeof a);
+      const int nb = mbedtls_pk_write_pubkey_der(&m.key, b, sizeof b);
+      if (na <= 0 || nb <= 0 || na != nb || std::memcmp(a + sizeof a - na, b + sizeof b - nb, size_t(na)) != 0)
+        return bad("our certificate is not for our private key");
+    }
     if ((rc = mbedtls_ssl_conf_own_cert(&m.conf, &m.own, &m.key)) != 0)
       return bad("certificate and key not accepted (" + hex_error(rc) + ")");
   }

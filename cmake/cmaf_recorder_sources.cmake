@@ -51,6 +51,8 @@ set(CMAF_RECORDER_SOURCES
   src/ingest/receiver.cpp
   # C1.19a — TLS sessions (mbedTLS), sans I/O
   src/tls/session.cpp
+  # C1.19b — a device's own key (PSA), signing request, nonce signature
+  src/tls/keys.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -58,6 +60,7 @@ set(CMAF_RECORDER_SOURCES
 # Matter's rules are tested on the Mac and the P4 like the rest.
 set(CMAF_MATTER_SOURCES
   examples/matter_push_av/matter_push_av.cpp
+  examples/matter_push_av/client_certificates.cpp
 )
 
 # Unit tests (also compiled into ./build/tests and the P4 test app).
@@ -81,8 +84,11 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_http2_client.cpp
   tests/test_receiver.cpp
   tests/test_tls.cpp
+  tests/test_tls_keys.cpp
+  tests/test_matter_client_certificates.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
+  examples/matter_push_av/client_certificates.cpp
 )
 
 # Files in tests/data the tests read (embedded into flash on the P4).
