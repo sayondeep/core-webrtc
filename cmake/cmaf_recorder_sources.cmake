@@ -38,6 +38,9 @@ set(CMAF_RECORDER_SOURCES
   src/ingest/ingest.cpp
   # C1.15c2 — filler pictures for input loss (P_Skip, grey IDR)
   src/mp4/filler.cpp
+  # C1.16 — HTTP/2: frames and the connection rules (sans I/O)
+  src/http2/frame.cpp
+  src/http2/connection.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -62,6 +65,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_ingest.cpp
   tests/test_mp4_filler.cpp
   tests/test_matter_push_av.cpp
+  tests/test_http2.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
 )
