@@ -12,6 +12,7 @@
 #include "pc/parts.h"
 #include "pc/peer_connection.h"
 #include "test.h"
+#include "test_data.h"
 
 using namespace wr;
 using pc::Message;
@@ -179,6 +180,30 @@ TEST(pc_candidates_inside_the_remote_offer_are_used) {
   int taken = 0;  // each viewer candidate once, however many sections repeat it
   for (const auto& l : logs) taken += l.find("candidate in the remote description: ") != std::string::npos;
   CHECK_EQ(taken, int(viewers.size()));
+}
+
+// The camera rejects the first section (Chrome offers audio first; this
+// camera has none). Its candidates must name the bundle's section in use
+// (video, mid 1, m-line 1), not the rejected one (mid 0, port 0).
+TEST(pc_candidates_name_the_bundled_section_not_a_rejected_first_one) {
+  EventLoop loop;
+  PeerConnection camera(loop, camera_config());
+  std::vector<pc::IceCandidate> got;
+  camera.on_ice_candidate = [&](const pc::IceCandidate& c) { got.push_back(c); };
+  std::string error;
+  CHECK(camera.set_remote_description({SdpType::Offer, test_data("chrome_offer.sdp")}, &error));
+  auto answer = camera.create_answer(&error);
+  CHECK(answer.has_value());
+  CHECK(answer->sdp.find("m=audio 0 ") != std::string::npos);  // audio rejected
+  CHECK(answer->sdp.find("a=group:BUNDLE 1") != std::string::npos);
+  CHECK(camera.set_local_description(*answer, &error));
+  loop.add_timer(100, [&] { loop.stop(); });
+  loop.run();
+  CHECK(!got.empty());
+  for (const auto& c : got) {
+    CHECK_EQ(c.sdp_mid, std::string("1"));
+    CHECK_EQ(c.sdp_mline_index, 1);
+  }
 }
 
 TEST(pc_calls_in_the_wrong_order_are_refused) {

@@ -191,13 +191,29 @@ void PeerConnection::start_ice(const sdp::Session& local, ice::Role role) {
   cfg.consent_interval_ms = config_.consent_interval_ms;
   cfg.consent_timeout_ms = config_.consent_timeout_ms;
   // With BUNDLE every media section shares one transport, so every candidate
-  // belongs to the first section: sdpMid of media[0], sdpMLineIndex 0.
-  std::string mid = local.media.empty() ? "0" : local.media[0].mid;
+  // belongs to ONE section: the bundle's tagged one, the first mid of
+  // a=group:BUNDLE (RFC 9143 §7.2) — failing that the first section in use.
+  // Not simply media[0]: when we reject the first section (a controller
+  // offering audio before video, and we had no audio), media[0] has port 0,
+  // and the candidates named a section that does not exist on the wire.
+  // libwebrtc let it pass through BUNDLE; a stricter peer need not.
+  std::string mid = "0";
+  int mline = 0;
+  for (size_t i = 0; i < local.media.size(); i++) {
+    const sdp::Media& m = local.media[i];
+    const bool tagged = !local.bundle.empty() && m.mid == local.bundle.front();
+    const bool first_in_use = local.bundle.empty() && !m.rejected();
+    if (tagged || first_in_use) {
+      mid = m.mid;
+      mline = int(i);
+      break;
+    }
+  }
 
   agent_ = std::make_unique<ice::Agent>(loop_, cfg);
   agent_->on_log = [this](const std::string& s) { log("ice: " + s); };
-  agent_->on_candidate = [this, mid](const ice::Candidate& c) {
-    if (on_ice_candidate) on_ice_candidate(IceCandidate{c.to_sdp(), mid, 0, local_params_.ice_ufrag});
+  agent_->on_candidate = [this, mid, mline](const ice::Candidate& c) {
+    if (on_ice_candidate) on_ice_candidate(IceCandidate{c.to_sdp(), mid, mline, local_params_.ice_ufrag});
   };
   agent_->on_gathering_done = [this] {
     if (on_ice_gathering_complete) on_ice_gathering_complete();
