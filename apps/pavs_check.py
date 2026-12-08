@@ -8,6 +8,8 @@
     python3 apps/pavs_check.py --patched    a THROWAWAY copy of the server with our patches
                                             (apps/pavs_patches/, see its README.md)
     python3 apps/pavs_check.py --patch 0001 only the patches whose names start like this
+    python3 apps/pavs_check.py --client ours   push with OUR client (build-cmaf/h2_upload: our TLS 1.3,
+                                            HTTP/2 and HPACK, C1.16-C1.19a) instead of curl
 
 What it does, all in the git-ignored build-cmaf/receivers/:
   1. a Python 3.12 venv with the server's requirements and its Hypercorn patch (the server
@@ -147,6 +149,7 @@ def main():
     ap.add_argument("--clip", default=str(BUILD / "base720.h264"), help="raw H.264 input")
     ap.add_argument("--patched", action="store_true", help="a throwaway copy with all of apps/pavs_patches/")
     ap.add_argument("--patch", action="append", default=[], help="only the patches whose names start with this")
+    ap.add_argument("--client", choices=["curl", "ours"], default="curl", help="who pushes: curl, or our h2_upload")
     args = ap.parse_args()
 
     tool = BUILD / "matter_push_av"
@@ -185,6 +188,7 @@ def main():
         print("server: a throwaway copy with " + ", ".join(p.name for p in patches))
     else:
         print("server: unchanged")
+    print(f"client: {'ours (h2_upload: TLS 1.3, HTTP/2, HPACK)' if args.client == 'ours' else 'curl'}")
 
     # The uploads, as the Matter example makes them.
     for name, opts, _ in CASES:
@@ -215,7 +219,14 @@ def main():
             want_ = expected(name, applied)
             out = run(["curl", "-sS", *tls, "-X", "POST", f"{base}/streams?interface={interface}"]).stdout
             stream = json.loads(out)["id"]
-            push = run([str(REPO / "apps" / "ingest_push.sh"), str(work / name), f"{base}/streams/{stream}/", *tls])
+            if args.client == "ours":
+                push = run([str(BUILD / "h2_upload"), "replay", str(work / name), "127.0.0.1", str(port), "--prefix",
+                            f"/streams/{stream}/", "--tls", "--ca", str(ca), "--cert", str(dev / "dev.pem"),
+                            "--key", str(dev / "dev.key"), "--name", "localhost"])
+                if "TLS FAILED" in push.stdout:
+                    print(push.stdout.strip().splitlines()[-1])
+            else:
+                push = run([str(REPO / "apps" / "ingest_push.sh"), str(work / name), f"{base}/streams/{stream}/", *tls])
             state = json.load(open(work / "server" / "streams" / str(stream) / "stream.json"))
             errors = state.get("error_uploads", [])
             requests = sum(1 for _ in open(work / name / "uploads.txt"))

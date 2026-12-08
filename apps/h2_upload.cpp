@@ -5,7 +5,8 @@
 //       every request of a cmaf_ingest / matter_push_av folder (uploads.txt) —
 //       the HTTP/2 counterpart of ingest_push.sh. In order, each after the
 //       previous one was answered: the upload order is a rule (DASH-IF "segment,
-//       then playlist"; Matter "tracks start after the manifest completed").
+//       then playlist"; Matter "tracks start after the manifest completed"), so it
+//       stops at the first refusal, as ingest_push.sh does.
 //       --parallel: all at once, as far as the server's stream limit allows —
 //       HTTP/2's multiplexing, but the answers then come in any order
 //
@@ -18,7 +19,13 @@
 //       segment. --cancel-at S cancels the segment being sent at S seconds
 //       (RST_STREAM CANCEL) and stops.
 //
-// Tooling, not product. TLS (C1.19) comes next; until then plain TCP on 127.0.0.1.
+// TLS (C1.19a), for both modes:
+//   --tls --ca root.pem [--cert chain.pem --key key.pem] [--name host]
+//       TLS 1.3 with ALPN h2: the server checked against the roots in --ca and
+//       the name --name (default: the address); our certificate (then its
+//       intermediates) and key when given. Without --tls: h2c, prior knowledge.
+//
+// Tooling, not product.
 
 #include <cinttypes>
 #include <cstdio>
@@ -37,6 +44,7 @@
 #include "http2/client.h"
 #include "ingest/ingest.h"
 #include "ingest_tool.h"
+#include "tls_tool.h"
 
 using namespace wr;
 using namespace wr::http2;
@@ -46,19 +54,29 @@ namespace {
 int64_t t0 = 0;
 double since_start() { return double(EventLoop::now_ms() - t0) / 1000.0; }
 
-// The client on a TCP connection, driven by the loop.
+// The client on a TCP connection — through a TLS session when one is given — driven
+// by the loop. HTTP/2 bytes go into TLS, TLS records onto TCP, and back.
 struct Link {
   EventLoop& loop;
   TcpConnection tcp;
   Client client;
   std::string authority;
+  std::unique_ptr<tls::Session> tls;
   Link(EventLoop& l, TcpConnection t, Client::Events ev, const std::string& auth)
       : loop(l), tcp(std::move(t)), client(std::move(ev), 256 * 1024), authority(auth) {}
   void flush() {
     Bytes out = client.take_output();
+    if (tls) {
+      if (!out.empty()) tls->write(out.data(), out.size());
+      out = tls->take_output();
+    }
     if (!out.empty()) tcp.send(out.data(), out.size());
     while (tcp.has_pending() && tcp.flush()) {
     }
+  }
+  void received(const uint8_t* data, size_t size) {
+    if (tls) tls->receive(data, size);  // the plaintext reaches client.receive() through on_data
+    else client.receive(data, size);
   }
   void watch(std::function<void()> on_closed) {
     loop.watch_readable(tcp.fd(), [this, on_closed] {
@@ -71,14 +89,14 @@ struct Link {
           on_closed();
           return;
         }
-        client.receive(buf, size_t(n));
+        received(buf, size_t(n));
         flush();
       }
     });
   }
   hpack::HeaderList headers(const std::string& method, const std::string& path, const std::string& type,
                             const std::vector<std::pair<std::string, std::string>>& extra = {}) const {
-    hpack::HeaderList h = {{":method", method}, {":scheme", "http"}, {":authority", authority}, {":path", path}};
+    hpack::HeaderList h = {{":method", method}, {":scheme", tls ? "https" : "http"}, {":authority", authority}, {":path", path}};
     if (!type.empty()) h.push_back({"content-type", type});
     for (const auto& e : extra) h.push_back({e.first, e.second});
     return h;
@@ -132,7 +150,8 @@ int usage() {
   std::fprintf(stderr,
                "usage: h2_upload replay <out_dir> <ip> <port> [--prefix /p/] [--parallel]\n"
                "       h2_upload live <in.h264> <ip> <port> [--interface cmaf|dash] [--segment-ms N] [--chunk-ms N]\n"
-               "                      [--cancel-at S] [--prefix /p/]\n");
+               "                      [--cancel-at S] [--prefix /p/]\n"
+               "       TLS (either mode): --tls --ca root.pem [--cert chain.pem --key key.pem] [--name host]\n");
   return 2;
 }
 
@@ -146,7 +165,8 @@ int main(int argc, char** argv) {
   std::string prefix = "/", interface = "cmaf";
   uint32_t segment_ms = 2000, chunk_ms = 500;
   double cancel_at = -1;
-  bool parallel = false;
+  bool parallel = false, use_tls = false;
+  std::string ca, cert, key, name;
   for (int i = 5; i < argc; i++) {
     std::string a = argv[i];
     auto value = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -156,6 +176,11 @@ int main(int argc, char** argv) {
     else if (a == "--chunk-ms") chunk_ms = uint32_t(std::atoi(value().c_str()));
     else if (a == "--cancel-at") cancel_at = std::atof(value().c_str());
     else if (a == "--parallel") parallel = true;
+    else if (a == "--tls") use_tls = true;
+    else if (a == "--ca") ca = value();
+    else if (a == "--cert") cert = value();
+    else if (a == "--key") key = value();
+    else if (a == "--name") name = value();
     else return usage();
   }
   if (prefix.empty() || prefix.back() != '/') prefix += "/";
@@ -181,7 +206,30 @@ int main(int argc, char** argv) {
     failed++;
     answered++;
   };
-  Link link(loop, std::move(*tcp), ev, ip + ":" + std::to_string(port));
+  Link link(loop, std::move(*tcp), ev, (name.empty() ? ip : name) + ":" + std::to_string(port));
+  if (use_tls) {
+    tls::Config c;
+    c.role = tls::Role::client;
+    c.server_name = name.empty() ? ip : name;
+    c.alpn = {"h2"};
+    if (!tool::load_pem(c, ca, cert, key)) return 1;
+    tls::Session::Events te;
+    te.on_connected = [&](const tls::Peer& p) {
+      std::printf("%7.3f s  TLS: %s, %s, ALPN %s, server %s, sha-256 %s\n", since_start(), p.version.c_str(), p.cipher_suite.c_str(),
+                  p.alpn.c_str(), p.subject.c_str(), tool::hex_fingerprint(p.fingerprint).c_str());
+    };
+    te.on_data = [&](const uint8_t* d, size_t n) { link.client.receive(d, n); };
+    te.on_failed = [&](tls::Failure f, const std::string& why) {
+      std::printf("%7.3f s  TLS FAILED (%s): %s\n", since_start(), tls::failure_name(f), why.c_str());
+      failed++;
+      link.flush();  // our alert, if any
+      loop.stop();
+    };
+    te.on_closed = [&] { std::printf("%7.3f s  TLS: the server closed (close_notify)\n", since_start()); };
+    link.tls = std::make_unique<tls::Session>(std::move(c), std::move(te));
+    std::string why;
+    if (!link.tls->start(&why)) return std::fprintf(stderr, "TLS: %s\n", why.c_str()), 1;
+  }
   link.client.start();
   link.flush();
   link.watch([&] {
@@ -233,8 +281,13 @@ int main(int argc, char** argv) {
       std::printf("%7.3f s  stream %u: %s %s, %zu bytes\n", since_start(), s, it.method.c_str(), it.path.c_str(), body.size());
       link.flush();
     };
-    // The next request once the previous one is answered (lives as long as the loop runs).
+    // The next request once the previous one is answered (lives as long as the loop runs) —
+    // and none after a refusal: what follows would name what the receiver does not have.
     std::function<void()> step = [&] {
+      if (failed && next < items->size()) {
+        std::printf("stopping after a refused request (%zu of %zu sent)\n", next, items->size());
+        next = items->size();
+      }
       if (answered == sent && next < items->size()) send_next();
       if (next < items->size()) loop.add_timer(2, step);
     };

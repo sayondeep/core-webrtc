@@ -16,6 +16,18 @@
 //
 // and a line "problem: ..." when the receiver accepts something that looks
 // wrong (a jump in a track's decode times).
+//
+// TLS (C1.19a): --tls --cert server.pem --key server.key [--client-ca root.pem]
+//               [--client-cert required|optional|none]
+//   TLS 1.3, ALPN h2. Client certificates (mutual TLS) are checked against
+//   --client-ca. required (the default): asked for in the handshake; a client
+//   that shows none gets 403 for every upload ("no client certificate") — DASH-IF
+//   §5.3's status for authentication, a reason the device can read (an mbedTLS
+//   server's own refusal arrives at the client as an undecryptable alert, see
+//   tests/test_tls.cpp). A certificate that is SHOWN and does not check out ends
+//   the handshake. optional: no certificate, still stored (push_av_server's
+//   behaviour). none: not asked for. Each connection prints the client's
+//   certificate subject and SHA-256 fingerprint.
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -34,6 +46,8 @@
 #include "http2/hpack.h"
 #include "http2/message.h"
 #include "ingest/receiver.h"
+#include "tls/session.h"
+#include "tls_tool.h"
 
 using namespace wr;
 using namespace wr::http2;
@@ -48,6 +62,8 @@ struct Request {
 
 struct Client {
   TcpConnection tcp;
+  std::unique_ptr<tls::Session> tls;
+  bool has_certificate = false;
   std::unique_ptr<Connection> h2;
   hpack::Decoder decoder;
   std::map<uint32_t, Request> requests;
@@ -77,8 +93,15 @@ int main(int argc, char** argv) {
   uint16_t port = 8080;
   std::string out = "received";
   ingest::ReceiverConfig config;
+  bool use_tls = false;
+  std::string cert, key, client_ca, client_cert = "required";
   for (int i = 1; i < argc; i++) {
     if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) out = argv[++i];
+    else if (std::strcmp(argv[i], "--tls") == 0) use_tls = true;
+    else if (std::strcmp(argv[i], "--cert") == 0 && i + 1 < argc) cert = argv[++i];
+    else if (std::strcmp(argv[i], "--key") == 0 && i + 1 < argc) key = argv[++i];
+    else if (std::strcmp(argv[i], "--client-ca") == 0 && i + 1 < argc) client_ca = argv[++i];
+    else if (std::strcmp(argv[i], "--client-cert") == 0 && i + 1 < argc) client_cert = argv[++i];
     else if (std::strcmp(argv[i], "--point") == 0 && i + 1 < argc) {
       std::string p = argv[++i];
       if (p.empty() || p[0] != '/') p = "/" + p;
@@ -86,6 +109,18 @@ int main(int argc, char** argv) {
       config.publishing_points.push_back(p);
     } else port = uint16_t(std::atoi(argv[i]));
   }
+  tls::Config tls_config;
+  if (use_tls) {
+    tls_config.role = tls::Role::server;
+    tls_config.alpn = {"h2"};
+    if (!tool::load_pem(tls_config, client_ca, cert, key)) return 1;
+    if (!tls_config.identity) return std::fprintf(stderr, "--tls needs --cert and --key\n"), 1;
+    if (client_cert != "none" && tls_config.trust_roots.empty())
+      return std::fprintf(stderr, "client certificates need --client-ca (or --client-cert none)\n"), 1;
+    // required and optional both ASK in the handshake; required answers 403 without one.
+    tls_config.client_auth = client_cert == "none" ? tls::ClientAuth::none : tls::ClientAuth::optional;
+  }
+  const bool require_certificate = use_tls && client_cert == "required";
   ingest::Receiver receiver(config);
   size_t problems_seen = 0;
 
@@ -95,7 +130,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "cannot listen on 127.0.0.1:%u\n", port);
     return 1;
   }
-  std::printf("DASH-IF ingest receiver (HTTP/2, h2c) on http://127.0.0.1:%u/, storing into %s/\n", port, out.c_str());
+  std::printf("DASH-IF ingest receiver (HTTP/2, %s) on %s://127.0.0.1:%u/, storing into %s/\n", use_tls ? "TLS" : "h2c",
+              use_tls ? "https" : "http", port, out.c_str());
+  if (use_tls) std::printf("  client certificates: %s\n", client_cert.c_str());
   for (const std::string& p : config.publishing_points) std::printf("  publishing point %s\n", p.c_str());
   std::map<int, std::unique_ptr<Client>> clients;
 
@@ -105,6 +142,10 @@ int main(int argc, char** argv) {
   };
   auto flush = [&](Client& c) {
     Bytes bytes = c.h2->take_output();
+    if (c.tls) {
+      if (!bytes.empty()) c.tls->write(bytes.data(), bytes.size());  // before the handshake ends: waits
+      bytes = c.tls->take_output();
+    }
     if (!bytes.empty()) c.tcp.send(bytes.data(), bytes.size());
     if (c.tcp.has_pending()) loop.watch_writable(c.tcp.fd(), [&c] { c.tcp.flush(); });
   };
@@ -123,7 +164,13 @@ int main(int argc, char** argv) {
           cp->requests.erase(stream);
           return;
         }
-        ingest::Verdict v = receiver.handle(r.info.method, r.info.path, r.content_type, r.body);
+        ingest::Verdict v;
+        if (require_certificate && !cp->has_certificate) {
+          v.status = 403;  // DASH-IF §5.3: authentication
+          v.reason = "no client certificate";
+        } else {
+          v = receiver.handle(r.info.method, r.info.path, r.content_type, r.body);
+        }
         const std::string file = out + "/" + v.path;
         if (v.action == ingest::Verdict::Action::store && !write_file(file, r.body)) v.status = 500, v.reason = "cannot write " + file;
         if (v.action == ingest::Verdict::Action::remove) {
@@ -186,6 +233,26 @@ int main(int argc, char** argv) {
         return s;
       }());
       c->h2->start();
+      if (use_tls) {
+        tls::Session::Events te;
+        const std::string from = c->tcp.peer().to_string();
+        te.on_connected = [cp, from](const tls::Peer& p) {
+          cp->has_certificate = p.has_certificate;
+          std::printf("TLS from %s: %s, %s, ALPN %s, client %s\n", from.c_str(), p.version.c_str(), p.cipher_suite.c_str(),
+                      p.alpn.c_str(), p.has_certificate ? (p.subject + ", sha-256 " + tool::hex_fingerprint(p.fingerprint)).c_str()
+                                                        : "without a certificate");
+        };
+        te.on_data = [cp](const uint8_t* d, size_t n) { cp->h2->receive(d, n); };
+        te.on_failed = [from](tls::Failure f, const std::string& why) {
+          std::printf("TLS from %s FAILED (%s): %s\n", from.c_str(), tls::failure_name(f), why.c_str());
+        };
+        c->tls = std::make_unique<tls::Session>(tls_config, std::move(te));
+        std::string why;
+        if (!c->tls->start(&why)) {
+          std::printf("TLS: %s\n", why.c_str());
+          continue;
+        }
+      }
       const int fd = c->tcp.fd();
       clients[fd] = std::move(c);
       flush(*cp);
@@ -196,8 +263,14 @@ int main(int argc, char** argv) {
           long n = cl.tcp.recv(buf, sizeof buf);
           if (n == TcpConnection::kWouldBlock) break;
           if (n <= 0) return drop(fd);
-          cl.h2->receive(buf, size_t(n));
+          if (cl.tls) cl.tls->receive(buf, size_t(n));
+          else cl.h2->receive(buf, size_t(n));
           flush(cl);
+          if (cl.tls && cl.tls->failed()) {  // our alert is out: close
+            while (cl.tcp.has_pending() && cl.tcp.flush()) {
+            }
+            return drop(fd);
+          }
           if (cl.h2->closed()) {
             while (cl.tcp.has_pending() && cl.tcp.flush()) {
             }

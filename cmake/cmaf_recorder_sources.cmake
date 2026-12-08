@@ -49,6 +49,8 @@ set(CMAF_RECORDER_SOURCES
   src/http2/client.cpp
   # C1.18c — a DASH-IF receiving entity's checks (sans I/O)
   src/ingest/receiver.cpp
+  # C1.19a — TLS sessions (mbedTLS), sans I/O
+  src/tls/session.cpp
 )
 
 # Matter's Push AV, an example on top of the library (C1.15e): its own target
@@ -78,6 +80,7 @@ set(CMAF_RECORDER_TEST_SOURCES
   tests/test_http2_streams.cpp
   tests/test_http2_client.cpp
   tests/test_receiver.cpp
+  tests/test_tls.cpp
   # the example's adapter, tested like the rest (see CMAF_MATTER_SOURCES)
   examples/matter_push_av/matter_push_av.cpp
 )

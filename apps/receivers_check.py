@@ -21,6 +21,8 @@ What must hold:
   ours — every case, sent by h2_upload replay over HTTP/2: every upload accepted, no problem
     reported, the stored tree byte-identical to ours (so to nagare's), and for Interface-1 the
     stored track decoding to livesim2's frames.
+  ours over TLS (C1.19a) — the same cases over TLS 1.3 with a client certificate (test set from
+    apps/gen_test_certs.py): the same trees; without a client certificate every upload 403.
   invalid uploads — a segment before its header, a wrong content type, a truncated segment, a
     '..' path, an unreadable MPD, an unknown extension: ours must answer what DASH-IF §5.3 says
     (412, 415, 400, 403, 400, 415); what livesim2 and nagare answer is printed beside it — a
@@ -288,6 +290,33 @@ volumes:
             log.close()
         problems = [l for l in (CHECK / "ours.log").read_text().splitlines() if l.startswith("problem:")]
         check(not problems, f"no problem reported ({len(problems)})")
+
+        print("== ours over TLS 1.3 (h2_receiver --tls, client certificates required)")
+        certs = CHECK / "tls"
+        must(run([sys.executable, "-I", str(REPO / "apps" / "gen_test_certs.py"), "--pem", str(certs)]), "gen_test_certs")
+        port = free_port()
+        log = open(CHECK / "ours_tls.log", "w")
+        tls_proc = subprocess.Popen([str(BUILD / "h2_receiver"), str(port), "--out", str(CHECK / "ours_tls"), "--point", "/up/",
+                                     "--tls", "--cert", str(certs / "ec_server.pem"), "--key", str(certs / "ec_server.key"),
+                                     "--client-ca", str(certs / "ec_root.pem")], stdout=log, stderr=subprocess.STDOUT)
+        client_tls = ["--tls", "--ca", str(certs / "ec_root.pem"), "--name", "ingest.test"]
+        identity = ["--cert", str(certs / "client_chain.pem"), "--key", str(certs / "client.key")]
+        try:
+            time.sleep(0.5)
+            for case in ("i1_plain", "i1_gap", "i1_chunks", "hls_every", "hls_ends", "dash_every", "dash_ends",
+                         "matter_hls", "matter_hls_two"):
+                r = run([str(BUILD / "h2_upload"), "replay", str(CHECK / "in" / case), "127.0.0.1", str(port),
+                         "--prefix", f"/up/{case}/", *client_tls, *identity])
+                same = run(["diff", "-r", str(CHECK / "in" / case / "tree"), str(CHECK / "ours_tls" / "up" / case)]).returncode == 0
+                check(r.returncode == 0 and "TLSv1.3" in r.stdout and same, f"{case}: accepted over TLS 1.3, stored tree byte-identical")
+            r = run([str(BUILD / "h2_upload"), "replay", str(CHECK / "in" / "i1_plain"), "127.0.0.1", str(port),
+                     "--prefix", "/up/nocert/", *client_tls])
+            check(r.returncode != 0 and ": 403" in r.stdout and not (CHECK / "ours_tls" / "up" / "nocert").exists(),
+                  "without a client certificate: 403, nothing stored")
+        finally:
+            tls_proc.terminate()
+            tls_proc.wait()
+            log.close()
 
         print("== invalid uploads (DASH-IF §5.3)")
         def theirs(base):
