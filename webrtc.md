@@ -991,6 +991,7 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - Python's TLS sends session tickets; mbedTLS answers the read that meets one with WANT_READ and expects another call. "Nothing to read" left the server's answers behind the ticket: the uploads stopped, the next write failed, and a re-entrant path used the lost session. Our own server never sends tickets — now a test server does (two, like OpenSSL).
 - A crash in someone else's code can still be found from the ELF: the dead endpoint's cleared vtable, its pool slot in the registers, the race in the source. Nothing upstream fixes it (805 commits checked, adversarially verified); an atomic reference count did — 0 crashes in the next ten tests.
 - 7 tests, 203 for the recorder on the Mac (`-Werror`, ASan + UBSan); the camera app on the P4: 9/10 TC_PAVST tests, a 10 s clip accepted by push_av_server and played in dash.js.
+- A fix in someone else's tree is only real if a clean checkout gets it too: the SDK patch lives in `esp32/patches/` (the explanation at the top of the patch file, `apply.sh` applies it once and refuses an SDK it was not made for).
 ---
 
 ## Concept coverage — every WebRTC concept, and where you build it

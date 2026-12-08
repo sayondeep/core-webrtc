@@ -1,0 +1,126 @@
+Inet endpoints: an atomic reference count (fixes Matter-over-TCP crashes on a dual-core ESP32-P4)
+
+For connectedhomeip as esp-matter uses it: 99a81bd32 (esp-matter 427fce1b7). Not fixed upstream as of
+master e53a1316f6b (2026-12-08). Apply with esp32/patches/apply.sh.
+
+The crash: "Instruction access fault", MEPC=0, in TCPBase::FindInUseConnection (TCP.cpp:191,
+conn.mEndPoint->GetPeerInfo) or TCPEndPoint::DriveSending (DriveSendingImpl). TCPBase held a
+connection that was InUse and connected while its lwIP endpoint had been destroyed (the destroyed
+object's vtable is the all-zero base table, its pool slot was in the registers).
+
+The cause: TCPEndPointImplLwIP's callbacks on the lwIP thread call ep->Ref() (LwIPHandleDataReceived,
+LwIPHandleDataSent, LwIPHandleError, LwIPHandleIncomingConnection) while the CHIP thread calls
+Unref() for the previous event. The count was a plain uint32_t: the two read-modify-writes, on two
+cores, lose updates; the count reaches 0 one event early and the endpoint is freed under TCPBase.
+(UDP already keeps its lwIP-side count in a separate std::atomic_int.)
+
+The change: ReferenceCountedProtected accepts std::atomic<T> as CounterType (Ref/Unref then do ONE
+atomic read-modify-write and check the value it replaced); EndPointBasis uses std::atomic<uint32_t>.
+Only TCP and UDP endpoints change. On the P4 both compile to amoadd.w.aqrl.
+
+Measured (CoreRTC C1.25a, TC_PAVST_2_x on the P4): before, a crash about every third test; after, ten
+tests and no crash.
+
+diff --git a/src/inet/EndPointBasis.h b/src/inet/EndPointBasis.h
+index 55ff6f00a..86ea70ccb 100644
+--- a/src/inet/EndPointBasis.h
++++ b/src/inet/EndPointBasis.h
+@@ -49,8 +49,14 @@ class EndPointHandle;
+ /**
+  * Base class of internet transport endpoint classes. Guarded by EndPointManager::CreateEndPoint to guarantee proper ref-counting.
+  */
++// CoreRTC (local patch): an ATOMIC reference count. With lwIP, the lwIP thread calls Ref() in its TCP
++// callbacks (TCPEndPointImplLwIP.cpp: LwIPHandleDataReceived/DataSent/Error/IncomingConnection) while the
++// CHIP thread calls Unref() for the previous event; a plain counter loses updates between the two cores,
++// reaches 0 one event early and frees an endpoint TCPBase still uses (seen on an ESP32-P4: calls through a
++// cleared vtable in TCPBase::FindInUseConnection / TCPEndPoint::DriveSending).
+ template <typename EndPointType>
+-class DLL_EXPORT EndPointBasis : public ReferenceCountedProtected<EndPointType, EndPointDeletor<EndPointType>>
++class DLL_EXPORT EndPointBasis
++    : public ReferenceCountedProtected<EndPointType, EndPointDeletor<EndPointType>, 0, std::atomic<uint32_t>>
+ {
+ public:
+     using EndPoint = EndPointType;
+diff --git a/src/lib/core/ReferenceCounted.h b/src/lib/core/ReferenceCounted.h
+index 18f8c2705..fc6aa9684 100644
+--- a/src/lib/core/ReferenceCounted.h
++++ b/src/lib/core/ReferenceCounted.h
+@@ -49,6 +49,20 @@ public:
+ template <typename T>
+ class ReferenceCountedPtr;
+ 
++namespace internal {
++// CoreRTC (local patch): the value type of a reference counter that may be std::atomic<T>.
++template <typename T>
++struct RefCountValue
++{
++    using type = T;
++};
++template <typename T>
++struct RefCountValue<std::atomic<T>>
++{
++    using type = T;
++};
++} // namespace internal
++
+ /**
+  * Like ReferenceCounted but with protected visibility of reference count management.
+  * Use ReferenceCountedPtr<T> to automatically increment/decrement the ref count.
+@@ -58,12 +72,19 @@ class ReferenceCountedPtr;
+  * immediately wrap it in a `ReferenceCountedPtr` before exposing it to callers, which
+  * will increment the count to 1.
+  */
++//
++// CoreRTC (local patch): CounterType may be std::atomic<T> — for objects whose count is changed from two
++// threads (Inet endpoints: the lwIP thread takes a reference in its callbacks, the CHIP thread drops it).
++// Each Ref()/Unref() is then ONE atomic read-modify-write, and the checks look at the value it replaced.
++// With a plain counter the behaviour is as before.
+ template <class Subclass, class Deletor, int kInitRefCount = 0, typename CounterType = uint32_t>
+ class ReferenceCountedProtected
+ {
++    using ValueType = typename internal::RefCountValue<CounterType>::type;
++
+ public:
+     /** Get the current reference counter value */
+-    CounterType GetReferenceCount() const { return mRefCount; }
++    ValueType GetReferenceCount() const { return mRefCount; }
+ 
+ protected:
+     friend class ReferenceCountedPtr<Subclass>;
+@@ -71,12 +92,12 @@ protected:
+     /** Adds one to the usage count of this class */
+     Subclass * Ref()
+     {
++        const ValueType previous = mRefCount++;
+         if constexpr (kInitRefCount)
+         {
+-            VerifyOrDie(mRefCount > 0);
++            VerifyOrDie(previous > 0);
+         }
+-        VerifyOrDie(mRefCount < std::numeric_limits<CounterType>::max());
+-        ++mRefCount;
++        VerifyOrDie(previous < std::numeric_limits<ValueType>::max());
+ 
+         return static_cast<Subclass *>(this);
+     }
+@@ -87,16 +108,17 @@ protected:
+      */
+     void Unref()
+     {
+-        VerifyOrDie(mRefCount != 0);
++        const ValueType previous = mRefCount--;
++        VerifyOrDie(previous != 0);
+ 
+-        if (--mRefCount == 0)
++        if (previous == 1)
+         {
+             Deletor::Release(static_cast<Subclass *>(this));
+         }
+     }
+ 
+ private:
+-    CounterType mRefCount = kInitRefCount;
++    CounterType mRefCount{ kInitRefCount };
+ };
+ 
+ /**
