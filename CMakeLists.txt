@@ -127,6 +127,7 @@ add_library(wr_signaling STATIC
   src/http/http.cpp
   src/ws/websocket.cpp
   src/ws/server.cpp
+  src/ws/client.cpp        # Step R4a: the client side (handshake, masking), sans I/O
   src/harness/ws_signaling.cpp
   # Step R2 — AWS Signature Version 4, for the KVS signaling service (RainMaker camera)
   src/aws/sigv4.cpp
@@ -249,6 +250,7 @@ add_executable(tests
   tests/test_camera_source.cpp
   tests/test_sigv4.cpp
   tests/test_kvs_control.cpp
+  tests/test_ws_client.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )

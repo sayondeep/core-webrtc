@@ -46,6 +46,9 @@ class WebServer {
   WebServer(EventLoop& loop, Handlers handlers) : loop_(loop), h_(std::move(handlers)) {}
 
   bool listen(uint16_t port);
+  // The port actually listened on: after listen(0), the one the OS picked
+  // (Step R4a: tests use it, so parallel test runs never fight over a port).
+  uint16_t port() const { return listener_.local_addr().port(); }
 
   // Send one WebSocket message to a client. False if the client is gone.
   bool ws_send(ClientId id, const std::string& payload, bool is_text = true);

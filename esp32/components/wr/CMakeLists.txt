@@ -13,6 +13,7 @@ idf_component_register(
     ${WR_ROOT}/src/http/http.cpp
     ${WR_ROOT}/src/ws/websocket.cpp
     ${WR_ROOT}/src/ws/server.cpp
+    ${WR_ROOT}/src/ws/client.cpp           # Step R4a: WebSocket client side
     ${WR_ROOT}/src/sdp/sdp.cpp
     ${WR_ROOT}/src/sdp/negotiate.cpp
     ${WR_ROOT}/src/ice/credentials.cpp
