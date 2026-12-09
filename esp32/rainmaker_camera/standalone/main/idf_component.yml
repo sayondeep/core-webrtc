@@ -5,7 +5,9 @@ dependencies:
     version: ">=5.4.0"
   espressif/esp_rainmaker:
     version: ">=1.0"
-    override_path: ../../../../components/esp_rainmaker
+    # CoreRTC: the esp-rainmaker checkout this example was copied from
+    # (examples/camera/standalone), at RMAKER_PATH.
+    override_path: ${RMAKER_PATH}/components/esp_rainmaker
   espressif/button:
     version: "^4.1.4"
   espressif/json_parser:
@@ -19,42 +21,24 @@ dependencies:
   espressif/rmaker_app_insights:
     version: "*"
 
-  # Components from KVS SDK
-  esp_webrtc_utils:
-    path: ${KVS_SDK_PATH}/components/esp_webrtc_utils
-    version: "*"
-  app_webrtc:
-    path: ${KVS_SDK_PATH}/components/app_webrtc
-    version: "*"
-  kvs_webrtc:
-    path: ${KVS_SDK_PATH}/components/kvs_webrtc
-    version: "*"
-  media_stream:
-    path: ${KVS_SDK_PATH}/components/media_stream
-    version: "*"
+  # CoreRTC: no components from the KVS SDK (esp_webrtc_utils, app_webrtc,
+  # kvs_webrtc, media_stream, slave_flasher, the P4-EYE BSP). The WebRTC stack
+  # and its KVS signaling client come from this repository (Steps R2-R5).
+
   espressif/esp_hosted:
-    version: "3.1.0"
+    # CoreRTC: esp-hosted-mcu v2.13.1 checked out at ESP_HOSTED_PATH, in a
+    # folder named esp_hosted (an override takes the folder's name), instead of
+    # the registry's 3.1.0. It must match the C5's slave firmware (esp32/c5_slave,
+    # 2.13.1), as in esp32/matter_camera.
+    override_path: ${ESP_HOSTED_PATH}
+    version: "*"
     rules:
       - if: "target in [esp32p4]"
   espressif/esp_wifi_remote:
-    version: ">=1.3.1"
-    rules:
-      - if: "target in [esp32p4]"
-  # Use the local P4-EYE BSP from the KVS SDK: it does the board-specific
-  # camera bring-up (XCLK allocate/start, sensor reset + enable pins) that the
-  # stock registry BSP omits — without it the OV2710 gets no master clock and
-  # never ACKs on SCCB ("Get sensor ID failed" -> session comes up audio-only).
-  espressif/esp32_p4_eye:
-    version: "*"
-    override_path: ${KVS_SDK_PATH}/examples/common_components/esp32_p4_eye
-    matches:
-      - if: $CONFIG{ESP32_P4_EYE} == 1 && $CONFIG{BSP_SELECT_GLIB_SEL} == 1
-
-  # Host-side flasher for the on-board co-processor (C6/C5). Enabled by the
-  # P4 board overlays (p4_eye / p4x_eye / p4_c5_core_board) that ship the
-  # slave image in a 'slave' SPIFFS partition; a no-op when disabled.
-  slave_flasher:
-    path: ${KVS_SDK_PATH}/components/slave_flasher
+    # CoreRTC: esp-wifi-remote at tag wifi_remote-v1.6.5
+    # (components/esp_wifi_remote) at ESP_WIFI_REMOTE_PATH, as in
+    # esp32/matter_camera.
+    override_path: ${ESP_WIFI_REMOTE_PATH}
     version: "*"
     rules:
       - if: "target in [esp32p4]"

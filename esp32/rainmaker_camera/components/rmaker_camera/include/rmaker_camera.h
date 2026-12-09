@@ -21,30 +21,6 @@ extern "C" {
 #define ESP_RMAKER_PARAM_CHANNEL "esp.param.channel"
 
 /**
- * @brief Optional initialization callback function type
- *
- * This callback is called during rmaker_webrtc_camera_init() to allow
- * mode-specific initialization (e.g., work queue setup, sleep command registration).
- *
- * @param user_data User data passed during config setup
- * @return 0 on success, non-zero on failure
- */
-typedef int (*rmaker_webrtc_camera_init_callback_t)(void *user_data);
-
-/**
- * @brief Configuration structure for WebRTC camera initialization
- */
-typedef struct {
-    void *peer_connection_if;                          /*!< Required: Peer connection interface implementation (opaque handle) */
-    void *video_capture;                                /*!< Optional: Video capture interface (NULL for signaling-only mode) */
-    void *audio_capture;                                /*!< Optional: Audio capture interface (NULL for signaling-only mode) */
-    void *video_player;                                 /*!< Optional: Video player interface (NULL for signaling-only mode) */
-    void *audio_player;                                 /*!< Optional: Audio player interface (NULL for signaling-only mode) */
-    rmaker_webrtc_camera_init_callback_t init_callback; /*!< Optional: Mode-specific initialization callback */
-    void *init_callback_user_data;                      /*!< Optional: User data passed to init_callback */
-} rmaker_webrtc_camera_config_t;
-
-/**
  * @brief Create a RainMaker camera device with name and channel parameters
  *
  * This function creates a camera device and automatically adds the name
@@ -57,14 +33,14 @@ typedef struct {
 esp_rmaker_device_t *esp_rmaker_camera_device_create(const char *dev_name, void *priv_data);
 
 /**
- * @brief Initialize and start the WebRTC stack
+ * @brief CoreRTC: start the camera's side of the KVS signaling service
  *
- * This function initializes the WebRTC stack with RainMaker credentials
- * and starts the WebRTC application in a separate task.
- *
- * @param config Configuration structure containing peer connection and media interfaces
+ * In place of the KVS SDK's rmaker_webrtc_camera_init(). Step R1: fetches the
+ * channel name, the AWS region and temporary AWS credentials from RainMaker,
+ * and logs their shape (never their values). Call after the network is up and
+ * the time is set. Blocks up to ~10 s.
  */
-void rmaker_webrtc_camera_init(rmaker_webrtc_camera_config_t *config);
+void rmaker_corertc_camera_init(void);
 
 #ifdef __cplusplus
 }

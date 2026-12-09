@@ -1,0 +1,93 @@
+#
+# CoreRTC: the ESP32-P4 + C5 core board (esp32/boards/esp32p4_c5_core_board.defaults)
+# for the RainMaker camera, with CoreRTC instead of the KVS SDK. Layered on top
+# of the example's sdkconfig.defaults + sdkconfig.defaults.esp32p4 and CoreRTC's
+# shared files; overrides only this board's deltas. (The example's own
+# sdkconfig.defaults.p4_c5_core_board.esp32p4 is for esp-hosted 3.x and the
+# KVS SDK's slave_flasher, and is not used.)
+#
+# Build with IDF 6.2, and RMAKER_PATH, ESP_HOSTED_PATH, ESP_WIFI_REMOTE_PATH
+# exported (see main/idf_component.yml):
+#   idf.py -B build_p4_c5 -D SDKCONFIG=sdkconfig.esp32p4_c5_core_board \
+#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;../../psram.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
+#     set-target esp32p4 build
+#
+# The C5 runs esp-hosted slave firmware 2.13.1 with Wi-Fi AND the Bluetooth LE
+# controller (HCI over SDIO), using its PSRAM: esp32/c5_slave, see esp32/README.md.
+#
+
+#
+# The P4 on this board is revision v3.2. The example's P4 file selects the
+# pre-v3 silicon (ESP32P4_SELECTS_REV_LESS_V3), whose image a v3 chip refuses.
+#
+# CONFIG_ESP32P4_SELECTS_REV_LESS_V3 is not set
+
+#
+# 16 MB flash. The example's 16 MB table (partitions.16mb.csv: two 3.2 MB app
+# slots) is kept as it is; its 'slave' partition, for the KVS SDK's
+# slave_flasher, stays unused.
+#
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.16mb.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.16mb.csv"
+
+#
+# esp_hosted 2.13.1 to the C5 over SDIO slot 1, 4-bit: the same pins as every
+# CoreRTC app on this board. (The example's P4 file sets esp-hosted 3.x names
+# and the Function EV board's pins; 2.13 ignores them.)
+#
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
+CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_BUS_WIDTH=4
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=51
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=50
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=49
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=48
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=53
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=52
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+
+#
+# Bluetooth LE for provisioning: NimBLE host on the P4, the controller on the
+# C5, HCI through esp-hosted (VHCI), as in esp32/matter_camera.
+#
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_CONTROLLER_DISABLED=y
+CONFIG_BT_NIMBLE_TRANSPORT_UART=n
+CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
+CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+
+#
+# PSRAM and FreeRTOS tick as on every CoreRTC app on this board; PSRAM for
+# plain malloc/new (CoreRTC's frames and queues; psram.defaults keeps 128 KiB
+# internal for DMA).
+#
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_FREERTOS_HZ=1000
+
+#
+# The P4 -> C5 send queue and the A-MPDU TX window, as measured for live video
+# in esp32/matter_camera (sdkconfig.defaults.esp32p4_c5_core_board there).
+#
+CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=64
+CONFIG_WIFI_RMT_TX_BA_WIN=16
+
+#
+# GCM in software: the P4's hardware AES-GCM (IDF 6.2) sometimes leaves a short
+# decryption undecrypted while the tag still verifies (found by the Push AV
+# line, see esp32/matter_camera). TLS to AWS and our DTLS both use AES-GCM.
+#
+# CONFIG_MBEDTLS_HARDWARE_GCM is not set
+
+#
+# FreeRTOS run-time statistics, for the CPU report CoreRTC prints.
+#
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

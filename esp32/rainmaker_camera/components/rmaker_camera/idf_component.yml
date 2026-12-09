@@ -5,38 +5,8 @@ dependencies:
   espressif/json_parser:
     version: "~2.0.0"
 
-  # Common dependencies
-  esp_webrtc_utils:
-    path: ${KVS_SDK_PATH}/components/esp_webrtc_utils
-    version: "*"
-
-  app_webrtc:
-    path: ${KVS_SDK_PATH}/components/app_webrtc
-    version: "*"
-
-  kvs_signaling:
-    path: ${KVS_SDK_PATH}/components/signaling/kvs_signaling
-    version: "*"
-
-  # Split mode dependencies
-  espressif/esp_hosted:
-    version: "3.1.0"
-    rules:
-      - if: "target in [esp32c6, esp32c5]"
-
-  signaling_bridge_adapter:
-    path: ${KVS_SDK_PATH}/components/signaling_bridge_adapter
-    version: "*"
-    rules:
-      - if: "target in [esp32c6, esp32c5]"
-
-  # Standalone mode dependencies
-  kvs_webrtc:
-    path: ${KVS_SDK_PATH}/components/kvs_webrtc
-    version: "*"
-    rules:
-      - if: "target not in [esp32c6, esp32c5]"
-
-  media_stream:
-    path: ${KVS_SDK_PATH}/components/media_stream
-    version: "*"
+  # CoreRTC: no KVS SDK components (esp_webrtc_utils, app_webrtc, kvs_signaling,
+  # signaling_bridge_adapter, kvs_webrtc, media_stream), and no esp_hosted 3.1.0
+  # for split mode (signaling on the C6/C5): this copy serves the standalone
+  # example only. What is left here is RainMaker's: the camera device with its
+  # channel parameter, and the AWS credentials for the KVS signaling service.

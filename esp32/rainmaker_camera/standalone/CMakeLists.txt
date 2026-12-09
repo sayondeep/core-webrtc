@@ -1,15 +1,20 @@
 cmake_minimum_required(VERSION 3.5)
 
-# Set KVS_SDK_PATH if not already set in environment
-if(NOT DEFINED ENV{KVS_SDK_PATH})
-    message(FATAL_ERROR "KVS_SDK_PATH not set in environment. Please set KVS_SDK_PATH to your local clone of esp-port-for-amazon-kvs-sdk")
-endif()
+# CoreRTC: no KVS SDK. Instead of KVS_SDK_PATH, the example needs the
+# esp-rainmaker checkout it came from (for components/esp_rainmaker), and the
+# esp-hosted / esp-wifi-remote checkouts every CoreRTC app on this board uses
+# (see main/idf_component.yml).
+foreach(path_var RMAKER_PATH ESP_HOSTED_PATH ESP_WIFI_REMOTE_PATH)
+    if(NOT DEFINED ENV{${path_var}})
+        message(FATAL_ERROR "${path_var} not set in environment (see main/idf_component.yml)")
+    endif()
+endforeach()
 
 set(PROJECT_VER "1.0")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 set(COMPONENTS main)
 project(standalone_camera)
 
-# P4 slave-enabled overlays (p4_eye/p4x_eye/p4_c5) flash the C6/C5 at boot.
-# The KVS SDK's slave_flasher component packs target-firmware/ into the 'slave'
-# SPIFFS partition, and fails the build if an image is missing.
+# CoreRTC: no slave_flasher. On the P4 + C5 core board the C5 is flashed over
+# its own USB port (esp32/c5_slave), so target-firmware/ and the 'slave'
+# partition are unused.

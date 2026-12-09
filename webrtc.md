@@ -426,6 +426,25 @@ Read: H.264 spec (ITU-T H.264) §7.3–7.4, §9.1, Annex A, Annex B · RFC 6184 
 | **51** | Matter **out-of-home**: ICEServers and ICETransportPolicy from the command (Step 48's TURN client, `turns:` checked against the CAID root), with `matterjs-camera-viewer` on another network | 🎉 **A Matter camera viewed from outside the home** |
 | **52** | Compare with esp-matter camera (KVS) on the same P4: module map, flash/RAM/PSRAM, time-to-first-frame | Numbers in Log |
 
+## A15 — RainMaker camera, no KVS code  *(started 2026-12-09)*
+
+esp-rainmaker's `examples/camera/standalone` on the P4 + C5 core board (`esp32/rainmaker_camera`, copied
+verbatim in 7381570), with **our stack only** (user decision: "dont use KVS at all"). The RainMaker app finds
+the camera through Amazon's **KVS signaling service** (channel `esp-v1-<node id>`), so that cloud service
+stays; the camera's client for it is ours. It belongs to the signaling side (no WebRTC code), so it could
+later run on the C5, as signaling does in the KVS port's split mode.
+
+| # | Build | Read | ✅ Done when |
+|---|---|---|---|
+| **R1** ✅ | The example without any KVS SDK component; board adaptation only (IDF 6.2, esp-hosted 2.13.1 to match the C5, BLE controller started the 2.13 way); channel, region and temporary AWS credentials from RainMaker | esp-rainmaker `rmaker_camera` | Provisioned and claimed from the app; the credentials' shape logged |
+| **R2** | AWS Signature Version 4: canonical request, string to sign, the four-HMAC signing key | AWS SigV4 docs, the published SigV4 test suite | Amazon's test cases pass on the Mac and the P4 |
+| **R3** | HTTPS client (our TLS client, moved below `wr`) and the control-plane calls: describe the channel, its endpoints as `MASTER`, the ICE servers | KVS `DescribeSignalingChannel`, `GetSignalingChannelEndpoint`, `GetIceServerConfig` | The P4 logs the channel ARN, the WSS endpoint and its TURN servers |
+| **R4** | Secure WebSocket client (client-side masking) with a SigV4-presigned URL; KVS's JSON messages (base64 payloads, `senderClientId`) | RFC 6455 §5.3, KVS signaling WebSocket API | The app's `SDP_OFFER` in the P4 log |
+| **R5** | KVS messages ↔ `pc::Message`, one session per viewer; answer and trickled candidates back | — | 🎉 **Live view in the RainMaker app** (phone on the same network) |
+| **R6** | Renew credentials before expiry (1 h), reconnect the WebSocket, refresh ICE servers; compare with the KVS build | — | Hours of uptime; flash/RAM/time to first frame next to KVS |
+
+Out of home needs the KVS TURN servers: Step 48.
+
 ---
 
 # Track B — Required plug-ins: every remaining WebRTC concept
@@ -1669,3 +1688,12 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **Look at what the other side sends.** The camera now logs the offer line by line, the ICE servers' URLs (SmartThings: its own TURN server; never the username or credential) and the transport policy.
 - **A frozen first frame was the audio, not the video.** SmartThings offers audio (sendrecv, Opus first) and video (recvonly, H.264 at level 3.1 only). We rejected the audio section: the picture showed 3 frames and stopped. Wrong guesses first: the level (720p at 3.1 froze the same, and SmartThings plays 1080p at 4.1 because of `level-asymmetry-allowed=1`) and the SPS (checked with `ffmpeg -bsf:v trace_headers`: fine). The phone's log (`adb logcat`) settled it: libwebrtc decoded and rendered 30 fps, but the app's player (`order: audio/video`) stopped feeding its view. KVS on this board has no microphone either, yet always accepts audio and sends nothing. So do we now: Opus, send only, the video's stream id and CNAME, no packets until Step 42.
 - **The lesson:** a controller is an app, not only a WebRTC stack. Its player may rely on parts of the SDP that a browser ignores. When the network side looks right, read the client's log.
+
+### R1 — The RainMaker camera without KVS: provisioning, claim, credentials
+- **The camera is set up from the RainMaker app with no KVS code in it.** esp-rainmaker's camera example (`esp32/rainmaker_camera`, copied verbatim first) with every KVS SDK component removed: `esp_webrtc_utils`, `app_webrtc`, `kvs_webrtc`, `media_stream`, `slave_flasher` and `rmaker_camera`'s `kvs_signaling`. On the new P4 + C5 board: Bluetooth provisioning through the C5, assisted claiming, Wi-Fi on 5 GHz, MQTT to AWS IoT (us-east-1), the camera linked to the user's account.
+- **Two meanings of "KVS".** The KVS WebRTC **SDK** is code on the camera: gone. The KVS **signaling service** is Amazon's cloud relay for offers, answers and candidates: it stays, because the RainMaker app opens the camera's channel `esp-v1-<node id>` there. Our own client for it comes in R2–R4, as Matter carried the signaling in Step 39.
+- **What the camera needs for that service, all from RainMaker:** the channel name, the region (from the node's credential endpoint), and temporary AWS credentials for the role `esp-videostream-v1-NodeRole`: a 20-byte access key, a 40-byte secret key, a 968-byte session token, **valid for 1 hour**. Logged by shape only: anyone holding them can act as this camera on the channel until they expire.
+- **The time comes first.** AWS refuses a signed request whose clock is off by more than a few minutes, so the camera waits for SNTP (3 s here) before asking.
+- **Board adaptation, nothing else.** The example ships esp-hosted 3.1.0 and the KVS SDK's `slave_flasher` (the P4 flashes the C5 from a partition at boot). Here the C5 keeps the esp-hosted 2.13.1 firmware every CoreRTC app uses (`esp32/c5_slave`, flashed over the C5's own USB), so the P4 uses 2.13.1 too, through `ESP_HOSTED_PATH` as in `matter_camera`. 2.13 names its Kconfig options differently, so the example's 3.x blocks compile to nothing and 2.13's calls stand next to them: `esp_hosted_connect_to_slave()` before Wi-Fi, and the C5's BLE controller started by hand (`esp_hosted_bt_controller_init` / `enable`) before BLE provisioning. The example's P4 settings select pre-v3 silicon; this board's P4 is v3.2, so the board file turns that off.
+- **A removed component can take an unrelated dependency with it.** `sleep_command.c` got `esp_console.h` through the KVS components; without them it names `console` itself.
+- Image 1.33 MB (no WebRTC yet). Seen once: the P4 restarted while provisioning was open (its USB port went away and came back); the second provisioning run completed.

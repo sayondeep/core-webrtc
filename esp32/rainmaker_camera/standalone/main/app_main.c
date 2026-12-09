@@ -26,9 +26,8 @@
 #include "esp_rmaker_console.h"
 
 #include "rmaker_camera.h"
-#include "esp_cli.h"
-#include "kvs_peer_connection.h"
-#include "media_stream.h"
+/* CoreRTC: no esp_cli.h (the KVS SDK's console), kvs_peer_connection.h or
+ * media_stream.h. */
 
 #if CONFIG_ESP_HOSTED_HOST_FEAT_BT
 /* On P4 the BLE controller lives on the C6/C5 co-processor and is reached over
@@ -38,6 +37,15 @@
 #endif
 
 #if CONFIG_ESP_HOSTED && !CONFIG_ESP_HOSTED_AUTO_CALL_INIT_BEFORE_APP_MAIN
+#include "esp_hosted.h"
+#endif
+
+#if CONFIG_ESP_HOSTED_ENABLED
+/* CoreRTC: esp-hosted 2.13 (to match the C5's firmware) instead of 3.x. Its
+ * Kconfig names differ (ESP_HOSTED_ENABLED, ESP_HOSTED_ENABLE_BT_NIMBLE), so
+ * the two 3.x blocks above and in app_main() compile to nothing, and these
+ * take their place. 2.13 brings the transport up by itself before app_main;
+ * the BT controller on the C5 is ours to start. */
 #include "esp_hosted.h"
 #endif
 
@@ -263,8 +271,17 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_hosted_connect_to_slave());
 #endif
 
-    /* Initialize ESP CLI */
-    esp_cli_start();
+#if CONFIG_ESP_HOSTED_ENABLED
+    /* CoreRTC: wait for the link to the C5 before Wi-Fi: Wi-Fi init is a
+     * remote call to the C5 and fails while the link is still coming up (as
+     * in esp32/matter_camera). */
+    ret = esp_hosted_connect_to_slave();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to connect to the co-processor: %s", esp_err_to_name(ret));
+    }
+#endif
+
+    /* CoreRTC: no esp_cli_start() (the KVS SDK's console). */
 
     /* Initialize Wi-Fi */
     app_network_init();
@@ -303,6 +320,17 @@ void app_main(void)
         ESP_LOGW(TAG, "Failed to set up the co-processor BT host stack");
     }
 #endif
+#if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+    /* CoreRTC, esp-hosted 2.13: start the C5's BLE controller before BLE
+     * provisioning; NimBLE on the P4 reaches it over VHCI. A P4-only reset
+     * leaves the C5 running (its controller may still be up from the last
+     * boot), so stop it first; both calls fail harmlessly on a fresh C5. */
+    esp_hosted_bt_controller_disable();
+    esp_hosted_bt_controller_deinit(false);
+    if (esp_hosted_bt_controller_init() != ESP_OK || esp_hosted_bt_controller_enable() != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to start the co-processor's BT controller");
+    }
+#endif
 
     /* Start the Wi-Fi and wait for connection */
     ESP_LOGI(TAG, "Starting Wi-Fi provisioning or connection...");
@@ -321,37 +349,11 @@ void app_main(void)
                  TIME_SYNC_WAIT_MS);
     }
 
-    /* Initialize and start WebRTC */
-    ESP_LOGI(TAG, "Starting WebRTC...");
-
-    /* Video and audio each follow the build and the board, as in the KVS SDK
-     * examples. A board without an audio codec (e.g. the P4 core boards)
-     * streams video only; initialising the microphone there asserts in the BSP. */
-    media_stream_video_capture_t *video_capture = NULL;
-    media_stream_audio_capture_t *audio_capture = NULL;
-#if CONFIG_MEDIA_STREAM_ENABLE_VIDEO_CAPTURE
-    video_capture = media_stream_get_video_capture_if();
-#endif
-#if CONFIG_MEDIA_STREAM_ENABLE_AUDIO_CAPTURE && CONFIG_MEDIA_STREAM_HAS_AUDIO_CODEC
-    audio_capture = media_stream_get_audio_capture_if();
-#endif
-    if (video_capture == NULL) {
-        ESP_LOGW(TAG, "Video capture not available - continuing without video");
-    }
-    if (audio_capture == NULL) {
-        ESP_LOGW(TAG, "Audio capture not available - continuing without audio");
-    }
-
-    /* Configure WebRTC camera with standalone mode interfaces */
-    rmaker_webrtc_camera_config_t camera_config = {
-        .peer_connection_if = kvs_peer_connection_if_get(),
-        .video_capture = video_capture,
-        .audio_capture = audio_capture,
-        .init_callback = NULL,
-        .init_callback_user_data = NULL,
-    };
-
-    rmaker_webrtc_camera_init(&camera_config);
+    /* CoreRTC: the KVS SDK's start-up (media_stream capture interfaces,
+     * kvs_peer_connection_if_get(), rmaker_webrtc_camera_init()) is replaced by
+     * our own. Step R1: the channel, region and AWS credentials only. */
+    ESP_LOGI(TAG, "Starting the camera (CoreRTC)...");
+    rmaker_corertc_camera_init();
 
     ESP_LOGI(TAG, "Main application continuing after starting WebRTC");
 }

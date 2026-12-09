@@ -14,4 +14,7 @@ idf_component_register(
              "esp_event"
              "mbedtls"
              "lwip"
+    # CoreRTC: sleep_command.c's esp_console.h came through the KVS SDK's
+    # components before; without them it is named here.
+    PRIV_REQUIRES "console"
     )
