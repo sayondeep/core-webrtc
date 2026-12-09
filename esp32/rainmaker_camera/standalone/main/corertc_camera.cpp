@@ -55,6 +55,12 @@ const char *TAG = "corertc";
 constexpr int kMediaCore = 1;      // the streamer's loop: the bottleneck, alone on its core
 constexpr int kSignalingCore = 0;  // KVS HTTPS, WebSocket, TLS, JSON
 constexpr int kCameraCore = 0;     // the capture thread (the Matter camera: core 1, ~10 % of it)
+// How many viewers at once. The stack's default is 3 (Step 38: core 0 and the
+// air were the limits then). Measured here (R5c, 1080p25 at 4 Mbit/s each, with
+// esp-hosted 3.1.0): 4 viewers get 24.4 fps; 5 get 23.0 fps with the media loop's
+// core at 87-96 %, and the camera thread drops 3.5 pictures a second for it. A
+// sixth would only take frame rate from the other five.
+constexpr size_t kMaxViewers = 5;
 
 // What RainMaker handed over, copied: its strings live only during the callback.
 struct Start {
@@ -85,6 +91,7 @@ struct Camera {
     std::unique_ptr<wr::pc::LocalStreamer> streamer;
     uint32_t bitrate = 0;
     uint64_t last_published = 0;
+    uint32_t last_dropped = 0, last_misses = 0;  // the camera thread's counters (R5c)
     std::map<wr::pc::SessionId, uint64_t> last_bytes;   // per viewer, for the status line
 
     void status();
@@ -208,12 +215,12 @@ void Camera::on_message(const wr::kvs::Incoming &m)
     case Type::offer:
         ESP_LOGI(TAG, "KVS signaling: SDP_OFFER from viewer \"%s\", %u bytes:", m.sender.c_str(), (unsigned)m.sdp.size());
         log_sdp_outline(m.sdp);
-        master.handle(m);
+        master.handle(m, wr::EventLoop::now_ms());
         break;
     case Type::candidate:
         ESP_LOGI(TAG, "KVS signaling: ICE_CANDIDATE from \"%s\": %s", m.sender.c_str(),
                  m.candidate.empty() ? "(end of candidates)" : m.candidate.c_str());
-        master.handle(m);
+        master.handle(m, wr::EventLoop::now_ms());
         break;
     case Type::status:  // the service's verdict on something we sent
         ESP_LOGW(TAG, "KVS signaling: STATUS_RESPONSE for \"%s\": %s %s: %s", m.correlation_id.c_str(),
@@ -282,6 +289,7 @@ void Camera::start_streamer()
         config.media.push_back(audio);
     }
     streamer = std::make_unique<wr::pc::LocalStreamer>(media_loop, config);
+    streamer->set_max_sessions(kMaxViewers);
     if (bus) {
         // Pacing at 2.5 x the bitrate (libwebrtc's factor), and the encoder
         // follows the link between 2 Mbit/s and the configured rate: both as
@@ -337,9 +345,16 @@ void Camera::status()
                       (unsigned long long)s->pacer()->busy(), (unsigned long long)s->resends_sent());
         line += item;
     }
-    ESP_LOGI(TAG, "video: %.1f fps from the camera, %u viewer(s)%s", double(published - last_published) / 5.0,
-             (unsigned)streamer->session_count(), line.c_str());
+    // Pictures the camera thread took and threw away because the loop was 4 frames
+    // behind (CameraSource::max_in_flight): the media loop's own limit. Misses: the
+    // camera delivered nothing (the sensor/ISP side).
+    const uint32_t dropped = source ? source->pictures_dropped() : 0;
+    const uint32_t misses = source ? source->misses() : 0;
+    ESP_LOGI(TAG, "video: %.1f fps from the camera (%.1f/s dropped: loop behind, %.1f/s missed), %u viewer(s)%s",
+             double(published - last_published) / 5.0, double(dropped - last_dropped) / 5.0,
+             double(misses - last_misses) / 5.0, (unsigned)streamer->session_count(), line.c_str());
     last_published = published;
+    last_dropped = dropped, last_misses = misses;
 }
 
 // Every 5 s: how busy each core is (FreeRTOS run-time counters: the share NOT

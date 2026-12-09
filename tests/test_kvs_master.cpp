@@ -220,3 +220,39 @@ TEST(kvs_master_a_real_offer_gets_an_answer_from_the_streamer) {
   CHECK(candidate_seen);
   CHECK_EQ(streamer.session_count(), size_t(1));
 }
+
+// Measured on the P4 (Step R5c): the RainMaker CLI's viewer trickled 5 of its 6
+// candidates 10-40 ms AHEAD of its offer. Dropped, the session saw only a relay
+// candidate and never connected. Held, they reach the session right after it.
+TEST(kvs_master_candidates_that_come_before_the_offer) {
+  MasterSignaling s;
+  std::vector<pc::Message> to_streamer;
+  s.on_message = [&](const pc::Message& m) { to_streamer.push_back(m); };
+
+  s.handle(candidate_from("viewer", "candidate:1 1 udp 2130706431 192.168.0.136 58200 typ host"), 1000);
+  s.handle(candidate_from("viewer", "candidate:2 1 udp 1694498815 203.0.113.9 63000 typ srflx raddr 0.0.0.0 rport 0"), 1010);
+  CHECK(to_streamer.empty());  // nothing to deliver them to yet
+  CHECK_EQ(s.held_candidates(), size_t(2));
+
+  s.handle(offer_from("viewer"), 1040);
+  CHECK_EQ(to_streamer.size(), size_t(3));  // the offer first, then its candidates, in the order they came
+  CHECK(to_streamer[0].type == pc::MessageType::Offer);
+  CHECK(to_streamer[1].type == pc::MessageType::Candidate);
+  CHECK_EQ(to_streamer[1].session, to_streamer[0].session);
+  CHECK_EQ(to_streamer[1].candidate.candidate, std::string("candidate:1 1 udp 2130706431 192.168.0.136 58200 typ host"));
+  CHECK_EQ(to_streamer[2].candidate.candidate.substr(0, 11), std::string("candidate:2"));
+  CHECK_EQ(s.held_candidates(), size_t(0));
+
+  // A viewer whose offer never comes: its candidates go after kHoldMs.
+  s.handle(candidate_from("ghost", "candidate:9 1 udp 1 10.0.0.9 4000 typ host"), 2000);
+  CHECK_EQ(s.held_candidates(), size_t(1));
+  s.handle(candidate_from("viewer", "candidate:3 1 udp 1 10.0.0.3 4000 typ host"), 2000 + MasterSignaling::kHoldMs + 1);
+  CHECK_EQ(s.held_candidates(), size_t(0));  // the ghost's are gone; the viewer's went to its session
+  CHECK_EQ(to_streamer.size(), size_t(4));
+
+  // Bounded: a stranger cannot fill memory.
+  for (int i = 0; i < 40; i++) s.handle(candidate_from("flood", "candidate:5 1 udp 1 10.0.0.5 4000 typ host"), 3000);
+  CHECK_EQ(s.held_candidates(), MasterSignaling::kMaxHeldPerViewer);
+  for (int v = 0; v < 20; v++) s.handle(candidate_from("v" + std::to_string(v), "candidate:6 1 udp 1 10.0.0.6 4000 typ host"), 3000);
+  CHECK(s.held_candidates() <= MasterSignaling::kMaxHeldPerViewer + MasterSignaling::kMaxHeldViewers);
+}

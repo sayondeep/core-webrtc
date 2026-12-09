@@ -21,15 +21,22 @@
 // with a small number (pc::SessionId), one per CALL ATTEMPT, so a late message
 // for an old attempt can never reach a new one.
 //
+// Candidates may arrive BEFORE the offer they belong to (measured, Step R5c:
+// the RainMaker CLI's viewer trickled 5 of its 6 candidates 10-40 ms ahead of
+// its SDP_OFFER; the service does not keep the order). They are held per
+// viewer, a few and for a short time, and handed over right after its offer.
+//
 // No network here: texts come in already parsed (kvs::Incoming) and leave
 // through send_text. The same object is driven by a real channel on the camera
 // and by plain calls in the tests. On the signaling side: no WebRTC code.
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "kvs/messages.h"
 #include "pc/parts.h"
@@ -44,7 +51,17 @@ class MasterSignaling : public pc::Signaling {
 
   // A message from the channel. Offers, answers and candidates are handled
   // here; the service's own notices (GO_AWAY, ...) are the caller's.
-  void handle(const Incoming& m);
+  // `now_ms`: any steady clock in ms, used only to age candidates held for an
+  // offer that has not come yet.
+  void handle(const Incoming& m, int64_t now_ms = 0);
+
+  // Candidates held for viewers whose offer has not arrived (all viewers).
+  size_t held_candidates() const;
+
+  // Limits for early candidates: per viewer, how many viewers, and how long.
+  static constexpr size_t kMaxHeldPerViewer = 16;
+  static constexpr size_t kMaxHeldViewers = 8;
+  static constexpr int64_t kHoldMs = 10000;
 
   // pc::Signaling: a message from the streamer for a viewer.
   void send(const pc::Message& m) override;
@@ -56,6 +73,7 @@ class MasterSignaling : public pc::Signaling {
  private:
   pc::SessionId allocate();
   void forget(pc::SessionId id);
+  void deliver_candidate(pc::SessionId id, const Incoming& m);
   void log(const std::string& line) const {
     if (on_log) on_log(line);
   }
@@ -63,6 +81,11 @@ class MasterSignaling : public pc::Signaling {
   std::map<pc::SessionId, std::string> viewer_of_;   // live sessions
   std::map<std::string, pc::SessionId> session_of_;  // a viewer's current attempt
   pc::SessionId next_ = 1;                           // 0 is "the default session": skipped
+  struct Held {
+    int64_t since_ms = 0;  // when the first one arrived
+    std::vector<Incoming> candidates;
+  };
+  std::map<std::string, Held> held_;                 // viewer -> candidates that came before its offer
 };
 
 }  // namespace wr::kvs
