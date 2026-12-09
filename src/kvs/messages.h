@@ -31,6 +31,15 @@
 //    GO_AWAY: the service will close this connection soon (reconnect).
 //    RECONNECT_ICE_SERVER: the TURN servers are about to expire (ask again).
 //    STATUS_RESPONSE: the service's verdict on a message WE sent (R5).
+//
+// 3. WHAT WE SEND (Step R5a). The same envelope the other way round, with an
+//    "action" instead of a type, and the viewer it is for:
+//
+//      {"action":"SDP_ANSWER" | "ICE_CANDIDATE",
+//       "recipientClientId":"<viewer's id>",
+//       "messagePayload":"<base64 of the same JSON a browser would send>",
+//       "correlationId":"<ours>"}       <- optional: the service names it in a
+//                                          STATUS_RESPONSE if it refuses the message
 
 #pragma once
 
@@ -66,5 +75,13 @@ struct Incoming {
 // One WebSocket text message. False and `error`: not JSON, no messageType, a
 // payload that is not base64, or an offer/candidate without its field.
 bool parse_incoming(const std::string& text, Incoming* out, std::string* error);
+
+// One WebSocket text message to the service. `payload_json` is base64-encoded
+// into it. `correlation_id`: letters, digits, '_', '.', '-'; "" = none.
+std::string outgoing(const std::string& action, const std::string& recipient_client_id,
+                     const std::string& payload_json, const std::string& correlation_id = "");
+// The payloads: what RTCSessionDescription / RTCIceCandidate look like as JSON.
+std::string answer_payload(const std::string& sdp);  // {"type":"answer","sdp":"..."}
+std::string candidate_payload(const std::string& candidate, const std::string& sdp_mid, int sdp_mline_index);
 
 }  // namespace wr::kvs

@@ -140,6 +140,8 @@ add_library(wr_signaling STATIC
   src/net/tls_stream.cpp
   src/kvs/messages.cpp
   src/kvs/signaling_channel.cpp
+  # Step R5a — KVS viewers <-> our sessions (the signaling part of a KVS master)
+  src/kvs/master_signaling.cpp
 )
 target_link_libraries(wr_signaling PUBLIC wr_link)
 
@@ -256,6 +258,7 @@ add_executable(tests
   tests/test_kvs_control.cpp
   tests/test_ws_client.cpp
   tests/test_kvs_signaling.cpp
+  tests/test_kvs_master.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )

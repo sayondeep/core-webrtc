@@ -82,4 +82,22 @@ bool parse_incoming(const std::string& text, Incoming* out, std::string* error) 
   return true;
 }
 
+std::string outgoing(const std::string& action, const std::string& recipient_client_id,
+                     const std::string& payload_json, const std::string& correlation_id) {
+  std::string out = "{\"action\":" + json::quote(action) + ",\"recipientClientId\":" + json::quote(recipient_client_id) +
+                    ",\"messagePayload\":\"" +
+                    base64_encode(reinterpret_cast<const uint8_t*>(payload_json.data()), payload_json.size()) + "\"";
+  if (!correlation_id.empty()) out += ",\"correlationId\":" + json::quote(correlation_id);
+  return out + "}";
+}
+
+std::string answer_payload(const std::string& sdp) {
+  return "{\"type\":\"answer\",\"sdp\":" + json::quote(sdp) + "}";  // CR LF travel as \r\n
+}
+
+std::string candidate_payload(const std::string& candidate, const std::string& sdp_mid, int sdp_mline_index) {
+  return "{\"candidate\":" + json::quote(candidate) + ",\"sdpMid\":" + json::quote(sdp_mid) +
+         ",\"sdpMLineIndex\":" + std::to_string(sdp_mline_index) + "}";
+}
+
 }  // namespace wr::kvs

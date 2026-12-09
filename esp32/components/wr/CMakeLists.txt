@@ -32,6 +32,7 @@ idf_component_register(
     ${WR_ROOT}/src/net/tls_stream.cpp      # Step R4b: a TLS connection that stays open
     ${WR_ROOT}/src/kvs/messages.cpp        # Step R4b: the channel's URL and messages
     ${WR_ROOT}/src/kvs/signaling_channel.cpp  # Step R4b: the channel's WebSocket
+    ${WR_ROOT}/src/kvs/master_signaling.cpp   # Step R5a: KVS viewers <-> our sessions
     ${WR_ROOT}/src/pc/messages.cpp
     ${WR_ROOT}/src/pc/wire.cpp
     ${WR_ROOT}/src/pc/bridge.cpp
