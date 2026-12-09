@@ -53,6 +53,7 @@ idf_component_register(
     ${ROOT}/tests/test_sigv4.cpp
     ${ROOT}/tests/test_kvs_control.cpp
     ${ROOT}/tests/test_ws_client.cpp
+    ${ROOT}/tests/test_kvs_signaling.cpp
     # CMAF recorder (C1)
     ${CMAF_RECORDER_TEST_SOURCES}
   INCLUDE_DIRS

@@ -29,6 +29,9 @@ idf_component_register(
     ${WR_ROOT}/src/http/https_client.cpp   # Step R3b: HTTPS on the event loop
     ${WR_ROOT}/src/aws/roots.cpp           # Step R3b: Amazon Root CA 1
     ${WR_ROOT}/src/kvs/control_plane.cpp   # Step R3c: KVS signaling control plane
+    ${WR_ROOT}/src/net/tls_stream.cpp      # Step R4b: a TLS connection that stays open
+    ${WR_ROOT}/src/kvs/messages.cpp        # Step R4b: the channel's URL and messages
+    ${WR_ROOT}/src/kvs/signaling_channel.cpp  # Step R4b: the channel's WebSocket
     ${WR_ROOT}/src/pc/messages.cpp
     ${WR_ROOT}/src/pc/wire.cpp
     ${WR_ROOT}/src/pc/bridge.cpp
