@@ -373,15 +373,25 @@ struct Camera {
   bool obey = true;
   bool asked = false;
   int requests = 0;
+  int delay = 0;   // C1.25c: frames between a request and its keyframe (a real encoder: 1-2)
+  int wait = 0;
+  int stray = -1;  // C1.25c: a keyframe of its own at this frame of every second (a viewer's PLI)
+  int64_t late_us = 0;  // C1.25c: an asked-for keyframe's capture time this much after its frame slot
   int64_t frame_no = 0;
   // Push `n` frames; returns how many the recorder took.
   int push(int n) {
     int taken = 0;
     for (int i = 0; i < n; i++, frame_no++) {
-      const bool key = frame_no % gop == 0 || (obey && asked);
+      bool now = false;
+      if (obey && asked) {
+        if (wait == 0) now = true;
+        else wait--;
+      }
+      const bool key = frame_no % gop == 0 || now || (stray >= 0 && frame_no % 30 == stray);
       if (key) asked = false;
       const Bytes f = frame(key);
-      if (rec->push_frame(0, f.data(), f.size(), frame_no * 1000000 / 30, key)) taken++;  // exactly 30 fps
+      const int64_t capture = frame_no * 1000000 / 30 + (now ? late_us : 0);  // exactly 30 fps
+      if (rec->push_frame(0, f.data(), f.size(), capture, key)) taken++;
     }
     return taken;
   }
@@ -403,6 +413,7 @@ struct ClipRig {
     c.on_keyframe_needed = [this] {
       camera.requests++;
       camera.asked = true;
+      camera.wait = camera.delay;
     };
     if (setup) setup(c);
     rec = std::make_unique<Recorder>(c, [this](const Event& e) { log.events.push_back(e); });
@@ -521,35 +532,108 @@ TEST(recorder_clip_waits_for_a_keyframe_that_was_not_made_on_request) {
   CHECK_EQ(r.rec->stats().frames, uint64_t(15));
 }
 
-// C1.25c: keyframes asked for at every segment boundary — segments start on their grid points,
-// not at whatever keyframe the encoder makes after them (here every 1.5 s against 1 s segments).
-TEST(recorder_clip_asks_for_a_keyframe_at_every_segment_boundary) {
-  for (bool align : {false, true}) {
-    ClipRig r([align](RecorderConfig& c) {
-      if (align) c.keyframe_every_ms = 1000, c.keyframe_lead_ms = 34;  // one frame ahead: this camera obeys at once
-    });
-    r.camera.gop = 45;
-    r.rec->begin_clip(3000);
-    r.run();
-    for (int i = 0; i < 100; i++) {  // frame by frame: the camera sees each request before its next frame
-      r.camera.push(1);
-      r.run(1);
-    }
-    r.run(20);
-    CHECK_EQ(r.rec->stats().frames, uint64_t(90));
-    // The clip's own keyframe, then one ahead of 1 s and of 2 s; none for 3 s (the clip ends there).
-    CHECK_EQ(r.camera.requests, align ? 3 : 1);
-    r.rec->stop(3000);
-    run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
-    const auto& store = r.server.server.store;
-    if (align) {
-      // Cut at 1 s and 2 s exactly: three segments of 30 frames.
-      for (int n = 1; n <= 3; n++) CHECK(store.count("clip_1/video/segment-" + std::to_string(n) + ".cmfv") == 1);
-    } else {
-      // Cut at the encoder's 1.5 s keyframe: two segments (1.5 s each), numbered by their slots.
-      CHECK(store.count("clip_1/video/segment-3.cmfv") == 0);
+// C1.25c: keyframes asked for at every segment boundary — segments start on their grid points, so
+// the last MPD can state one nominal duration (exact to 1.5 frames); judged by that MPD itself.
+namespace {
+struct GridRun {
+  std::string mpd;  // the last MPD of the clip
+  int requests = 0;
+  uint32_t segment_ms = 2000;
+  bool nominal() const {
+    return mpd.find("duration=\"" + std::to_string(segment_ms * 90) + "\"") != std::string::npos &&
+           mpd.find("<SegmentTimeline>") == std::string::npos;
+  }
+};
+// A 6 s clip of 2 s segments at 30 fps. `setup` adjusts the recorder and the camera; `extend_at`:
+// begin_clip(2000) again after that many frames (0: never).
+GridRun grid_run(std::function<void(RecorderConfig&)> setup, std::function<void(Camera&)> camera, int64_t length_ms = 6000,
+                 int extend_at = 0, uint32_t segment_ms = 2000) {
+  ClipRig r([&](RecorderConfig& c) {
+    c.ingest.interface = ingest::Interface::dash;
+    c.ingest.segments.segment_ms = segment_ms;
+    c.ingest.mpd_final_nominal = true;
+    if (setup) setup(c);
+  });
+  r.camera.gop = 100000;  // no keyframes of its own unless a case wants them
+  if (camera) camera(r.camera);
+  r.rec->begin_clip(length_ms);
+  r.run();
+  for (int i = 0; i < 240; i++) {  // frame by frame: the camera sees each request before its next frame
+    r.camera.push(1);
+    r.run(1);
+    if (extend_at && i + 1 == extend_at) {
+      r.rec->begin_clip(2000);
+      r.run();
     }
   }
+  r.run(20);
+  r.rec->stop(3000);
+  run_until(r.loop, [&] { return r.log.has(EventType::stopped); }, 3000);
+  GridRun g;
+  g.segment_ms = segment_ms;
+  g.requests = r.camera.requests;
+  auto it = r.server.server.store.find("clip_1/manifest.mpd");
+  if (it != r.server.server.store.end()) g.mpd.assign(it->second.begin(), it->second.end());
+  return g;
+}
+}  // namespace
+
+TEST(recorder_clip_asks_for_a_keyframe_at_every_segment_boundary) {
+  auto align = [](int64_t lead_ms, uint32_t early_ms = 0) {
+    return [=](RecorderConfig& c) {
+      c.keyframe_every_ms = 2000;
+      c.keyframe_lead_ms = lead_ms;
+      c.ingest.segments.early_keyframe_ms = early_ms;
+    };
+  };
+  // Not asked: the encoder's own keyframe every 1.5 s cuts the segments off their grid -> timeline.
+  GridRun off = grid_run({}, [](Camera& k) { k.gop = 45; });
+  CHECK_EQ(off.requests, 1);
+  CHECK(!off.mpd.empty() && !off.nominal());
+  // Asked one frame ahead of a camera that obeys at once: the clip's keyframe, 2 s and 4 s (none for
+  // 6 s: the clip ends there) -> every segment on its grid -> one nominal duration.
+  GridRun on = grid_run(align(34), {});
+  CHECK_EQ(on.requests, 3);
+  CHECK(on.nominal());
+  // A camera one frame slow, asked two frames ahead: on the grid again.
+  GridRun slow = grid_run(align(67), [](Camera& k) { k.delay = 1; });
+  CHECK(slow.nominal());
+  // One frame and 5 ms late (38 ms: capture jitter): within 1.5 frames -> still nominal.
+  GridRun jitter = grid_run(align(34), [](Camera& k) { k.delay = 1, k.late_us = 5000; });
+  CHECK(jitter.nominal());
+  // A camera two frames late (67 ms, more than 1.5 frames): honestly a timeline.
+  GridRun late = grid_run(align(34), [](Camera& k) { k.delay = 2; });
+  CHECK(!late.mpd.empty() && !late.nominal());
+  // A stray keyframe two frames before every second (a viewer's request). The segmenter's default
+  // window (a twentieth: 100 ms) lets it cut the segment early -> timeline; a window of 1.5 frames
+  // keeps the asked-for keyframe -> nominal.
+  GridRun stray = grid_run(align(34), [](Camera& k) { k.stray = 28; });
+  CHECK(!stray.mpd.empty() && !stray.nominal());
+  GridRun narrow = grid_run(align(34, 50), [](Camera& k) { k.stray = 28; });
+  CHECK(narrow.nominal());
+  // A 4 s clip extended just before its end (another trigger): the 4 s grid point, skipped while
+  // the clip was to end there, is asked for then -> still nominal.
+  GridRun ext = grid_run(align(34), {}, 4000, 120);  // after frame 119: the 4 s point was skipped
+  CHECK_EQ(ext.requests, 3);
+  CHECK(ext.nominal());
+  // The lead is capped at a twentieth of the interval: 500 ms segments, a lead of 200 ms asked for,
+  // 25 ms used — the keyframe comes one frame after the grid point, not 167 ms before it (outside
+  // the segmenter's 25 ms window, where it would not count).
+  GridRun cap = grid_run(
+      [](RecorderConfig& c) {
+        c.keyframe_every_ms = 500;
+        c.keyframe_lead_ms = 200;
+      },
+      {}, 6000, 0, 500);
+  CHECK(cap.nominal());
+}
+
+// C1.25c: a nominal MPD checks where the last segment ends too — a last segment that runs over two
+// places (its keyframe never came) would otherwise be hidden by the count of ceil(total / duration).
+TEST(recorder_clip_last_segment_over_two_places_keeps_a_timeline) {
+  GridRun two = grid_run({}, [](Camera& k) { k.gop = 1000; }, 4000);  // one keyframe: one 4 s segment
+  CHECK(!two.mpd.empty() && !two.nominal());
+  CHECK(two.mpd.find("<S t=\"0\" d=\"360000\"/>") != std::string::npos);
 }
 
 TEST(recorder_clip_ends_on_request_is_cancelled_or_ended_by_the_clock) {

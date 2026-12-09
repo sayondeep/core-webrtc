@@ -93,6 +93,9 @@ struct TransportConfig {
   // together it plays. Off: the spec and DASH-IF as written.
   bool upstream_style = false;
   bool upstream_nominal = true;
+  // SegmenterConfig::early_keyframe_ms: with keyframes asked for at every segment boundary, about
+  // a frame and a half (0: a twentieth of a segment).
+  uint32_t early_keyframe_ms = 0;
 };
 
 constexpr uint32_t kFirstSegment = 1001;  // S:95: every track of every session starts here

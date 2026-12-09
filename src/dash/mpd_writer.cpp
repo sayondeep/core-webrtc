@@ -112,6 +112,17 @@ bool MpdWriter::write(MpdType type, SegmentTiming timing, int64_t publish_ms, st
                                (c.nominal_max_offset ? std::to_string(c.nominal_max_offset) + " ticks" : std::string("half a duration")) +
                                " — use a timeline");
     }
+    // Starts alone do not show a last segment that runs over two places (its keyframe came late or
+    // never): the player counts ceil(total / duration) segments, so the MPD would hide its end.
+    if (c.nominal_max_offset && !segments_.empty()) {
+      const size_t k = segments_.size() - 1;
+      const uint64_t place_end = pto + (c.start_number + k + 1 - start_number) * c.nominal_duration;
+      const uint64_t end = segments_[k].start + segments_[k].duration;
+      if (end > place_end + c.nominal_max_offset)
+        return fail(error, "the last segment ends " + std::to_string(end - place_end) +
+                               " ticks after its nominal end: more than " + std::to_string(c.nominal_max_offset) +
+                               " ticks — use a timeline");
+    }
   }
 
   std::string s = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";

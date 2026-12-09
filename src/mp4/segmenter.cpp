@@ -80,7 +80,12 @@ uint64_t Segmenter::first_number(const SegmenterConfig& c, uint64_t first_time) 
   if (!c.grid_origin || first_time < *c.grid_origin) return c.first_segment;
   const uint64_t ticks = uint64_t(c.segment_ms) * c.timescale / 1000;
   if (ticks == 0) return c.first_segment;
-  return c.first_segment + (first_time - *c.grid_origin + ticks / 20) / ticks;
+  return c.first_segment + (first_time - *c.grid_origin + early_ticks(c, ticks)) / ticks;
+}
+
+// How early a keyframe may come and still count as on its grid point (SegmenterConfig::early_keyframe_ms).
+uint64_t Segmenter::early_ticks(const SegmenterConfig& c, uint64_t segment_ticks) {
+  return c.early_keyframe_ms ? std::min(uint64_t(c.early_keyframe_ms) * c.timescale / 1000, segment_ticks / 2) : segment_ticks / 20;
 }
 
 bool Segmenter::validate(const SegmenterConfig& c, std::string* error) {
@@ -102,7 +107,7 @@ Segmenter::Segmenter(const SegmenterConfig& config, SegmentSink& sink)
       chunk_(config.track_id),
       segment_ticks_(uint64_t(config.segment_ms) * config.timescale / 1000),
       chunk_ticks_(uint64_t(config.chunk_ms) * config.timescale / 1000),
-      tolerance_(segment_ticks_ / 20) {}
+      tolerance_(early_ticks(config, segment_ticks_)) {}
 
 void Segmenter::emit(const uint8_t* data, size_t size) {
   sink_.on_bytes(data, size);

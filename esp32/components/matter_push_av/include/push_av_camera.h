@@ -54,7 +54,7 @@ struct Options {
   // keyframe_every_ms), `keyframe_lead_ms` ahead: segments start on their grid, so a nominal MPD
   // is exact. The encoder is shared with live view: its viewers get these keyframes too.
   bool keyframes_at_segments = true;
-  int64_t keyframe_lead_ms = 80;
+  int64_t keyframe_lead_ms = 100;  // the P4's encoder answers in 64-103 ms
   // Bytes of unsent and unanswered segments kept while the uplink is slow (PSRAM, used only while
   // a backlog exists). Past it the oldest segment is let go and replaced by a grey filler. 8 MB
   // holds a whole 10 s clip at 4 Mbit/s with nothing sent (C1.25c: with live view on 2.4 GHz,

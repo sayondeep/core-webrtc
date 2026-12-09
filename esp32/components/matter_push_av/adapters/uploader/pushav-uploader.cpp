@@ -2,6 +2,7 @@
 
 #include "pushav-uploader.h"
 
+#include <algorithm>
 #include <cinttypes>
 
 #include <lib/support/logging/CHIPLogging.h>
@@ -88,6 +89,12 @@ void PushAVUploader::Open(const ClipSettings & s)
     m.reference_server            = ctx->options.reference_server;
     m.upstream_style              = ctx->options.upstream_style;
     m.upstream_nominal            = ctx->options.upstream_nominal;
+    // With keyframes asked for at the boundaries: a segment starts only at a keyframe within 1.5
+    // frames of its grid point — or within the lead, so the asked-for one always counts even if the
+    // encoder answers faster than expected (an early cut is then caught by the MPD's own check).
+    if (ctx->options.keyframes_at_segments && ctx->options.encoder.fps_milli)
+        m.early_keyframe_ms = std::max(uint32_t(1500000u / ctx->options.encoder.fps_milli),
+                                       uint32_t(ctx->options.keyframe_lead_ms));
     auto session                  = mSession;
     r.config.producer             = matter_push_av::producer_factory(m, {}, [session] { return session->load(); });
 

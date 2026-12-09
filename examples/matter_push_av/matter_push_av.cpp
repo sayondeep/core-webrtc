@@ -74,6 +74,7 @@ bool Transport::open_session(uint64_t first_decode_time, int64_t utc_ms, std::st
   ic.mark_chunks = config_.mark_chunks;
   ic.mark_last = config_.mark_last;
   ic.mark_filler = config_.mark_filler;
+  ic.segments.early_keyframe_ms = config_.early_keyframe_ms;
   if (config_.upstream_style) {  // as upstream's Linux camera (FFmpeg) uploads them
     ic.segments.index = true;
     ic.mpd_mime_on_representation = true;

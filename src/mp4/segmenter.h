@@ -92,6 +92,11 @@ struct SegmenterConfig {
   uint32_t timescale = 90000;      // must be the init segment's
   uint32_t segment_ms = 4000;      // SegmentDuration
   uint32_t chunk_ms = 0;           // ChunkDuration; 0 = one moof + mdat per segment
+  // How early a keyframe may come and still start the next segment (its grid point counts as
+  // reached). 0: a twentieth of a segment. C1.25c: with keyframes asked for at every grid point
+  // (RecorderConfig::keyframe_every_ms) set it to about a frame and a half, so a keyframe made for
+  // another reason (a viewer's request) shortly before the grid point does not cut the segment early.
+  uint32_t early_keyframe_ms = 0;
   uint64_t first_segment = 1;      // number of the first segment (Matter's Push AV sets 1001)
   bool styp = true;                // start every segment with a styp box
 
@@ -212,6 +217,7 @@ class Segmenter {
 
   // The number the first segment gets if the recording starts at `first_time`.
   static uint64_t first_number(const SegmenterConfig& config, uint64_t first_time);
+  static uint64_t early_ticks(const SegmenterConfig& config, uint64_t segment_ticks);
 
   // C1.18b. Add a brand to the current segment's styp (e.g. "slat"), as long as that is
   // not written yet — it goes out with the segment's first moof. False when it is too late.

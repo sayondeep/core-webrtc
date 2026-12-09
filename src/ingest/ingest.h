@@ -225,8 +225,8 @@ struct IngestConfig {
   bool mpd_names_expanded = false;
   // C1.25c — the last (static) MPD with one nominal segment duration
   // (SegmentTemplate@duration) instead of a SegmentTimeline, as FFmpeg writes it
-  // (use_timeline=0) — only if every segment starts within one frame of its
-  // nominal place (a player that seeks by it lands where the media is): else the
+  // (use_timeline=0) — only if every segment starts within a frame and a half of
+  // its nominal place (a player that seeks by it lands where the media is): else the
   // MPD keeps its timeline. Keyframes on the grid make it exact
   // (RecorderConfig::keyframe_every_ms).
   bool mpd_final_nominal = false;

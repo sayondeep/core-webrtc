@@ -2,6 +2,7 @@
 
 #include "recorder/recorder.h"
 
+#include <algorithm>
 #include <chrono>
 
 #include "mp4/avc.h"
@@ -215,6 +216,11 @@ void Recorder::on_extend(int64_t length_ms) {
   if (clip_ == Clip::none) return;
   clip_length_us_ = length_ms == kNoEnd ? kNoEnd : length_ms * 1000;
   if (clip_ != Clip::active) return;
+  // A grid point skipped because the clip was to end there, now inside it and still ahead: ask now.
+  if (skipped_keyframe_us_ >= 0 && (clip_length_us_ == kNoEnd || skipped_keyframe_us_ < clip_length_us_)) {
+    if (last_capture_us_ - first_capture_us_ < skipped_keyframe_us_ && config_.on_keyframe_needed) config_.on_keyframe_needed();
+    skipped_keyframe_us_ = -1;
+  }
   // The clock's backstop: a clip with a length ends a little after it even if frames stop coming.
   if (clip_timer_) loop_->cancel_timer(clip_timer_);
   clip_timer_ = 0;
@@ -301,6 +307,7 @@ bool Recorder::open_clip(int64_t capture_us, std::string* error) {
   first_capture_us_ = capture_us;
   last_capture_us_ = capture_us;
   next_keyframe_us_ = config_.keyframe_every_ms * 1000;
+  skipped_keyframe_us_ = -1;
   utc0_ = utc_now();
   problems_seen_ = 0;
   for (Track& t : tracks_) t.keyed = false, t.any = false, t.last_decode = 0, t.last_index = -1;
@@ -417,10 +424,12 @@ void Recorder::process(Frame& f) {
   frames_++;
   // C1.25c: the next segment should start on its grid point — ask for its keyframe now, a little
   // ahead (none for a grid point the clip ends before).
-  if (config_.keyframe_every_ms > 0 && f.track == 0 && since + config_.keyframe_lead_ms * 1000 >= next_keyframe_us_) {
+  const int64_t lead_us = std::min(config_.keyframe_lead_ms, config_.keyframe_every_ms / 20) * 1000;
+  if (config_.keyframe_every_ms > 0 && f.track == 0 && since + lead_us >= next_keyframe_us_) {
     const int64_t at = next_keyframe_us_;
-    while (next_keyframe_us_ <= since + config_.keyframe_lead_ms * 1000) next_keyframe_us_ += config_.keyframe_every_ms * 1000;
-    if ((clip_length_us_ == kNoEnd || at < clip_length_us_) && config_.on_keyframe_needed) config_.on_keyframe_needed();
+    while (next_keyframe_us_ <= since + lead_us) next_keyframe_us_ += config_.keyframe_every_ms * 1000;
+    if (clip_length_us_ != kNoEnd && at >= clip_length_us_) skipped_keyframe_us_ = at;  // asked for if the clip grows past it
+    else if (config_.on_keyframe_needed) config_.on_keyframe_needed();
   }
 }
 

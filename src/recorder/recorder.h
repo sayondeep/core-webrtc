@@ -98,7 +98,10 @@ struct RecorderConfig {
   // clip's first frame (give the segment duration): each segment then starts on its grid point,
   // not at whatever keyframe the encoder makes after it, so a manifest that states one nominal
   // duration is exact (players that seek by it land where the media is). 0: only the clip's first
-  // keyframe is asked for. Asked `keyframe_lead_ms` early: about the encoder's reaction time.
+  // keyframe is asked for. Asked `keyframe_lead_ms` early: about the encoder's reaction time (at
+  // most a twentieth of the interval). Let the segmenter take a keyframe only that early
+  // (SegmenterConfig::early_keyframe_ms, about a frame and a half), or another keyframe shortly
+  // before the grid point starts the segment instead.
   int64_t keyframe_every_ms = 0;
   int64_t keyframe_lead_ms = 80;
   size_t frame_queue_bytes = 4u << 20;
@@ -243,6 +246,7 @@ class Recorder {
   int64_t first_capture_us_ = 0;
   int64_t last_capture_us_ = 0;
   int64_t next_keyframe_us_ = 0;  // keyframe_every_ms: the next grid point to ask a keyframe for
+  int64_t skipped_keyframe_us_ = -1;  // a grid point not asked for: the clip was to end there
   int64_t utc0_ = 0;
   size_t problems_seen_ = 0;
   uint64_t reported_drops_ = 0;

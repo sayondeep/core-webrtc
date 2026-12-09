@@ -2,6 +2,7 @@
 
 #include "ingest/ingest.h"
 
+#include <algorithm>
 #include <optional>
 
 #include "dash/mpd_writer.h"
@@ -551,10 +552,12 @@ bool IngestSession::start(uint64_t first_decode_time, int64_t utc_ms, std::strin
     mc.media = relative_path(mpd_path, n.prefix + media);
     mc.timescale = timescale;
     mc.mime_type_on_representation = config_.mpd_mime_on_representation;
-    // A nominal last MPD only when it is exact to a frame (or 1/20 of a segment, frame rate unknown).
+    // A nominal last MPD only when exact to a frame and a half (capture-time jitter, an encoder a
+    // frame late); 1/20 of a segment when the frame rate is unknown. Never 0 (that means DASH's half).
     if (config_.mpd_final_nominal)
-      mc.nominal_max_offset = t.config.frame_rate_milli ? uint64_t(timescale) * 1000 / t.config.frame_rate_milli
-                                                        : uint64_t(config_.segments.segment_ms) * timescale / 20000;
+      mc.nominal_max_offset = std::max<uint64_t>(
+          1, t.config.frame_rate_milli ? uint64_t(timescale) * 1500 / t.config.frame_rate_milli
+                                       : uint64_t(config_.segments.segment_ms) * timescale / 20000);
     mc.start_number = first_number;
     mc.presentation_time_offset = first_decode_time;  // a static MPD starts at the first segment
     mc.epoch_timeline = epoch;                         // a live one at 1970, if the times count from there
