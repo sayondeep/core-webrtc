@@ -27,6 +27,7 @@ idf_component_register(
     ${WR_ROOT}/src/aws/sigv4.cpp           # Step R2: AWS SigV4 for KVS signaling
     ${WR_ROOT}/src/http/https_client.cpp   # Step R3b: HTTPS on the event loop
     ${WR_ROOT}/src/aws/roots.cpp           # Step R3b: Amazon Root CA 1
+    ${WR_ROOT}/src/kvs/control_plane.cpp   # Step R3c: KVS signaling control plane
     ${WR_ROOT}/src/pc/messages.cpp
     ${WR_ROOT}/src/pc/wire.cpp
     ${WR_ROOT}/src/pc/bridge.cpp

@@ -133,6 +133,8 @@ add_library(wr_signaling STATIC
   # Step R3b — HTTPS (our TLS + HTTP/1.1) on the event loop; the root AWS chains to
   src/http/https_client.cpp
   src/aws/roots.cpp
+  # Step R3c — our client for the KVS signaling service's control plane
+  src/kvs/control_plane.cpp
 )
 target_link_libraries(wr_signaling PUBLIC wr_link)
 
@@ -246,6 +248,7 @@ add_executable(tests
   tests/test_nack.cpp
   tests/test_camera_source.cpp
   tests/test_sigv4.cpp
+  tests/test_kvs_control.cpp
   # the CMAF recorder's tests (the list lives in cmake/cmaf_recorder_sources.cmake)
   ${CMAF_RECORDER_TEST_SOURCES}
 )

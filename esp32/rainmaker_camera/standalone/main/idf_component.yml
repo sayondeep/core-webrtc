@@ -43,6 +43,14 @@ dependencies:
     rules:
       - if: "target in [esp32p4]"
 
+  # CoreRTC: our stack, from this repository (esp32/components).
+  wr:
+    path: ../../../components/wr
+  wr_base:
+    path: ../../../components/wr_base
+  wr_media:
+    path: ../../../components/wr_media
+
   # Local components
   rmaker_camera:
     path: ../../components/rmaker_camera

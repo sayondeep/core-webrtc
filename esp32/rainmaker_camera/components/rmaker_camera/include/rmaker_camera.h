@@ -33,14 +33,32 @@ extern "C" {
 esp_rmaker_device_t *esp_rmaker_camera_device_create(const char *dev_name, void *priv_data);
 
 /**
+ * @brief CoreRTC: what the camera's KVS signaling client needs (Step R3c)
+ *
+ * Valid only during the ready callback: copy what you keep. The credentials
+ * are secrets; never log them.
+ */
+typedef struct {
+    const char *channel_name;   /*!< "esp-v1-<node id>" */
+    const char *region;         /*!< "us-east-1" */
+    const char *access_key;
+    const char *secret_key;
+    const char *session_token;
+    uint32_t valid_seconds;     /*!< from now */
+} rmaker_camera_kvs_info_t;
+
+typedef void (*rmaker_camera_kvs_ready_t)(const rmaker_camera_kvs_info_t *info);
+
+/**
  * @brief CoreRTC: start the camera's side of the KVS signaling service
  *
- * In place of the KVS SDK's rmaker_webrtc_camera_init(). Step R1: fetches the
- * channel name, the AWS region and temporary AWS credentials from RainMaker,
- * and logs their shape (never their values). Call after the network is up and
- * the time is set. Blocks up to ~10 s.
+ * In place of the KVS SDK's rmaker_webrtc_camera_init(). Starts a task that
+ * waits for a valid clock (as long as it takes), fetches the channel name, the
+ * AWS region and temporary AWS credentials from RainMaker (asking again every
+ * 5 s until they come), logs their shape, and calls `ready` from that task.
+ * Call after esp_rmaker_start(). Returns at once.
  */
-void rmaker_corertc_camera_init(void);
+void rmaker_corertc_camera_init(rmaker_camera_kvs_ready_t ready);
 
 #ifdef __cplusplus
 }

@@ -26,6 +26,7 @@
 #include "esp_rmaker_console.h"
 
 #include "rmaker_camera.h"
+#include "corertc_camera.h"   /* CoreRTC: our stack */
 /* CoreRTC: no esp_cli.h (the KVS SDK's console), kvs_peer_connection.h or
  * media_stream.h. */
 
@@ -351,9 +352,11 @@ void app_main(void)
 
     /* CoreRTC: the KVS SDK's start-up (media_stream capture interfaces,
      * kvs_peer_connection_if_get(), rmaker_webrtc_camera_init()) is replaced by
-     * our own. Step R1: the channel, region and AWS credentials only. */
+     * our own: RainMaker's part fetches the channel, region and AWS credentials
+     * (waiting for the clock, retrying), then corertc_camera_start() joins the
+     * KVS signaling service with our stack (Step R3c). */
     ESP_LOGI(TAG, "Starting the camera (CoreRTC)...");
-    rmaker_corertc_camera_init();
+    rmaker_corertc_camera_init(corertc_camera_start);
 
     ESP_LOGI(TAG, "Main application continuing after starting WebRTC");
 }
