@@ -24,6 +24,7 @@ idf_component_register(
     ${WR_ROOT}/src/pc/peer_connection.cpp
     ${WR_ROOT}/src/pc/local_streamer.cpp
     ${WR_ROOT}/src/harness/ws_signaling.cpp
+    ${WR_ROOT}/src/aws/sigv4.cpp           # Step R2: AWS SigV4 for KVS signaling
     ${WR_ROOT}/src/pc/messages.cpp
     ${WR_ROOT}/src/pc/wire.cpp
     ${WR_ROOT}/src/pc/bridge.cpp
