@@ -87,6 +87,18 @@ CONFIG_WIFI_RMT_TX_BA_WIN=16
 # CONFIG_MBEDTLS_HARDWARE_GCM is not set
 
 #
+# Wi-Fi provisioning: FAST scan instead of the default all-channel scan. The
+# method is saved with the credentials when provisioning, and used on every
+# connect. The C5 is dual-band: an all-channel scan (US region) covers 11
+# channels at 2.4 GHz and ~25 at 5 GHz, ~16 of them DFS (listen-only, ~360 ms
+# each), so every boot waited 11.6 s before connecting (measured 2026-12-09:
+# connect request at 10.2 s, auth at 21.8 s, then connected in 60 ms). Fast scan
+# stops at the first AP with the SSID. With several APs of one SSID (a mesh) it
+# takes the first one found, not the strongest. Applies from the next provisioning.
+#
+CONFIG_NETWORK_PROV_WIFI_STA_FAST_SCAN=y
+
+#
 # FreeRTOS run-time statistics, for the CPU report CoreRTC prints.
 #
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
