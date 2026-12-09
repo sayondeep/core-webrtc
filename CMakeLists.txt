@@ -130,6 +130,9 @@ add_library(wr_signaling STATIC
   src/harness/ws_signaling.cpp
   # Step R2 — AWS Signature Version 4, for the KVS signaling service (RainMaker camera)
   src/aws/sigv4.cpp
+  # Step R3b — HTTPS (our TLS + HTTP/1.1) on the event loop; the root AWS chains to
+  src/http/https_client.cpp
+  src/aws/roots.cpp
 )
 target_link_libraries(wr_signaling PUBLIC wr_link)
 
@@ -299,6 +302,8 @@ add_executable(media_lab apps/media_lab.cpp) # Step 30a: sources, the frame bus,
 target_link_libraries(media_lab wr_media wr_video)
 add_executable(rtp_pcap apps/rtp_pcap.cpp) # Step 30b: frames -> RTP packets -> a .pcap for Wireshark, checked by depacketizing
 target_link_libraries(rtp_pcap wr)
+add_executable(https_request apps/https_request.cpp) # Step R3b: one HTTPS request through our TLS + HTTP client
+target_link_libraries(https_request wr_signaling)   # the signaling side only: no WebRTC code
 
 # Step 17b — the same two parts as two programs, joined by a TCP link
 add_executable(signaling apps/signaling.cpp)
