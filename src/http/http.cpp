@@ -1,5 +1,6 @@
 #include "http/http.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,18 @@ std::string Request::query(const std::string& name) const {
     pos = amp + 1;
   }
   return "";
+}
+
+std::string Request::serialize() const {
+  std::string out = method + " " + target + " " + (version.empty() ? "HTTP/1.1" : version) + "\r\n";
+  for (auto& h : headers) out += h.first + ": " + h.second + "\r\n";
+  // A body needs its length; so does a POST/PUT without one (some servers
+  // refuse a POST with neither length nor chunks: 411 Length Required).
+  if (!header("Content-Length") && (!body.empty() || method == "POST" || method == "PUT")) {
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  }
+  out += "\r\n";
+  return out + body;
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +158,177 @@ std::string Response::serialize() const {
   out += "\r\n";
   if (!bodyless) out += body;
   return out;
+}
+
+const std::string* Response::header(const std::string& name) const {
+  for (auto& h : headers)
+    if (iequals(h.first, name)) return &h.second;
+  return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// ResponseParser (Step R3a)
+// ---------------------------------------------------------------------------
+
+void ResponseParser::reset() {
+  buf_.clear();
+  res_ = Response{};
+  head_done_ = false;
+  body_ = Body::none;
+  body_len_ = 0;
+  chunk_ = Chunk::size_line;
+  chunk_left_ = 0;
+  status_ = ParseStatus::NeedMore;
+}
+
+std::string ResponseParser::take_leftover() {
+  std::string out = std::move(buf_);
+  buf_.clear();
+  return out;
+}
+
+ParseStatus ResponseParser::feed(const uint8_t* data, size_t len) {
+  if (status_ != ParseStatus::NeedMore) return status_;
+  buf_.append(reinterpret_cast<const char*>(data), len);
+
+  if (!head_done_) {
+    size_t end = buf_.find("\r\n\r\n");
+    if (end == std::string::npos) {
+      if (buf_.size() > kMaxHeaderBytes) return status_ = ParseStatus::Error;
+      return ParseStatus::NeedMore;
+    }
+    if (end > kMaxHeaderBytes || !parse_head(buf_.substr(0, end))) return status_ = ParseStatus::Error;
+    buf_.erase(0, end + 4);
+    head_done_ = true;
+
+    // Where does the body end? RFC 9112 §6.3, in this order.
+    const std::string* te = res_.header("Transfer-Encoding");
+    const std::string* cl = res_.header("Content-Length");
+    if (res_.status < 200 || res_.status == 204 || res_.status == 304) {
+      body_ = Body::none;  // 101: what follows is no longer HTTP (take_leftover())
+    } else if (te) {
+      // Chunked must be the last coding; we take no other (gzip etc.: we never
+      // ask for them). Transfer-Encoding wins over a Content-Length sent with it.
+      if (!iequals(trim(*te), "chunked")) return status_ = ParseStatus::Error;
+      body_ = Body::chunked;
+    } else if (cl) {
+      if (cl->empty()) return status_ = ParseStatus::Error;
+      for (char c : *cl)
+        if (c < '0' || c > '9') return status_ = ParseStatus::Error;
+      if (cl->size() > 9) return status_ = ParseStatus::Error;  // > 999 MB: no
+      body_len_ = std::strtoul(cl->c_str(), nullptr, 10);
+      if (body_len_ > kMaxBodyBytes) return status_ = ParseStatus::Error;
+      body_ = Body::length;
+    } else {
+      body_ = Body::until_close;
+    }
+  }
+
+  switch (body_) {
+    case Body::none:
+      return status_ = ParseStatus::Complete;
+    case Body::length:
+      if (buf_.size() < body_len_) return ParseStatus::NeedMore;
+      res_.body = buf_.substr(0, body_len_);
+      buf_.erase(0, body_len_);
+      return status_ = ParseStatus::Complete;
+    case Body::chunked:
+      return status_ = parse_chunks();
+    case Body::until_close:
+      res_.body += buf_;
+      buf_.clear();
+      if (res_.body.size() > kMaxBodyBytes) return status_ = ParseStatus::Error;
+      return ParseStatus::NeedMore;  // until finish()
+  }
+  return status_ = ParseStatus::Error;
+}
+
+ParseStatus ResponseParser::finish() {
+  if (status_ != ParseStatus::NeedMore) return status_;
+  // Only a body defined as "until the close" may end this way. Anything else
+  // cut short (headers, a Content-Length body, a chunk) is a broken response.
+  return status_ = (head_done_ && body_ == Body::until_close) ? ParseStatus::Complete : ParseStatus::Error;
+}
+
+// Chunks: "<hex size>[;extension]\r\n<data>\r\n" ... "0\r\n" [trailer lines] "\r\n".
+// Consumes what it can from buf_; the state says where the next byte belongs.
+ParseStatus ResponseParser::parse_chunks() {
+  for (;;) {
+    switch (chunk_) {
+      case Chunk::size_line: {
+        size_t eol = buf_.find("\r\n");
+        if (eol == std::string::npos) return buf_.size() > 256 ? ParseStatus::Error : ParseStatus::NeedMore;
+        std::string line = buf_.substr(0, eol);
+        buf_.erase(0, eol + 2);
+        line = trim(line.substr(0, line.find(';')));  // chunk extensions: ignored
+        if (line.empty() || line.size() > 8) return ParseStatus::Error;
+        size_t size = 0;
+        for (char c : line) {
+          int v = c >= '0' && c <= '9' ? c - '0'
+                  : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                  : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                         : -1;
+          if (v < 0) return ParseStatus::Error;
+          size = size * 16 + size_t(v);
+        }
+        if (size == 0) {
+          chunk_ = Chunk::trailers;
+        } else {
+          if (res_.body.size() + size > kMaxBodyBytes) return ParseStatus::Error;
+          chunk_left_ = size;
+          chunk_ = Chunk::data;
+        }
+        break;
+      }
+      case Chunk::data: {
+        size_t take = std::min(chunk_left_, buf_.size());
+        res_.body.append(buf_, 0, take);
+        buf_.erase(0, take);
+        chunk_left_ -= take;
+        if (chunk_left_ > 0) return ParseStatus::NeedMore;
+        chunk_ = Chunk::data_end;
+        break;
+      }
+      case Chunk::data_end:  // every chunk's data is followed by CRLF
+        if (buf_.size() < 2) return ParseStatus::NeedMore;
+        if (buf_.compare(0, 2, "\r\n") != 0) return ParseStatus::Error;
+        buf_.erase(0, 2);
+        chunk_ = Chunk::size_line;
+        break;
+      case Chunk::trailers: {  // header-like lines after the last chunk, then an empty line
+        size_t eol = buf_.find("\r\n");
+        if (eol == std::string::npos) return buf_.size() > kMaxHeaderBytes ? ParseStatus::Error : ParseStatus::NeedMore;
+        buf_.erase(0, eol + 2);
+        if (eol == 0) return ParseStatus::Complete;  // the empty line: done (trailers ignored)
+        break;
+      }
+    }
+  }
+}
+
+bool ResponseParser::parse_head(const std::string& head) {
+  // Status line: "HTTP/1.1 200 OK" (the reason may contain spaces, or be empty).
+  size_t eol = head.find("\r\n");
+  const std::string sl = head.substr(0, eol);
+  if (sl.compare(0, 7, "HTTP/1.") != 0 || sl.size() < 12 || sl[8] != ' ') return false;
+  for (size_t i = 9; i < 12; i++)
+    if (sl[i] < '0' || sl[i] > '9') return false;
+  if (sl.size() > 12 && sl[12] != ' ') return false;
+  res_.status = std::atoi(sl.substr(9, 3).c_str());
+  res_.reason = sl.size() > 13 ? sl.substr(13) : "";
+
+  // Header lines, as in a request.
+  size_t pos = eol == std::string::npos ? head.size() : eol + 2;
+  while (pos < head.size()) {
+    size_t e = head.find("\r\n", pos);
+    if (e == std::string::npos) e = head.size();
+    const std::string line = head.substr(pos, e - pos);
+    size_t colon = line.find(':');
+    if (colon == std::string::npos || colon == 0) return false;
+    res_.headers.emplace_back(line.substr(0, colon), trim(line.substr(colon + 1)));
+    pos = e + 2;
+  }
+  return true;
 }
 
 Response text_response(int status, const std::string& reason, const std::string& text) {

@@ -23,6 +23,23 @@
 //
 // Why we need HTTP at all: it serves the test page to the browser, and the
 // WebSocket connection of Step 11 starts life as an HTTP request ("Upgrade").
+//
+// Step R3a — the CLIENT side, for the camera's calls to AWS (the KVS signaling
+// service's HTTPS API, then its WebSocket upgrade in R4): Request::serialize()
+// writes a request, ResponseParser reads the answer. A response has more ways
+// to say where its body ends than a request (RFC 9112 §6.3), in this order:
+//
+//   1. no body at all      1xx (e.g. 101 Switching Protocols: what follows is
+//                          the new protocol's bytes), 204 No Content, 304
+//   2. chunked             "Transfer-Encoding: chunked": the body comes in
+//                          pieces, each "<size in hex>\r\n<bytes>\r\n", ended
+//                          by a piece of size 0 (and optional trailer lines).
+//                          The server need not know the length in advance.
+//   3. Content-Length      exactly that many bytes, as for requests
+//   4. until the close     none of the above: the body ends when the server
+//                          closes the connection (finish())
+//
+// (A response to HEAD has no body whatever its headers say; we never send HEAD.)
 
 #pragma once
 
@@ -51,6 +68,11 @@ struct Request {
   // One parameter of the query string: for "/ws?room=demo&x=1", query("room")
   // is "demo". Empty string if absent. (No %-decoding: we only use plain names.)
   std::string query(const std::string& name) const;
+
+  // Step R3a, client side: the request as bytes ("HTTP/1.1" if version is
+  // empty). Adds "Content-Length" when there is a body, or for POST/PUT
+  // (an empty POST says "Content-Length: 0"), unless the headers have one.
+  std::string serialize() const;
 };
 
 enum class ParseStatus { NeedMore, Complete, Error };
@@ -91,6 +113,43 @@ struct Response {
 
   // Adds Content-Length automatically (unless the status forbids a body, e.g. 101).
   std::string serialize() const;
+
+  // Step R3a: case-insensitive, nullptr if absent (as Request::header).
+  const std::string* header(const std::string& name) const;
+};
+
+// Step R3a — reads a response the way RequestParser reads a request:
+// incremental, any fragment size, Complete / NeedMore / Error.
+class ResponseParser {
+ public:
+  static constexpr size_t kMaxHeaderBytes = 16 * 1024;  // AWS adds many x-amz-* headers
+  static constexpr size_t kMaxBodyBytes = 1024 * 1024;
+
+  ParseStatus feed(const uint8_t* data, size_t len);
+  // The connection closed. Complete for a body that runs until the close
+  // (rule 4); Error if the response was cut short.
+  ParseStatus finish();
+
+  const Response& response() const { return res_; }
+  // After Complete: bytes that followed the response. After a 101, the first
+  // bytes of the new protocol (WebSocket frames, R4).
+  std::string take_leftover();
+  void reset();
+
+ private:
+  enum class Body { none, chunked, length, until_close };
+  enum class Chunk { size_line, data, data_end, trailers };
+  bool parse_head(const std::string& head);
+  ParseStatus parse_chunks();
+
+  std::string buf_;
+  Response res_;
+  bool head_done_ = false;
+  Body body_ = Body::none;
+  size_t body_len_ = 0;   // Body::length
+  Chunk chunk_ = Chunk::size_line;
+  size_t chunk_left_ = 0;  // bytes of the current chunk still to come
+  ParseStatus status_ = ParseStatus::NeedMore;
 };
 
 Response text_response(int status, const std::string& reason, const std::string& text);
