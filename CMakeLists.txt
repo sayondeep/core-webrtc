@@ -51,6 +51,10 @@ add_library(wr_base STATIC
   src/crypto/sha256.cpp
   # Step 22 — the AES-128 block cipher (SRTP builds counter mode on it)
   src/crypto/aes.cpp
+  # C1.19a — TLS sessions (mbedTLS), sans I/O. Written for the CMAF recorder's
+  # uploads; moved here in Step R3b so the KVS signaling client (HTTPS to AWS)
+  # can use it without linking the recorder.
+  src/tls/session.cpp
   # Step 26 — H.264's bit-level syntax: u(n), Exp-Golomb ue/se/te (the CMAF
   # recorder reads SPS fields with it too, so it lives here, below wr)
   src/h264/bits.cpp

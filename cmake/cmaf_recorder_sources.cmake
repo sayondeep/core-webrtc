@@ -49,8 +49,8 @@ set(CMAF_RECORDER_SOURCES
   src/http2/client.cpp
   # C1.18c — a DASH-IF receiving entity's checks (sans I/O)
   src/ingest/receiver.cpp
-  # C1.19a — TLS sessions (mbedTLS), sans I/O
-  src/tls/session.cpp
+  # C1.19a — TLS sessions (mbedTLS), sans I/O: src/tls/session.cpp, now in wr_base
+  # (Step R3b: the KVS signaling client uses it too; the recorder gets it from wr_base)
   # C1.19b — a device's own key (PSA), signing request, nonce signature
   src/tls/keys.cpp
   # C1.20a — the uploader: ordered, resending uploads over one TLS + HTTP/2 connection

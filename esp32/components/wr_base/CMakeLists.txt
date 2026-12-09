@@ -21,6 +21,7 @@ idf_component_register(
     ${WR_ROOT}/src/crypto/psa_init.cpp
     ${WR_ROOT}/src/crypto/sha256.cpp
     ${WR_ROOT}/src/crypto/aes.cpp
+    ${WR_ROOT}/src/tls/session.cpp   # C1.19a TLS client/server; here since Step R3b (recorder + KVS signaling)
     ${WR_ROOT}/src/h264/bits.cpp
     ${WR_ROOT}/src/h264/nal.cpp
     ${WR_ROOT}/src/h264/sps.cpp
