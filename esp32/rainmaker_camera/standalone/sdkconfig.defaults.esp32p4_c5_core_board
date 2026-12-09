@@ -99,6 +99,17 @@ CONFIG_WIFI_RMT_TX_BA_WIN=16
 CONFIG_NETWORK_PROV_WIFI_STA_FAST_SCAN=y
 
 #
+# An optimised build: -O2 for our code and for Mbed TLS, instead of the
+# example's -Os (CONFIG_COMPILER_OPTIMIZATION_SIZE). Measured in esp32/peer
+# (Step 36): SRTP per packet 179 -> 152 us; it is paid once per packet and per
+# viewer. Flash is not short: 3.2 MB app slots, a 1.4 MB image. (The Matter
+# camera cannot do this: esp-matter's build sets -Os itself.)
+#
+# CONFIG_COMPILER_OPTIMIZATION_SIZE is not set
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
+
+#
 # FreeRTOS run-time statistics, for the CPU report CoreRTC prints.
 #
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y

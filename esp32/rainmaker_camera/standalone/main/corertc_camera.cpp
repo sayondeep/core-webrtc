@@ -9,6 +9,7 @@
 #include "corertc_camera.h"
 
 #include <esp_log.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -80,6 +81,15 @@ extern "C" void corertc_camera_start(const rmaker_camera_kvs_info_t *info)
     start->credentials.secret_access_key = info->secret_key;
     start->credentials.session_token = info->session_token;
     start->valid_seconds = info->valid_seconds;
+    // Real-time video: no modem sleep between packets. RainMaker starts Wi-Fi
+    // with the ESP-IDF default, WIFI_PS_MIN_MODEM (the C5 logs "pm start, type: 1"):
+    // the radio sleeps between beacons, about 100 ms apart. Measured in the
+    // Matter camera at 1080p25 / 4 Mbit/s: the send queue filled ("No buffer
+    // space available" by the hundred) and the RTT went from 40 to 750 ms.
+    // A mains-powered camera has no reason to sleep.
+    esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_LOGI(TAG, "Wi-Fi power save off: %s", esp_err_to_name(ps));
+
     // The loop's stack in internal RAM (as esp32/matter_camera's "corertc"): TLS
     // with RSA verification runs deep, and a PSRAM stack must never meet a flash
     // write. Core 1: core 0 has Wi-Fi, lwIP and RainMaker.
