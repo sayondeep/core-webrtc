@@ -5,8 +5,11 @@
  *
  *   SIGNALING part   task "corertc_sig", core 0      STREAMING part   task "corertc", core 1
  *   the KVS control plane (R3c: HTTPS)               pc::LocalStreamer: SDP, ICE, DTLS,
- *   the channel's WebSocket (R4b: TLS)               SRTP, RTP (and the camera, R5b)
- *   kvs::MasterSignaling: viewers <-> sessions
+ *   the channel's WebSocket (R4b: TLS)               SRTP, RTP, pacing, sending
+ *   kvs::MasterSignaling: viewers <-> sessions       the frame bus (frames in from the camera)
+ *
+ *   the camera thread (R5b), core 0: waits for the hardware encoder's next
+ *   frame and posts it to the streamer's loop (a pointer, not a copy)
  *                         ---- pc::Message, posted to the other loop ---->
  *                         <---------------------------------------------
  *
@@ -20,6 +23,7 @@
 
 #include "corertc_camera.h"
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_wifi.h>
@@ -28,6 +32,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -36,11 +41,20 @@
 #include "kvs/control_plane.h"
 #include "kvs/master_signaling.h"
 #include "kvs/signaling_channel.h"
+#include "media/camera_source.h"
+#include "media/frame_bus.h"
 #include "pc/local_streamer.h"
+#include "wr_camera.h"
 
 namespace {
 
 const char *TAG = "corertc";
+
+// Which core does what (Step R5b; R5c measures each choice and keeps or drops it).
+// This camera has no recorder, so core 0 has room that the Matter camera does not.
+constexpr int kMediaCore = 1;      // the streamer's loop: the bottleneck, alone on its core
+constexpr int kSignalingCore = 0;  // KVS HTTPS, WebSocket, TLS, JSON
+constexpr int kCameraCore = 0;     // the capture thread (the Matter camera: core 1, ~10 % of it)
 
 // What RainMaker handed over, copied: its strings live only during the callback.
 struct Start {
@@ -65,7 +79,15 @@ struct Camera {
 
     // ---- the streaming part (task "corertc", core 1)
     wr::EventLoop media_loop;
+    std::unique_ptr<wr_camera::P4Camera> camera;        // the sensor and the hardware encoder (R5b)
+    std::unique_ptr<wr::media::CameraSource> source;    // its capture thread
+    std::unique_ptr<wr::media::FrameBus> bus;           // frames to every viewer's sender
     std::unique_ptr<wr::pc::LocalStreamer> streamer;
+    uint32_t bitrate = 0;
+    uint64_t last_published = 0;
+    std::map<wr::pc::SessionId, uint64_t> last_bytes;   // per viewer, for the status line
+
+    void status();
 
     void wire();
     void join();
@@ -204,12 +226,38 @@ void Camera::on_message(const wr::kvs::Incoming &m)
     }
 }
 
-// The streaming part. R5a: it negotiates and connects (ICE, DTLS) but has no
-// camera yet, so no picture is sent: R5b adds the frame source.
+// The streaming part: the camera, the frame bus, and the streamer that
+// negotiates, connects (ICE, DTLS) and sends the frames as SRTP.
 void Camera::start_streamer()
 {
+    // Step 37's camera: SC2336 at 1080p25 through the P4's hardware H.264
+    // encoder, 4 Mbit/s, a keyframe every 2 s (wr_camera::Config's defaults).
+    wr_camera::Config cc;
+    bitrate = cc.bitrate;
+    std::string why;
+    camera = wr_camera::P4Camera::open(cc, &why);
+    if (camera) {
+        wr::media::CameraSource::Options co;
+        co.core = kCameraCore;
+        source = std::make_unique<wr::media::CameraSource>(media_loop, *camera, co);
+        // The bus starts the camera with the first viewer and stops it with the
+        // last: no viewer, no capture, no encoding.
+        bus = std::make_unique<wr::media::FrameBus>(source.get());
+        ESP_LOGI(TAG, "camera %dx%d at %d fps, %.1f Mbit/s, profile-level-id %s (capture thread on core %d)", cc.width,
+                 cc.height, cc.fps, cc.bitrate / 1e6, camera->profile_level_id().c_str(), kCameraCore);
+    } else {
+        ESP_LOGE(TAG, "camera: %s. Viewers will connect but get no picture.", why.c_str());
+    }
+
     wr::pc::Configuration config;
     config.media.push_back(wr::pc::camera_video_capability());
+    // The level the encoder really writes (Step 36), so the answer tells the truth.
+    if (camera) {
+        for (wr::sdp::Codec &c : config.media[0].codecs) {
+            size_t at = c.fmtp.find("profile-level-id=");
+            if (c.is("H264") && at != std::string::npos) c.fmtp.replace(at + 17, 6, camera->profile_level_id());
+        }
+    }
     // ACCEPT the viewer's audio section, send nothing on it (until Step 42), as
     // in esp32/matter_camera: SmartThings' player froze after 3 frames when the
     // audio section was rejected, and the KVS SDK on this board (no microphone)
@@ -234,6 +282,16 @@ void Camera::start_streamer()
         config.media.push_back(audio);
     }
     streamer = std::make_unique<wr::pc::LocalStreamer>(media_loop, config);
+    if (bus) {
+        // Pacing at 2.5 x the bitrate (libwebrtc's factor), and the encoder
+        // follows the link between 2 Mbit/s and the configured rate: both as
+        // measured for this board's P4 -> C5 -> air path in the Matter camera
+        // (Steps 39, 39b).
+        wr::rtp::Pacer::Config pacing;
+        pacing.rate_bps = cc.bitrate * 5 / 2;
+        streamer->set_video(bus.get(), pacing);
+        streamer->set_bitrate_range(2'000'000, cc.bitrate);
+    }
     streamer->on_log = [](const std::string &s) { std::printf("   %s\n", s.c_str()); };
     streamer->on_message = [this](const wr::pc::Message &m) {  // on the media loop
         if (m.type == wr::pc::MessageType::Answer) {
@@ -254,6 +312,89 @@ void Camera::start_streamer()
     };
 }
 
+// Every 5 s while somebody watches, on the media loop: frames from the camera,
+// and per viewer what was sent and what the pacer holds.
+void Camera::status()
+{
+    media_loop.add_timer(5000, [this] { status(); });
+    if (!bus || streamer->session_count() == 0) {
+        last_bytes.clear();
+        last_published = bus ? bus->frames_published() : 0;
+        return;
+    }
+    const uint64_t published = bus->frames_published();
+    std::string line;
+    for (wr::pc::SessionId id : streamer->session_ids()) {
+        const wr::pc::LocalStreamer::Session *s = streamer->session(id);
+        if (!s || !s->video_sender() || !s->pacer()) continue;
+        const uint64_t bytes = s->video_sender()->bytes();
+        const uint64_t before = last_bytes.count(id) ? last_bytes[id] : bytes;
+        last_bytes[id] = bytes;
+        char item[160];
+        std::snprintf(item, sizeof item, " | #%u %.2f Mbit/s, %llu frames, pacer %u queued %llu dropped %llu busy, %llu resent",
+                      unsigned(id), double(bytes - before) * 8 / 5e6, (unsigned long long)s->video_sender()->frames(),
+                      (unsigned)s->pacer()->queued_packets(), (unsigned long long)s->pacer()->dropped(),
+                      (unsigned long long)s->pacer()->busy(), (unsigned long long)s->resends_sent());
+        line += item;
+    }
+    ESP_LOGI(TAG, "video: %.1f fps from the camera, %u viewer(s)%s", double(published - last_published) / 5.0,
+             (unsigned)streamer->session_count(), line.c_str());
+    last_published = published;
+}
+
+// Every 5 s: how busy each core is (FreeRTOS run-time counters: the share NOT
+// spent in IDLE0 / IDLE1), the tasks above 3 % of a core with the core they are
+// pinned to ("*" = either), and free memory. As in esp32/matter_camera: the
+// tool for deciding which task belongs on which core (R5c).
+void report_task(void *)
+{
+    struct Seen {
+        UBaseType_t number;
+        uint32_t runtime;
+    };
+    static Seen seen[56];
+    size_t seen_n = 0;
+    uint32_t last_idle[2] = {0, 0}, last_total = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        static TaskStatus_t tasks[56];
+        configRUN_TIME_COUNTER_TYPE total = 0;
+        UBaseType_t n = uxTaskGetSystemState(tasks, 56, &total);
+        uint32_t idle[2] = {last_idle[0], last_idle[1]};
+        for (UBaseType_t i = 0; i < n; i++) {
+            if (std::strcmp(tasks[i].pcTaskName, "IDLE0") == 0) idle[0] = uint32_t(tasks[i].ulRunTimeCounter);
+            if (std::strcmp(tasks[i].pcTaskName, "IDLE1") == 0) idle[1] = uint32_t(tasks[i].ulRunTimeCounter);
+        }
+        const double dt = double(uint32_t(total) - last_total);
+        if (dt > 0 && last_total != 0) {
+            std::string line = "tasks:";
+            for (UBaseType_t i = 0; i < n; i++) {
+                if (std::strncmp(tasks[i].pcTaskName, "IDLE", 4) == 0) continue;
+                uint32_t before = uint32_t(tasks[i].ulRunTimeCounter);
+                for (size_t k = 0; k < seen_n; k++)
+                    if (seen[k].number == tasks[i].xTaskNumber) before = seen[k].runtime;
+                const double pct = 100.0 * double(uint32_t(tasks[i].ulRunTimeCounter) - before) / dt;
+                if (pct < 3) continue;
+                const BaseType_t core = xTaskGetCoreID(tasks[i].xHandle);
+                char item[48];
+                std::snprintf(item, sizeof item, " %s %.0f%% (%s)", tasks[i].pcTaskName, pct,
+                              core == tskNO_AFFINITY ? "*" : (core == 0 ? "0" : "1"));
+                line += item;
+            }
+            ESP_LOGI(TAG, "cpu: core 0 %.0f %%, core 1 %.0f %% | internal RAM free %u kB (lowest %u kB) | PSRAM free %u kB (lowest %u kB)",
+                     100.0 * (1 - (idle[0] - last_idle[0]) / dt), 100.0 * (1 - (idle[1] - last_idle[1]) / dt),
+                     unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     unsigned(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                     unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024));
+            ESP_LOGI(TAG, "%s", line.c_str());
+        }
+        seen_n = 0;
+        for (UBaseType_t i = 0; i < n && seen_n < 56; i++) seen[seen_n++] = {tasks[i].xTaskNumber, uint32_t(tasks[i].ulRunTimeCounter)};
+        last_idle[0] = idle[0], last_idle[1] = idle[1], last_total = uint32_t(total);
+    }
+}
+
 void signaling_task(void *arg)
 {
     Camera *camera = static_cast<Camera *>(arg);
@@ -266,7 +407,8 @@ void media_task(void *arg)
 {
     Camera *camera = static_cast<Camera *>(arg);
     camera->start_streamer();
-    ESP_LOGI(TAG, "streamer ready (no camera yet: R5b), up to %u viewers", (unsigned)camera->streamer->max_sessions());
+    camera->status();
+    ESP_LOGI(TAG, "streamer ready, up to %u viewers", (unsigned)camera->streamer->max_sessions());
     camera->media_loop.run();  // forever; messages posted before this point are waiting in it
     vTaskDelete(nullptr);
 }
@@ -298,8 +440,9 @@ extern "C" void corertc_camera_start(const rmaker_camera_kvs_info_t *info)
     // signaling part posts to it as soon as the control plane answers.
     //   core 1: the streamer alone (the media path is the bottleneck: Step 39b)
     //   core 0: signaling, beside Wi-Fi, lwIP and RainMaker (no recorder here)
-    if (xTaskCreatePinnedToCore(media_task, "corertc", 16384, camera, 5, nullptr, 1) != pdPASS ||
-        xTaskCreatePinnedToCore(signaling_task, "corertc_sig", 16384, camera, 5, nullptr, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(media_task, "corertc", 16384, camera, 5, nullptr, kMediaCore) != pdPASS ||
+        xTaskCreatePinnedToCore(signaling_task, "corertc_sig", 16384, camera, 5, nullptr, kSignalingCore) != pdPASS) {
         ESP_LOGE(TAG, "cannot start the corertc tasks");
     }
+    xTaskCreatePinnedToCore(report_task, "corertc_report", 4096, nullptr, 1, nullptr, 0);
 }

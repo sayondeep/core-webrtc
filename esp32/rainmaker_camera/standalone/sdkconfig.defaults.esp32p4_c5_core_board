@@ -64,6 +64,22 @@ CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
 CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
 
 #
+# Camera: SC2336 on MIPI-CSI, 1080p25 RAW10: what the CoreRTC camera (Step 37,
+# esp32/components/wr_camera) uses on this board, as in esp32/matter_camera.
+#
+CONFIG_CAMERA_SC2336=y
+CONFIG_CAMERA_SC2336_MIPI_RAW10_1920X1080_25FPS_2_LANE=y
+CONFIG_CAMERA_SC2336_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS_2_LANE=y
+
+#
+# lwIP's task on core 0 (default: no affinity). This camera has no recorder, so
+# core 0 has room, and core 1 is kept for the media loop (Step R5b; measured in
+# R5c). With core locking (esp32/lwip.defaults) our sendto() runs lwIP in our
+# own task anyway; this pins what remains: the receive path and lwIP's timers.
+#
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+
+#
 # PSRAM and FreeRTOS tick as on every CoreRTC app on this board; PSRAM for
 # plain malloc/new (CoreRTC's frames and queues; psram.defaults keeps 128 KiB
 # internal for DMA).

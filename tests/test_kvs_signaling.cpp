@@ -195,6 +195,7 @@ struct FakeKvs {
         send_plain(ws::encode_frame(ws::Opcode::Pong, f.payload));
         send_plain(ws::encode_frame(ws::Opcode::Text, message("ICE_CANDIDATE", kCandidatePayload)));
         send_plain(ws::encode_frame(ws::Opcode::Text, "this is not JSON"));
+        send_plain(ws::encode_frame(ws::Opcode::Text, ""));  // the service's ack of a message of ours
         send_plain(ws::encode_frame(ws::Opcode::Text, "{\"messageType\":\"GO_AWAY\"}"));
         send_plain(ws::encode_frame(ws::Opcode::Close, ws::close_payload(1001, "going away")));
       } else if (f.opcode == ws::Opcode::Close) {
@@ -261,6 +262,7 @@ TEST(kvs_signaling_channel_over_tls_against_a_local_service) {
     CHECK(got[2].type == Incoming::Type::go_away);
   }
   CHECK_EQ(bad.size(), size_t(1));  // reported, and the connection stayed
+  CHECK_EQ(channel.acks(), uint64_t(1));  // the empty text: an acknowledgement, not a bad message
   CHECK_EQ(closed_why, std::string("closed by the service: 1001 going away"));
   CHECK(!channel.is_open());
 }

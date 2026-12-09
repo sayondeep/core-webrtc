@@ -50,6 +50,8 @@ dependencies:
     path: ../../../components/wr_base
   wr_media:
     path: ../../../components/wr_media
+  wr_camera:
+    path: ../../../components/wr_camera
 
   # Local components
   rmaker_camera:

@@ -63,6 +63,8 @@ class SignalingChannel {
   bool send(const std::string& text);
   void close();  // no on_closed follows
   bool is_open() const { return ws_.open(); }
+  // How many of our messages the service acknowledged (an empty text each).
+  uint64_t acks() const { return acks_; }
 
  private:
   void flush();  // the WebSocket client's bytes -> the TLS stream
@@ -77,6 +79,7 @@ class SignalingChannel {
   std::unique_ptr<net::TlsStream> stream_;
   EventLoop::TimerId ping_timer_ = 0;
   bool closed_reported_ = false;
+  uint64_t acks_ = 0;
 };
 
 }  // namespace wr::kvs

@@ -28,6 +28,7 @@
 //      ICE_CANDIDATE  {"candidate":"candidate:...","sdpMid":"0","sdpMLineIndex":0}
 //    The service only relays it; it never looks inside.
 //
+//    An EMPTY text message is the service's acknowledgement of one WE sent.
 //    GO_AWAY: the service will close this connection soon (reconnect).
 //    RECONNECT_ICE_SERVER: the TURN servers are about to expire (ask again).
 //    STATUS_RESPONSE: the service's verdict on a message WE sent (R5).

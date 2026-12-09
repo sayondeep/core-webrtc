@@ -296,6 +296,30 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_handler_register(RMAKER_EVENT, ESP_EVENT_ANY_ID,
                                                &rainmaker_event_handler, NULL));
 
+#if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
+    /* CoreRTC, esp-hosted 2.13: start the C5's BLE controller before BLE
+     * provisioning; NimBLE on the P4 reaches it over VHCI. A P4-only reset
+     * leaves the C5 running (its controller may still be up from the last
+     * boot), so stop it first; both calls fail harmlessly on a fresh C5.
+     *
+     * HERE, before esp_rmaker_start(), and not after it where the example
+     * sets up BT for esp-hosted 3.x: each of these calls is a request to the
+     * C5 that waits for its reply, and esp-hosted 2.13 keeps the replies of
+     * all waiting tasks in ONE queue (rpc_core.c: get_response() takes "the
+     * next one"). RainMaker's task asks the C5 for the access point's info as
+     * soon as it starts; when both tasks waited at once and the later one ran
+     * first, they swapped replies: RainMaker read our "success" as its own
+     * and copied an access-point record from a garbage pointer (Load access
+     * fault in rpc_wifi_sta_get_ap_info, at every boot once the timing
+     * settled that way). Before RainMaker's task exists, only this task
+     * talks to the C5. */
+    esp_hosted_bt_controller_disable();
+    esp_hosted_bt_controller_deinit(false);
+    if (esp_hosted_bt_controller_init() != ESP_OK || esp_hosted_bt_controller_enable() != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to start the co-processor's BT controller");
+    }
+#endif
+
     /* Initialize RainMaker device */
     initialize_rainmaker_device();
 
@@ -321,17 +345,8 @@ void app_main(void)
         ESP_LOGW(TAG, "Failed to set up the co-processor BT host stack");
     }
 #endif
-#if CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE
-    /* CoreRTC, esp-hosted 2.13: start the C5's BLE controller before BLE
-     * provisioning; NimBLE on the P4 reaches it over VHCI. A P4-only reset
-     * leaves the C5 running (its controller may still be up from the last
-     * boot), so stop it first; both calls fail harmlessly on a fresh C5. */
-    esp_hosted_bt_controller_disable();
-    esp_hosted_bt_controller_deinit(false);
-    if (esp_hosted_bt_controller_init() != ESP_OK || esp_hosted_bt_controller_enable() != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to start the co-processor's BT controller");
-    }
-#endif
+    /* CoreRTC: the C5's BLE controller is started further up, before
+     * esp_rmaker_start() (see there for why). */
 
     /* Start the Wi-Fi and wait for connection */
     ESP_LOGI(TAG, "Starting Wi-Fi provisioning or connection...");

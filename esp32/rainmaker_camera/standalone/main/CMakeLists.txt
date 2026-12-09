@@ -12,4 +12,6 @@ idf_component_register(
              "mbedtls"
              "lwip"
              "wr"     # CoreRTC (esp32/components): the WebRTC stack and its KVS signaling client
+             "wr_media"   # frames and the frame bus
+             "wr_camera"  # the P4's camera and hardware H.264 encoder (Step 37)
     )

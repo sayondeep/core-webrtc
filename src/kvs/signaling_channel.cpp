@@ -20,6 +20,13 @@ SignalingChannel::SignalingChannel(EventLoop& loop, Config config, Events events
           if (ev_.on_open) ev_.on_open();
         };
         e.on_message = [this](bool, const std::string& text) {
+          // An EMPTY text is the service's acknowledgement of a message we sent
+          // (one per SDP_ANSWER / ICE_CANDIDATE, ~400 ms later from us-east-1;
+          // a refusal comes as a STATUS_RESPONSE instead). Counted, not parsed.
+          if (text.empty()) {
+            acks_++;
+            return;
+          }
           Incoming message;
           std::string error;
           if (parse_incoming(text, &message, &error)) {
