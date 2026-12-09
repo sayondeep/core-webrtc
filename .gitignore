@@ -11,6 +11,7 @@ esp32/**/sdkconfig.old
 # C6 esp-hosted slave firmware is generated from the component registry example
 esp32/c6_slave/
 esp32/c5_slave/
+esp32/c5_slave_v3/
 # per-board build folders and sdkconfigs (idf.py -B build_<x> -DWR_BOARD=<board>)
 esp32/**/build_*/
 esp32/**/sdkconfig.esp32*

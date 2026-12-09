@@ -3,17 +3,17 @@
 # for the RainMaker camera, with CoreRTC instead of the KVS SDK. Layered on top
 # of the example's sdkconfig.defaults + sdkconfig.defaults.esp32p4 and CoreRTC's
 # shared files; overrides only this board's deltas. (The example's own
-# sdkconfig.defaults.p4_c5_core_board.esp32p4 is for esp-hosted 3.x and the
-# KVS SDK's slave_flasher, and is not used.)
+# sdkconfig.defaults.p4_c5_core_board.esp32p4 turns on the KVS SDK's
+# slave_flasher, and is not used.)
 #
-# Build with IDF 6.2, and RMAKER_PATH, ESP_HOSTED_PATH, ESP_WIFI_REMOTE_PATH
-# exported (see main/idf_component.yml):
+# Build with IDF 6.2, and RMAKER_PATH exported (see main/idf_component.yml):
 #   idf.py -B build_p4_c5 -D SDKCONFIG=sdkconfig.esp32p4_c5_core_board \
 #     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;../../psram.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
 #     set-target esp32p4 build
 #
-# The C5 runs esp-hosted slave firmware 2.13.1 with Wi-Fi AND the Bluetooth LE
-# controller (HCI over SDIO), using its PSRAM: esp32/c5_slave, see esp32/README.md.
+# The C5 runs esp-hosted 3.1.0 co-processor firmware with Wi-Fi AND the
+# Bluetooth LE controller (HCI over SDIO), using its PSRAM: esp32/c5_slave_v3,
+# see esp32/README.md. Host and co-processor must be the same release.
 #
 
 #
@@ -34,34 +34,22 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.16mb.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.16mb.csv"
 
 #
-# esp_hosted 2.13.1 to the C5 over SDIO slot 1, 4-bit: the same pins as every
-# CoreRTC app on this board. (The example's P4 file sets esp-hosted 3.x names
-# and the Function EV board's pins; 2.13 ignores them.)
+# esp-hosted 3.1.0 to the C5 over SDIO. esp-hosted knows this board: one
+# option sets slot 1, 4-bit, CMD 51, CLK 50, D0-D3 49/48/53/52 and reset 54,
+# and overrides the Function EV board's pins in the example's P4 file. The
+# example's P4 file already selects the host role, Bluetooth through the
+# co-processor (ESP_HOSTED_HOST_FEAT_BT, NimBLE on the P4) and esp_wifi_remote
+# over esp-hosted. The link comes up by itself before app_main (no slave
+# flasher here to wait for).
 #
-CONFIG_ESP_HOSTED_ENABLED=y
-CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
 CONFIG_SLAVE_IDF_TARGET_ESP32C5=y
-CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y
-CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
-CONFIG_ESP_HOSTED_SDIO_BUS_WIDTH=4
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=51
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=50
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=49
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=48
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=53
-CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=52
-CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+CONFIG_ESP_HOSTED_P4_C5_CORE_BOARD=y
 
 #
-# Bluetooth LE for provisioning: NimBLE host on the P4, the controller on the
-# C5, HCI through esp-hosted (VHCI), as in esp32/matter_camera.
+# No peer-data channel: the example turns it on for the KVS SDK's
+# webrtc_bridge (split mode), which is not here.
 #
-CONFIG_BT_ENABLED=y
-CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_CONTROLLER_DISABLED=y
-CONFIG_BT_NIMBLE_TRANSPORT_UART=n
-CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
-CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+# CONFIG_ESP_HOSTED_HOST_FEAT_PEER_DATA is not set
 
 #
 # Camera: SC2336 on MIPI-CSI, 1080p25 RAW10: what the CoreRTC camera (Step 37,
@@ -90,9 +78,10 @@ CONFIG_FREERTOS_HZ=1000
 
 #
 # The P4 -> C5 send queue and the A-MPDU TX window, as measured for live video
-# in esp32/matter_camera (sdkconfig.defaults.esp32p4_c5_core_board there).
+# in esp32/matter_camera (sdkconfig.defaults.esp32p4_c5_core_board there, with
+# esp-hosted 2.13; 3.x names the queue ESP_HOSTED_HOST_SDIO_TX_Q_SIZE, default 20).
 #
-CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=64
+CONFIG_ESP_HOSTED_HOST_SDIO_TX_Q_SIZE=64
 CONFIG_WIFI_RMT_TX_BA_WIN=16
 
 #

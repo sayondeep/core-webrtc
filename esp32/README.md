@@ -110,6 +110,44 @@ download mode by hand (hold BOOT, press RESET, release BOOT), flash with
 Its console must then show `ESP-Hosted-MCU Slave FW version :: 2.13.1` and `Transport used :: SDIO only`;
 the P4 side prints `Identified slave [esp32c5]`.
 
+## C5 co-processor firmware for esp-hosted 3.1.0 (the RainMaker camera)
+
+`esp32/rainmaker_camera` uses esp-hosted **3.1.0** (the Matter camera is still on 2.13.1).
+Host and co-processor must be the same release, so the C5 needs 3.1.0 firmware for it:
+esp-hosted's stock co-processor example, plus Bluetooth, PSRAM, and the flash layout of
+`c5_slave` above, so the Wi-Fi credentials the C5 keeps survive a change between the two
+firmwares. The example is taken from the copy of esp-hosted that a build of the RainMaker
+camera downloads:
+
+```bash
+cd esp32
+cp -R rainmaker_camera/standalone/managed_components/espressif__esp_hosted/examples/wifi/sta/cp c5_slave_v3
+cd c5_slave_v3                                # git-ignored, generated
+sed -i '' "s/version: '\*'/version: '3.1.0'/" main/idf_component.yml
+sed -i '' '/^CONFIG_BT_ENABLED=n$/d' sdkconfig.defaults sdkconfig.defaults.esp32c5
+sed -i '' 's/partitions_eh_cp_ota_4m.csv/partitions.esp32c5.csv/' sdkconfig.defaults.esp32c5
+cp ../c5_slave/partitions.esp32c5.csv .       # table at 0xc000, settings 0x10000, app 0x20000
+printf '%s\n' CONFIG_PARTITION_TABLE_OFFSET=0xc000 \
+  CONFIG_BT_ENABLED=y CONFIG_BT_CONTROLLER_ONLY=y CONFIG_BT_LE_HCI_INTERFACE_USE_RAM=y \
+  CONFIG_ESP_HOSTED_CP_FEAT_BT=y \
+  CONFIG_SPIRAM=y CONFIG_SPIRAM_IGNORE_NOTFOUND=y CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y \
+  CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536 >> sdkconfig.defaults.esp32c5
+idf.py set-target esp32c5 build
+cd build && python -m esptool --chip esp32c5 -p <C5 port> -b 460800 \
+  --before default-reset --after hard-reset write-flash "@flash_args"
+```
+
+Bluetooth: the controller for the host's NimBLE (RainMaker provisions over BLE). PSRAM:
+without it Wi-Fi, esp-hosted and the Bluetooth controller share the internal RAM; 64 KiB
+of internal RAM stays free for DMA (the SDIO buffers).
+
+Stop any P4 firmware built for the other release first (hold the P4 in download mode:
+`esptool --chip esp32p4 -p <P4 port> --after no-reset chip-id`): its SDIO retries reset
+the C5 through GPIO 54 in the middle of the flashing. The P4's log then shows
+`eh_sdio: transport[host]: SDIO 4-bit 40000 kHz CLK=50 CMD=51 ...` and
+`coprocessor transport size: 1536`. To go back to 2.13.1 (the Matter camera), flash
+`c5_slave` again; the app is at the same address.
+
 ## One-time: C6 esp-hosted slave firmware
 
 Only needed on a new board, or if `esp_hosted` changes major/minor version

@@ -25,21 +25,16 @@ dependencies:
   # kvs_webrtc, media_stream, slave_flasher, the P4-EYE BSP). The WebRTC stack
   # and its KVS signaling client come from this repository (Steps R2-R5).
 
+  # CoreRTC: esp-hosted 3.1.0 and esp_wifi_remote from the registry, as in the
+  # example. The C5 must run co-processor firmware of the same release
+  # (esp32/c5_slave_v3, see esp32/README.md). The Matter camera is still on
+  # 2.13.1 (ESP_HOSTED_PATH) with the 2.13.1 firmware in esp32/c5_slave.
   espressif/esp_hosted:
-    # CoreRTC: esp-hosted-mcu v2.13.1 checked out at ESP_HOSTED_PATH, in a
-    # folder named esp_hosted (an override takes the folder's name), instead of
-    # the registry's 3.1.0. It must match the C5's slave firmware (esp32/c5_slave,
-    # 2.13.1), as in esp32/matter_camera.
-    override_path: ${ESP_HOSTED_PATH}
-    version: "*"
+    version: "3.1.0"
     rules:
       - if: "target in [esp32p4]"
   espressif/esp_wifi_remote:
-    # CoreRTC: esp-wifi-remote at tag wifi_remote-v1.6.5
-    # (components/esp_wifi_remote) at ESP_WIFI_REMOTE_PATH, as in
-    # esp32/matter_camera.
-    override_path: ${ESP_WIFI_REMOTE_PATH}
-    version: "*"
+    version: ">=1.3.1"
     rules:
       - if: "target in [esp32p4]"
 
