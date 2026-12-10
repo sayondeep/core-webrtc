@@ -1,0 +1,10 @@
+dependencies:
+  esp_webrtc:
+    path: ${EWSOL_PATH}/components/esp_webrtc
+    version: "*"
+  espressif/esp_peer:
+    override_path: ${EWSOL_PATH}/components/esp_peer
+    version: "*"
+    public: true
+  espressif/cjson:
+    version: "~1.7"

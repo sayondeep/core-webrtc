@@ -450,6 +450,21 @@ later run on the C5, as signaling does in the KVS port's split mode.
 
 Out of home needs the KVS TURN servers: Step 48.
 
+### The same camera on esp-webrtc-solution  *(started 2026-12-10)*
+
+A third version of the camera, for comparison: the same RainMaker part, with Espressif's
+esp-webrtc-solution (`esp_peer`, closed library; its KVS signaling) instead of our stack
+(`esp32/rainmaker_camera/ewsol`, checkout `~/esp/esp-webrtc-solution` at dc3ab92 as `EWSOL_PATH`).
+Its `esp_webrtc` layer and `kvs_master` solution serve one viewer; `esp_peer` itself runs several.
+
+| # | Build | ✅ Done when |
+|---|---|---|
+| **E1a** ✅ | RainMaker's channel and credentials into their KVS signaling; join as master | The app's offer arrives on the board |
+| **E1b** | One `esp_peer` answers; video from `wr_camera` | Live view in the app, one viewer |
+| **E2** | Credentials renewed before they expire (our copy of their signaling) | Survives a renewal |
+| **E4** | Several `esp_peer`s, signaling routed by viewer, one encoder to all | Five viewers in the app |
+| **E5** | Measured like R5c | One table: ours, KVS SDK, esp-webrtc-solution |
+
 ---
 
 # Track B — Required plug-ins: every remaining WebRTC concept
@@ -1807,3 +1822,12 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **The limit moved from the link to the CPU:** with five viewers core 1 is nearly full while core 0 is under 25 %. The viewer limit is 5.
 - **Still open:** BLE provisioning on 3.1.0 (the camera was already provisioned); more runs at four and five viewers (on 2.13.1 the wedge was intermittent); the Matter camera on this board needs the C5 flashed back to `c5_slave` until it moves too.
 - Image 2.64 MB of a 3.2 MB slot (19 % free).
+
+### E1a — The camera on esp-webrtc-solution joins its channel: two bugs in their KVS signaling
+- **What esp-webrtc-solution is:** three layers. `esp_peer_signaling` is an interface with AppRTC, WHIP, Janus and KVS behind it; `esp_peer` is the peer connection (ICE, DTLS, SRTP, RTP, data channel), shipped as a closed library; `esp_webrtc` is the open glue tying both to their capture and playback. The one-viewer limit is in the glue: `esp_webrtc` keeps one connection, and their KVS signaling keeps one viewer ID. So the camera skips `esp_webrtc` (it also insists on their capture component) and will drive `esp_peer` itself.
+- **Credentials at run time without touching their code:** their KVS signaling reads its keys and channel from four plain global pointers set from menuconfig. Pointing them at RainMaker's values before starting it is enough for now. The region is a build-time macro, so the build sets `us-east-1` and the camera checks RainMaker's region against it.
+- **Bug 1, IDF 6.2:** with the P4's hardware SHA, mbedTLS 4 hashes through a PSA driver and leaves out the old `mbedtls_sha256_*` functions, which their AWS signing calls. A four-function shim on `psa_hash_*` keeps the hardware hashing. The linker needs `-u` for each, because their component links after ours.
+- **Bug 2, offers silently lost:** the WebSocket client reads with a 4 KB buffer. A bigger message arrives in pieces that all carry the frame's FIN flag, told apart only by `payload_offset`/`payload_len`. Their handler took FIN to mean "whole message" and parsed each piece alone. The app's ICE candidates (small) got through; its offer (4–5.5 KB of SDP, more once base64-wrapped in JSON) never did, without any error. Our copy of their signaling (`components/kvs_signaling`, changes marked "CoreRTC fix") puts the pieces back together first. That copy is also where credential renewal (E2) and per-viewer routing (E4) will go.
+- **Their logs print secrets** (the TURN password, the signed URL with the session token) at INFO during the join. Their tags stay at WARN until the join is done; after that they only print messages.
+- **Debugging lesson:** the P4's USB console drops whatever it prints while nothing reads it. The first live-view attempt left no trace, so a status line every 30 s (WebSocket open or closed, offers, candidates) now shows the state whenever someone looks.
+- **Result:** joined at 9.8–13.4 s after boot (3.2–3.4 s from credentials to an open WebSocket); the app's offers arrive (4080 and 5518 bytes of SDP). Image 1.5 MB. The node kept its RainMaker claim and Wi-Fi because the partition table is the same as `standalone`'s.

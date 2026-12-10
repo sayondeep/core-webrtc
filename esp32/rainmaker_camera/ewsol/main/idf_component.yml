@@ -1,0 +1,55 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## Required IDF version
+  idf:
+    version: ">=5.4.0"
+  espressif/esp_rainmaker:
+    version: ">=1.0"
+    # The esp-rainmaker checkout the standalone example came from, at RMAKER_PATH.
+    override_path: ${RMAKER_PATH}/components/esp_rainmaker
+  espressif/button:
+    version: "^4.1.4"
+  espressif/json_parser:
+    version: "~2.0.0"
+  espressif/rmaker_common:
+    version: "*"
+  espressif/rmaker_app_reset:
+    version: "*"
+  espressif/rmaker_app_network:
+    version: "*"
+  espressif/rmaker_app_insights:
+    version: "*"
+
+  # esp-hosted 3.1.0 to the C5, as in ../standalone (C5: esp32/c5_slave_v3).
+  espressif/esp_hosted:
+    version: "3.1.0"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_wifi_remote:
+    version: ">=1.3.1"
+    rules:
+      - if: "target in [esp32p4]"
+
+  # esp-webrtc-solution, at EWSOL_PATH: the same components and paths as its
+  # solutions/kvs_master. esp_webrtc is here only for the signaling interface
+  # (esp_peer_signaling.h); its esp_webrtc_open() is not used (one viewer only).
+  # Its KVS signaling is NOT taken from the checkout: ../components/kvs_signaling
+  # is our copy, with fixes (found by the project's components/ folder).
+  espressif/esp_peer:
+    version: "*"
+    override_path: ${EWSOL_PATH}/components/esp_peer
+  esp_webrtc:
+    path: ${EWSOL_PATH}/components/esp_webrtc
+  webrtc_utils:
+    path: ${EWSOL_PATH}/components/webrtc_utils
+  tempotian/media_lib_utils:
+    version: "*"
+    override_path: ${EWSOL_PATH}/components/media_lib_utils
+  tempotian/av_render:
+    version: "*"
+    override_path: ${EWSOL_PATH}/components/av_render
+
+  # Local components: RainMaker's channel and AWS credentials (shared with ../standalone)
+  rmaker_camera:
+    path: ../../components/rmaker_camera
+    version: "*"
