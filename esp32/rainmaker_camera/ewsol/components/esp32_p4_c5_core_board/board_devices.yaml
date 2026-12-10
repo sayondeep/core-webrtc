@@ -1,0 +1,17 @@
+# Devices of the ESP32-P4 + C5 core board used by the camera (Step E1b): the
+# SC2336 on MIPI-CSI. No audio codec, display or SD card here. Unlike the
+# Function-EV board, no ldo peripheral: esp_video powers the MIPI PHY itself
+# (dont_init_ldo: false), as on this board before.
+devices:
+  - name: camera
+    type: camera
+    version: default
+    sub_type: "csi"   # The bus type: csi
+    config:
+      csi_config:
+        reset_io: -1
+        pwdn_io: -1
+        dont_init_ldo: false
+    peripherals:
+      - i2c_name: i2c_master
+        frequency: 100000

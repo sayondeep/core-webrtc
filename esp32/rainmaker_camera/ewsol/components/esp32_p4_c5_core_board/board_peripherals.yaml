@@ -1,0 +1,12 @@
+# Peripherals of the ESP32-P4 + C5 core board used by the camera (Step E1b).
+# The camera's control bus (SCCB) is I2C 0 on SDA 7 / SCL 8, as on the
+# ESP32-P4-Function-EV-Board (esp_boards/esp32_p4_function_ev_board).
+peripherals:
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      pins:
+        sda: 7
+        scl: 8

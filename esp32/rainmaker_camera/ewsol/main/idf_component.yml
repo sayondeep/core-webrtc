@@ -48,6 +48,17 @@ dependencies:
   tempotian/av_render:
     version: "*"
     override_path: ${EWSOL_PATH}/components/av_render
+  # The camera the esp-webrtc-solution way (Step E1b), as in kvs_master: the
+  # board manager brings up the SC2336 from components/esp32_p4_c5_core_board
+  # (generate with `idf.py bmgr -b esp32_p4_c5_core_board`), esp_capture
+  # (through esp_webrtc) reads it over V4L2 and encodes H.264 with esp_h264.
+  espressif/esp_board_manager:
+    version: "~0.7"
+    require: public
+  espressif/esp_h264:
+    version: "~1.4"
+    rules:
+      - if: "target in [esp32p4]"
 
   # Local components: RainMaker's channel and AWS credentials (shared with ../standalone)
   rmaker_camera:

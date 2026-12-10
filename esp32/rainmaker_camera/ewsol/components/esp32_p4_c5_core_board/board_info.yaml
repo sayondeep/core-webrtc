@@ -1,0 +1,5 @@
+board: esp32_p4_c5_core_board
+chip: esp32p4
+version: 1.0.0
+description: "ESP32-P4 + C5 Core Board (camera only; Wi-Fi and BLE through the C5 with esp-hosted)"
+manufacturer: "ESPRESSIF"
