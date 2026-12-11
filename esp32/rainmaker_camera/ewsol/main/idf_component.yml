@@ -59,6 +59,15 @@ dependencies:
     version: "~1.4"
     rules:
       - if: "target in [esp32p4]"
+  # esp_video 2.6.0, as in ../standalone (Step E2): esp_capture asks for ~2.5
+  # (every release up to 1.2.0), which brings esp_cam_sensor 2.6 and esp_ipa
+  # 2.4, an older SC2336 tuning, so a different picture from CoreRTC's.
+  # override_path wins over esp_capture's range. ESP_VIDEO_PATH: the registry
+  # package espressif/esp_video 2.6.0, unpacked into a folder named esp_video
+  # (the folder name is the component name), e.g. ~/esp/esp_video-2.6.0/esp_video.
+  espressif/esp_video:
+    version: "2.6.0"
+    override_path: ${ESP_VIDEO_PATH}
 
   # Local components: RainMaker's channel and AWS credentials (shared with ../standalone)
   rmaker_camera:

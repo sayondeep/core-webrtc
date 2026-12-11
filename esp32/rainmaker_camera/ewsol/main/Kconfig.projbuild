@@ -9,4 +9,18 @@ menu "WebRTC Example Configuration"
             GPIO number on which the "Boot" button is connected. This is generally used
             by the application for custom operations like toggling states, resetting to defaults, etc.
 
+    config EWSOL_MAX_VIEWERS
+        int "Viewers at once"
+        range 1 16
+        default 6
+        help
+            How many viewers can watch at the same time. Each has its own
+            esp_peer and task; all get the same encoded stream (1080p, 4 Mbit/s).
+            Past this, a new viewer is refused and those watching keep their
+            frame rate. Measured on the P4 (E2, 2026-12-11): 5 viewers held
+            22.4 fps with no frame skipped and the cores at 73 % or below; 6
+            held 21-22 fps at the edge (core 0 at 80-94 %, in one run a short
+            stall per viewer every 10-15 s); 7 fell behind; 9 fell to about
+            12 fps with stalls. Memory allows more (about 470 kB of PSRAM each).
+
 endmenu

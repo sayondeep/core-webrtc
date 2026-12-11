@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: ESPRESSIF MIT
  */
 
+#include "kvs_signaling_viewers.h"   /* CoreRTC (Step E2) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,9 @@ typedef struct {
 } wss_sig_t;
 
 static int wss_signal_stop(esp_peer_signaling_handle_t sig);
+
+/* CoreRTC (Step E2): the one running instance, for kvs_signaling_viewers.h. */
+static wss_sig_t *s_kvs_sg;
 
 static void free_client_info(client_info_t* info) {
     free(info->channel_arn);
@@ -559,6 +563,7 @@ static int wss_signal_start(esp_peer_signaling_cfg_t* cfg, esp_peer_signaling_ha
     if (sg == NULL) {
         return -1;
     }
+    s_kvs_sg = sg;   /* CoreRTC (Step E2) */
     int ret = 0;
 
     char *http_body = heap_caps_calloc(1, HTTP_BODY_BUF_SIZE, MALLOC_CAP_SPIRAM);
@@ -670,9 +675,11 @@ __exit:
     "\t\"RecipientClientId\": \"%s\",\n"            \
     "\t\"MessagePayload\": \""
 
-static int wss_signal_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling_msg_t* msg)
+/* CoreRTC (Step E2): the original send, with the recipient as a parameter
+ * instead of always the last sender, and SDP sent as an answer when asked
+ * (their BYE handling sets is_initiator for everyone). */
+static int send_to(wss_sig_t *sg, const char *client_id, esp_peer_signaling_msg_t* msg, bool always_answer)
 {
-    wss_sig_t *sg = (wss_sig_t*) h;
     char *msg_type = SIGNALING_SDP_TYPE_OFFER;
 
     ESP_LOGI(TAG, "wss_signal_send_msg called: type=%d", msg->type);
@@ -688,7 +695,7 @@ static int wss_signal_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling
     }
 
     if (msg->type == ESP_PEER_SIGNALING_MSG_SDP) {
-        if (sg->ice_info.is_initiator) {
+        if (sg->ice_info.is_initiator && !always_answer) {
             cJSON_AddStringToObject(json, "type", "offer");
             msg_type = SIGNALING_SDP_TYPE_OFFER;
         } else {
@@ -717,8 +724,6 @@ static int wss_signal_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling
 
     int payload_len = strlen(payload);
     int base64_encoded_len = BASE64_LEN(payload_len);
-    char *client_id = sg->client_info.client_id;
-
     /* Check if client_id is set - if not, we can't send the message */
     if (!client_id) {
         ESP_LOGE(TAG, "client_id not set yet, cannot send message! Message type: %d", msg->type);
@@ -768,9 +773,34 @@ static int wss_signal_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling
     return ret;
 }
 
+static int wss_signal_send_msg(esp_peer_signaling_handle_t h, esp_peer_signaling_msg_t* msg)
+{
+    wss_sig_t *sg = (wss_sig_t*) h;
+    return send_to(sg, sg->client_info.client_id, msg, false);
+}
+
+/* CoreRTC (Step E2): see kvs_signaling_viewers.h. The instance is kept here
+ * because the handle the app holds is esp_peer_signaling's wrapper around
+ * ours, not ours. */
+const char *kvs_signaling_sender(void)
+{
+    return s_kvs_sg ? s_kvs_sg->client_info.client_id : NULL;
+}
+
+int kvs_signaling_send_to(const char *client_id, esp_peer_signaling_msg_t *msg)
+{
+    if (s_kvs_sg == NULL || client_id == NULL || msg == NULL) {
+        return -1;
+    }
+    return send_to(s_kvs_sg, client_id, msg, true);
+}
+
 int wss_signal_stop(esp_peer_signaling_handle_t h)
 {
     wss_sig_t* sg = (wss_sig_t*)h;
+    if (s_kvs_sg == sg) {
+        s_kvs_sg = NULL;   /* CoreRTC (Step E2) */
+    }
     if (sg->wss_client) {
         destroy_wss(sg->wss_client);
     }

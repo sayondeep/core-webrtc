@@ -5,8 +5,9 @@
 #
 # Build with IDF 6.2, RMAKER_PATH and EWSOL_PATH exported (see main/idf_component.yml):
 #   idf.py -B build_p4_c5 -D SDKCONFIG=sdkconfig.esp32p4_c5_core_board \
-#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;../../psram.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
+#     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32p4;../../mbedtls.defaults;../../lwip.defaults;../../psram.defaults;components/gen_bmgr_codes/board_manager.defaults;sdkconfig.defaults.esp32p4_c5_core_board' \
 #     set-target esp32p4 build
+# (generate components/gen_bmgr_codes first: idf.py bmgr -b esp32_p4_c5_core_board)
 #
 # The C5 runs esp-hosted 3.1.0 co-processor firmware: esp32/c5_slave_v3.
 #
@@ -123,3 +124,11 @@ CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
 #
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+#
+# Several viewers (Step E2): each esp_peer opens its own UDP sockets (local,
+# STUN/TURN), so the 16 of ../../lwip.defaults would run out before the
+# viewers do. Set here, not in the shared file.
+#
+CONFIG_LWIP_MAX_SOCKETS=40
+CONFIG_LWIP_MAX_UDP_PCBS=40
