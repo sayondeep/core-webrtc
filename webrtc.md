@@ -462,7 +462,7 @@ Its `esp_webrtc` layer and `kvs_master` solution serve one viewer; `esp_peer` it
 | **E1a** ✅ | RainMaker's channel and credentials into their KVS signaling; join as master | The app's offer arrives on the board |
 | **E1b** ✅ | One `esp_peer` answers; video from their own path (`esp_board_manager` → `esp_capture` → `esp_video_codec` H.264) | Live view in the app, one viewer |
 | **E2** ✅ | Several `esp_peer`s, signaling routed by viewer, one encoder to all | Five viewers in the app |
-| **E3** | Measured like R5c | One table: ours, KVS SDK, esp-webrtc-solution |
+| **E3** ✅ | Measured like R5c | One table: ours, KVS SDK, esp-webrtc-solution |
 | **E4** | Credentials renewed before they expire (our copy of their signaling), as R6 | Survives a renewal |
 
 ---
@@ -1852,3 +1852,98 @@ In return Push AV delivers `wr_base` (C1.0) and test clips for Steps 27 and 30 (
 - **The picture:** `esp_capture` (every release up to 1.2.0) asks for `esp_video` ~2.5, which brings an older SC2336 tuning: different colours from CoreRTC and `esp_ipa_awb` warnings. `override_path` to the registry package `esp_video` 2.6.0 wins over that range and gives the same tuning as CoreRTC; the folder must be named `esp_video` (the folder name is the component name).
 - **Cap 6 (`EWSOL_MAX_VIEWERS`), measured with viewers added one at a time on 5 GHz:** 5 viewers 22.4 fps each with nothing behind (cores 51 / 73 %); 6 held 21–22 fps at the edge (core 0 80–94 %); 7 fell behind; 9 about 12 fps. Memory allows more (about 470 kB of PSRAM per viewer), and a viewer is refused anyway when less than 1 MB of PSRAM or 48 kB of internal RAM is free. Each `esp_peer` opens its own UDP sockets, so lwIP's sockets and UDP PCBs went from 16 to 40, in this app only.
 - **Hardware SRTP was tried and dropped:** `esp_libsrtp` 1.0.0 (libsrtp 3.0) encrypts in software. A copy patched to mbedTLS's AES and HMAC failed in `srtp_create` (init_fail 5), and `esp_peer` then crashed in `srtp_protect` on the NULL session: it does not check that SRTP setup worked (worth reporting). We kept their software SRTP: a send costs 11–15 ms, against about 10 ms in the KVS SDK and 5–7 ms in CoreRTC (E3).
+
+### E3 — Three stacks, one board: how many viewers each RainMaker camera serves
+Same P4+C5 board, 1080p25 at 4 Mbit/s. The ramp: one CLI viewer (with its video window) added every 60 s, numbers from the last 40 s of each step. The esp-webrtc-solution table on 5 GHz is from an earlier run (viewers added by hand, cap 10 at the time); everything else is the ramp, the stacks run back to back.
+
+#### 5 GHz
+Link: Wi-Fi 5 GHz, channel 149, 20 MHz wide, 11ac MCS7, 72 Mbit/s link rate, signal −39 dBm. The KVS SDK run was 30 minutes before the CoreRTC run, with the same access point and viewer setup.
+
+**CoreRTC (our stack)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s | Viewers per sender (core 1 / core 0) | One send | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 23.4 | 25.0 (25.0–25.0) | 2.97 | 3.0 | 0 | 1 / 0 | 6.5 ms | 10 / 23 % | 6 % | 320 kB | 16.5 MB |
+| 2 | 25.0 | 25.0 (25.0–25.0) | 3.22 | 6.4 | 0 | 2 / 0 | 6.3 ms | 13 / 42 % | 12 % | 319 kB | 16.0 MB |
+| 3 | 24.3 | 24.5 (24.5–24.5) | 3.37 | 10.1 | 0 | 3 / 0 | 6.5 ms | 17 / 62 % | 19 % | 317 kB | 15.5 MB |
+| 4 | 24.8 | 24.8 (24.8–24.8) | 2.61 | 10.5 | 0 | 4 / 0 | 4.9 ms | 16 / 63 % | 19 % | 316 kB | 15.4 MB |
+| 5 | 23.6 | 23.5 (23.4–23.5) | 2.61 | 13.0 | 38 | 5 / 0 | 5.0 ms | 18 / 75 % | 22 % | 315 kB | 15.0 MB |
+
+- No slowdown until 5 viewers. Every viewer gets 24.5–25 fps up to 4. At 5 it is 23.5 fps, with small, rare drops.
+
+**KVS SDK (the esp-rainmaker camera example)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s | Viewers per sender (core 1 / core 0) | One send (core 1 / core 0) | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 24.5 | 25.0 (25.0–25.0) | 4.24 | 4.2 | 4 | 1 / 0 | 10.6 ms / none | 13 / 34 % | 8 % | 182 kB | 14.1 MB |
+| 2 | 24.4 | 24.9 (24.9–25.0) | 4.23 | 8.5 | 45 | 2 / 0 | 10.5 ms / none | 16 / 62 % | 15 % | 176 kB | 12.6 MB |
+| 3 | 22.0 | 22.5 (22.4–22.5) | 3.82 | 11.5 | 66 | 3 / 0 | 10.4 ms / none | 20 / 85 % | 21 % | 169 kB | 11.1 MB |
+| 4 | 17.6 | 18.3 (18.3–18.4) | 3.11 | 12.5 | 50 | 4 / 0 | 10.2 ms / none | 20 / 88 % | 21 % | 163 kB | 9.8 MB |
+| 5 | 14.9 | 15.6 (15.5–15.7) | 2.64 | 13.2 | 42 | 5 / 0 | 10.0 ms / none | 22 / 91 % | 22 % | 156 kB | 8.3 MB |
+
+- Loss was 0.0 % for every viewer the whole time.
+- **Every viewer slows down together.** From 3 viewers on, the single sender is over 70 % busy, and KVS lowers the encoder's frame rate and bitrate for everyone: 25 → 22.5 → 18.3 → 15.6 fps. All viewers get the same rate, within 0.2 fps.
+- **Sending cost doesn't change, the frame count does.** One send costs about 10 ms at every viewer count. With 5 viewers that is 5 × 16 sends a second on one thread, about 80 % of core 1, so the frame rate is what gives.
+- **Memory is not a limit:** about 1.5 MB of PSRAM per viewer, and 145–156 kB of internal RAM still free at 5.
+
+**esp-webrtc-solution (`esp_peer`, their media path)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s | Viewers per sender (core 1 / core 0) | One send (core 1 / core 0) | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 23.5 | joining | — | — | — | 1 / 1 | — | 9 / 19 % | — | 233 kB | 6.2 MB |
+| 4 | 23.0 | 22.7 (22.4–23.0) | 3.65 | ≈14.6 | 0 | 2 / 2 | 10.9 / 7.6 ms | 39 / 39 % | 15 % | 230 kB | 5.3 MB |
+| 5 | 22.5 | 22.4 (22.2–22.5) | 3.59 | ≈18.0 | 0 | 3 / 2 | 11.4 / 15.3 ms | 70 / 59 % | 26 % | 228 kB | 4.8 MB |
+| 6 | 22.2 | 22.3 (22.2–22.7) | 3.55 | ≈21.3 | 0 | 3 / 3 | 11.3 / 15.8 ms | 80 / 75 % | 32 % | 228 kB | 4.1 MB |
+| 7 | 21.8 | 19.1 (15.2–21.9) | 3.04 | 21.3 | 6 | 4 / 3 | 11.4 / 16.5 ms | 87 / 93 % | 37 % | 226 kB | 3.7 MB |
+| 8 | 21.9 | 15.6 (9.4–22.0) | 2.52 | 20.2 | 9 | 4 / 4 | 11.4 / 17.4 ms | 73 / 98 % | 36 % | 225 kB | 3.3 MB |
+| 9 | 22.2 | 12.4 (10.3–14.7) | 1.99 | 17.9 | 18 | 5 / 4 | 11.4 / 15.7 ms | 77 / 74 % | 31 % | 223 kB | 2.7 MB |
+
+- **Up to 6 viewers, everyone gets everything:** each viewer gets every frame at about 22.3 fps and 3.55 Mbit/s, with no fall-behinds. Both cores stay at or below 80 %.
+- **7 is where it breaks:** both cores pass 85 %, fall-behinds start, and the slowest viewer drops to about 15 fps. Total throughput peaks at about 21 Mbit/s and then falls (17.9 Mbit/s at 9), because viewers who fall behind skip frames that are never sent.
+- **Not the link:** at most about 21 of the 72 Mbit/s link rate is used, and CLI viewers show 0.0 % loss.
+- **Not memory:** each viewer adds about 470 kB of PSRAM, and internal RAM barely moves (230 → 223 kB).
+- **Core 0 is slower:** a send takes about 16 ms on core 0 against 11.4 ms on core 1 once both are loaded.
+
+#### 2.4 GHz
+Link: Wi-Fi 2.4 GHz, channel 11, 20 MHz wide, 802.11n, signal −45 dBm.
+
+**CoreRTC (our stack)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s | Viewers per sender (core 1 / core 0) | One send | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 23.2 | 25.0 (25.0–25.0) | 3.54 | 3.5 | 0 | 1 / 0 | 6.9 ms | 8 / 24 % | 5 % | 320 kB | 15.9 MB |
+| 2 | 25.0 | 25.0 (25.0–25.0) | 3.35 | 6.7 | 0 | 2 / 0 | 6.7 ms | 11 / 45 % | 9 % | 319 kB | 15.4 MB |
+| 3 | 24.7 | 24.9 (24.9–24.9) | 3.12 | 9.3 | 0 | 3 / 0 | 6.2 ms | 11 / 60 % | 13 % | 318 kB | 15.0 MB |
+| 4 | 23.5 | 23.2 (23.1–23.2) | 3.64 | 14.5 | 25 | 4 / 0 | 6.7 ms | 13 / 80 % | 18 % | 316 kB | 14.4 MB |
+| 5 | 21.4 | 21.1 (21.0–21.2) | 3.57 | 17.8 | 68 | 5 / 0 | 7.3 ms | 16 / 95 % | 21 % | 313 kB | 13.7 MB |
+
+- Loss was 0.0 % for every viewer the whole time.
+
+**KVS SDK + !90 (the P4 core-placement MR)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s ¹ | Viewers per sender (core 1 / core 0) | One send (core 1 / core 0) | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 24.4 | 25.0 (25.0–25.0) | 4.24 | 4.2 | 4 | 1 / 0 | 10.6 ms / none | 13 / 34 % | 8 % | 183 kB | 13.8 MB |
+| 2 | 24.3 | 24.8 (24.7–24.9) | 4.22 | 8.4 | 49 | 2 / 0 | 10.4 ms / none | 13 / 62 % | 13 % | 176 kB | 12.3 MB |
+| 3 | 20.7 | 21.4 (21.3–21.5) | 3.63 | 10.9 | 58 | 3 / 0 | 10.3 ms / none | 15 / 79 % | 16 % | 169 kB | 11.0 MB |
+| 4 | 17.7 | 18.2 (18.2–18.3) | 3.10 | 12.4 | 47 | 4 / 0 | 10.0 ms / none | 16 / 86 % | 17 % | 163 kB | 9.4 MB |
+| 5 | 14.8 | 15.4 (15.3–15.5) | 2.60 | 13.0 | 38 | 5 / 0 | 9.9 ms / none | 17 / 90 % | 18 % | 156 kB | 7.9 MB |
+
+¹ The KVS SDK has no fell-behind counter: this column is its own warning for a send over 50 ms, per viewer. Those sends delay frames; none were lost. Its CPU at 1 viewer is from the 5 GHz run (a 3 s window: the console answered only one snapshot in both 2.4 GHz runs).
+
+- **The band makes no difference for KVS.** Every row is within about 1 fps of the 5 GHz run (25.0 / 24.9 / 22.5 / 18.3 / 15.6 there). The limit is still the single sender at about 10 ms per send, and the encoder skips pictures to keep pace.
+- **2.4 GHz carried everything KVS sent:** 13 Mbit/s with no loss.
+
+**esp-webrtc-solution (`esp_peer`, their media path)**
+
+| Viewers | Camera fps | Each viewer fps (min–max) | Each viewer Mbit/s | Total Mbit/s | Fell behind per viewer, 30 s | Viewers per sender (core 1 / core 0) | One send (core 1 / core 0) | CPU core 0 / 1 | SDIO send task | Internal RAM free | PSRAM free |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 23.8 | 23.7 (23.7–23.7) | 4.31 | 4.3 | 0 | 1 / 0 | 10.8 ms / idle | 6 / 27 % | 5 % | 237 kB | 6.3 MB |
+| 2 | 23.4 | 23.4 (23.4–23.4) | 3.95 | 7.9 | 0 | 1 / 1 | 10.6 / 12.7 ms | 34 / 28 % | 10 % | 235 kB | 5.9 MB |
+| 3 | 23.1 | 23.0 (23.0–23.0) | 3.90 | 11.7 | 0 | 2 / 1 | 10.0 / 13.6 ms | 37 / 52 % | 15 % | 234 kB | 5.4 MB |
+| 4 | 22.7 | 22.7 (22.6–22.7) | 3.82 | 15.3 | 0 | 2 / 2 | 11.7 / 13.9 ms | 64 / 52 % | 19 % | 232 kB | 5.0 MB |
+| 5 | 22.4 | 22.4 (22.3–22.5) | 3.77 | 18.9 | 0 | 3 / 2 | 11.9 / 14.6 ms | 66 / 75 % | 24 % | 231 kB | 4.5 MB |
+
+- Loss was 0.0 % for every viewer.
+- **Steady frame rate, nothing behind.** The camera holds 22–24 fps the whole way, every viewer gets what the camera makes, and no viewer fell behind at any count.
+- **Sends on core 0 are about 2–3 ms slower than on core 1.** Core 0 also runs the network stack, so this looks like competition, but it has not been checked.
